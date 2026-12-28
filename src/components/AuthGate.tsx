@@ -115,6 +115,11 @@ export function AuthGate({ onEnterLocalMode, onAuthenticated }: AuthGateProps) {
             >
               Continue offline on this device
             </button>
+
+            <p className="text-xs text-slate-500 leading-relaxed pt-1">
+              No default password is built into this app. Create your login once in Supabase
+              Dashboard under <span className="font-medium text-slate-700">Authentication → Users → Add User</span>.
+            </p>
           </form>
         ) : (
           <div className="space-y-5">

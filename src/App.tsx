@@ -517,6 +517,16 @@ export default function App() {
               <span>Sign Out</span>
             </button>
           )}
+
+          {isSupabaseConfigured && !useSupabase && (
+            <button
+              type="button"
+              onClick={() => setLocalModeForced(false)}
+              className="w-full min-h-[40px] px-3 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer"
+            >
+              Sign In to Sync
+            </button>
+          )}
         </div>
       </aside>
 

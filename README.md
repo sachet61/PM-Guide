@@ -47,12 +47,14 @@ Copy `.env.example` to `.env.local`:
 cp .env.example .env.local
 ```
 
-Set your Supabase project values (public URL and **anon** key only — never commit service-role keys):
+Set your Supabase project values (public URL and **anon** or **publishable** key only — never commit service-role keys):
 
 ```env
 VITE_SUPABASE_URL="https://YOUR_PROJECT_REF.supabase.co"
 VITE_SUPABASE_ANON_KEY="YOUR_SUPABASE_ANON_KEY"
 ```
+
+The app also recognizes `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` injected automatically by the Vercel Supabase integration. **Important:** After connecting or changing environment variables in Vercel, trigger a **Redeploy** so Vite bakes the public config into the production build.
 
 When these variables are unset, the app automatically runs in **Local Device Mode** using browser `localStorage` so you can explore or use it offline immediately.
 
