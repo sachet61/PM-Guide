@@ -1,0 +1,6 @@
+{
+  "name": "JCG PM Command",
+  "description": "Personal Construction Project Manager daily logbook, checklist, SOP hold-point tracker, curing timer, and blocker carry-forward PWA for 15 residential sites.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

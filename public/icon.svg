@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="JCG PM Command">
+  <rect width="512" height="512" rx="96" fill="#0F172A"/>
+  <rect x="44" y="44" width="424" height="424" rx="68" fill="none" stroke="#334155" stroke-width="6"/>
+  <!-- Architectural grid / structural frame -->
+  <path d="M132 356V208l124-68 124 68v148" fill="none" stroke="#F8FAFC" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M196 356v-92h120v92" fill="none" stroke="#EA580C" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="112" y1="356" x2="400" y2="356" stroke="#EA580C" stroke-width="24" stroke-linecap="round"/>
+  <rect x="234" y="182" width="44" height="44" rx="6" fill="#EA580C"/>
+</svg>

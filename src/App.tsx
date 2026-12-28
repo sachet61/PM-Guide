@@ -1,0 +1,707 @@
+import {
+  AlertOctagon,
+  BookOpen,
+  Building2,
+  ClipboardCheck,
+  History,
+  ListChecks,
+  LogOut,
+  RefreshCw,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AuthGate } from './components/AuthGate';
+import { BlockerModal } from './components/BlockerModal';
+import { BlockersTab } from './components/BlockersTab';
+import { HistoryTab } from './components/HistoryTab';
+import { JcgSpecsDrawer } from './components/JcgSpecsDrawer';
+import { OfflineBanner } from './components/OfflineBanner';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { RoutineTab } from './components/RoutineTab';
+import { SitesTab } from './components/SitesTab';
+import { SopTimersTab } from './components/SopTimersTab';
+import {
+  createSeedWorkspace,
+  deleteBlocker,
+  deleteCuringTimer,
+  fetchWorkspace,
+  insertBlocker,
+  insertCuringTimer,
+  saveLocalWorkspace,
+  updateBlockerStatus,
+  updateCuringTimerCompleted,
+  upsertDailySummary,
+  upsertHoldPoint,
+  upsertMilestone,
+  upsertRoutineCheck,
+  upsertSiteLog,
+} from './lib/data-store';
+import { getTodayISO } from './lib/domain-utils';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
+import type {
+  AppTab,
+  BlockerCategory,
+  BlockerStatus,
+  PmSiteLog,
+  SiteCuringTimer,
+  SiteHoldPoint,
+  SiteMilestone,
+  WorkspaceData,
+} from './types/database';
+
+const NAV_ITEMS: { id: AppTab; label: string; shortLabel: string; icon: typeof ListChecks }[] = [
+  { id: 'routine', label: 'Routine & Daily Log', shortLabel: 'Routine', icon: ListChecks },
+  { id: 'sites', label: 'Sites (15)', shortLabel: 'Sites', icon: Building2 },
+  { id: 'sop', label: 'SOP & Timers', shortLabel: 'SOP', icon: ClipboardCheck },
+  { id: 'blockers', label: 'Blockers', shortLabel: 'Blockers', icon: AlertOctagon },
+  { id: 'history', label: 'History & Search', shortLabel: 'History', icon: History },
+];
+
+export default function App() {
+  const autostart =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('autostart') === '1';
+
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [hasSession, setHasSession] = useState(false);
+  const [localModeForced, setLocalModeForced] = useState(!isSupabaseConfigured || autostart);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+
+  const useSupabase = isSupabaseConfigured && hasSession && !localModeForced;
+
+  const [workspace, setWorkspace] = useState<WorkspaceData>(() => createSeedWorkspace());
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('routine');
+  const [logDate, setLogDate] = useState<string>(() => getTodayISO());
+  const [selectedSiteId, setSelectedSiteId] = useState<string>('site-kaushaltar');
+  const [sopSubView, setSopSubView] = useState<'hold-points' | 'timers' | 'milestones'>('hold-points');
+  const [specsOpen, setSpecsOpen] = useState(false);
+  const [blockerModalOpen, setBlockerModalOpen] = useState(false);
+  const [blockerDefaultSiteId, setBlockerDefaultSiteId] = useState<string | undefined>(
+    undefined
+  );
+
+  // Scroll back to the top when switching tabs so sticky headers never clip content
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, [activeTab]);
+
+  // Check Supabase auth session when configured
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let mounted = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      const session = data.session;
+      setHasSession(Boolean(session));
+      setUserEmail(session?.user?.email ?? null);
+      if (session) setLocalModeForced(false);
+      setAuthReady(true);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      setHasSession(Boolean(session));
+      setUserEmail(session?.user?.email ?? null);
+      if (session) setLocalModeForced(false);
+    });
+
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const data = await fetchWorkspace(useSupabase);
+      setWorkspace(data);
+      setSelectedSiteId((prev) =>
+        data.sites.some((s) => s.id === prev) ? prev : data.sites[0]?.id ?? prev
+      );
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load workspace data.');
+    } finally {
+      setLoading(false);
+    }
+  }, [useSupabase]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (isSupabaseConfigured && !hasSession && !localModeForced) return;
+    loadData();
+  }, [authReady, hasSession, localModeForced, loadData]);
+
+  // Persist local mode mutations cleanly to localStorage
+  const commitLocal = useCallback((updater: (prev: WorkspaceData) => WorkspaceData) => {
+    setWorkspace((prev) => {
+      const next = updater(prev);
+      saveLocalWorkspace(next);
+      return next;
+    });
+  }, []);
+
+  const openBlockerCount = useMemo(
+    () =>
+      workspace.blockers.filter((b) => b.status === 'Open' || b.status === 'In Progress')
+        .length,
+    [workspace.blockers]
+  );
+
+  const currentSummary = useMemo(
+    () => workspace.dailySummaries.find((s) => s.log_date === logDate),
+    [workspace.dailySummaries, logDate]
+  );
+
+  const handleToggleRoutine = async (
+    blockName: string,
+    itemKey: string,
+    completed: boolean
+  ) => {
+    const optimistic = {
+      id: `${logDate}-${itemKey}`,
+      log_date: logDate,
+      block_name: blockName,
+      item_key: itemKey,
+      completed,
+      updated_at: new Date().toISOString(),
+    };
+
+    const prevChecks = workspace.routineChecks;
+    const applyCheck = (
+      checks: WorkspaceData['routineChecks'],
+      entry: typeof optimistic
+    ) => {
+      const idx = checks.findIndex(
+        (c) => c.log_date === entry.log_date && c.item_key === entry.item_key
+      );
+      if (idx >= 0) {
+        const next = [...checks];
+        next[idx] = entry;
+        return next;
+      }
+      return [...checks, entry];
+    };
+
+    if (useSupabase) {
+      setWorkspace((prev) => ({
+        ...prev,
+        routineChecks: applyCheck(prev.routineChecks, optimistic),
+      }));
+      try {
+        const saved = await upsertRoutineCheck(true, {
+          log_date: logDate,
+          block_name: blockName,
+          item_key: itemKey,
+          completed,
+        });
+        setWorkspace((prev) => ({
+          ...prev,
+          routineChecks: applyCheck(prev.routineChecks, saved),
+        }));
+      } catch (err) {
+        setWorkspace((prev) => ({ ...prev, routineChecks: prevChecks }));
+        throw err;
+      }
+    } else {
+      const saved = await upsertRoutineCheck(false, {
+        log_date: logDate,
+        block_name: blockName,
+        item_key: itemKey,
+        completed,
+      });
+      commitLocal((prev) => ({
+        ...prev,
+        routineChecks: applyCheck(prev.routineChecks, saved),
+      }));
+    }
+  };
+
+  const handleSaveSummary = async (
+    targetDate: string,
+    payload: {
+      general_log: string;
+      ceo_simon_sync_notes: string;
+      tomorrow_priorities: string;
+    }
+  ) => {
+    const saved = await upsertDailySummary(useSupabase, {
+      log_date: targetDate,
+      ...payload,
+    });
+    const updater = (prev: WorkspaceData) => {
+      const idx = prev.dailySummaries.findIndex((s) => s.log_date === targetDate);
+      const next = [...prev.dailySummaries];
+      if (idx >= 0) next[idx] = saved;
+      else next.unshift(saved);
+      return { ...prev, dailySummaries: next };
+    };
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleSaveSiteLog = async (
+    siteId: string,
+    patch: Partial<Omit<PmSiteLog, 'id' | 'log_date' | 'site_id' | 'updated_at'>>
+  ) => {
+    const existing = workspace.siteLogs.find(
+      (l) => l.log_date === logDate && l.site_id === siteId
+    );
+    const merged: Omit<PmSiteLog, 'id' | 'updated_at'> = {
+      log_date: logDate,
+      site_id: siteId,
+      focus_tag: patch.focus_tag ?? existing?.focus_tag ?? 'Normal',
+      morning_ok: patch.morning_ok ?? existing?.morning_ok ?? false,
+      tech_drawing_ok: patch.tech_drawing_ok ?? existing?.tech_drawing_ok ?? false,
+      client_updated: patch.client_updated ?? existing?.client_updated ?? false,
+      erp_dsr_ok: patch.erp_dsr_ok ?? existing?.erp_dsr_ok ?? false,
+      bill_stock_ok: patch.bill_stock_ok ?? existing?.bill_stock_ok ?? false,
+      tomorrow_ordered: patch.tomorrow_ordered ?? existing?.tomorrow_ordered ?? false,
+      pm_log_note: patch.pm_log_note ?? existing?.pm_log_note ?? '',
+      audit_or_transfer_note:
+        patch.audit_or_transfer_note ?? existing?.audit_or_transfer_note ?? '',
+    };
+
+    const applyLog = (logs: PmSiteLog[], entry: PmSiteLog) => {
+      const idx = logs.findIndex(
+        (l) => l.log_date === entry.log_date && l.site_id === entry.site_id
+      );
+      if (idx >= 0) {
+        const next = [...logs];
+        next[idx] = entry;
+        return next;
+      }
+      return [entry, ...logs];
+    };
+
+    if (useSupabase) {
+      const optimistic: PmSiteLog = {
+        id: existing?.id ?? `opt-${logDate}-${siteId}`,
+        ...merged,
+        updated_at: new Date().toISOString(),
+      };
+      const prevLogs = workspace.siteLogs;
+      setWorkspace((prev) => ({
+        ...prev,
+        siteLogs: applyLog(prev.siteLogs, optimistic),
+      }));
+      try {
+        const saved = await upsertSiteLog(true, merged);
+        setWorkspace((prev) => ({
+          ...prev,
+          siteLogs: applyLog(prev.siteLogs, saved),
+        }));
+      } catch (err) {
+        setWorkspace((prev) => ({ ...prev, siteLogs: prevLogs }));
+        throw err;
+      }
+    } else {
+      const saved = await upsertSiteLog(false, merged);
+      commitLocal((prev) => ({
+        ...prev,
+        siteLogs: applyLog(prev.siteLogs, saved),
+      }));
+    }
+  };
+
+  const handleCreateBlocker = async (payload: {
+    site_id: string;
+    category: BlockerCategory;
+    title: string;
+    assigned_to: string;
+    due_date: string | null;
+  }) => {
+    const created = await insertBlocker(useSupabase, {
+      ...payload,
+      status: 'Open',
+    });
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      blockers: [created, ...prev.blockers],
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleUpdateBlockerStatus = async (id: string, status: BlockerStatus) => {
+    const updated = await updateBlockerStatus(useSupabase, id, status);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      blockers: prev.blockers.map((b) =>
+        b.id === id ? { ...b, ...updated } : b
+      ),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleDeleteBlocker = async (id: string) => {
+    await deleteBlocker(useSupabase, id);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      blockers: prev.blockers.filter((b) => b.id !== id),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleSaveHoldPoint = async (
+    record: Omit<SiteHoldPoint, 'id' | 'updated_at'>
+  ) => {
+    const saved = await upsertHoldPoint(useSupabase, record);
+    const updater = (prev: WorkspaceData) => {
+      const idx = prev.holdPoints.findIndex(
+        (h) =>
+          h.site_id === saved.site_id &&
+          h.hp_code === saved.hp_code &&
+          h.floor_or_stage === saved.floor_or_stage
+      );
+      const next = [...prev.holdPoints];
+      if (idx >= 0) next[idx] = saved;
+      else next.unshift(saved);
+      return { ...prev, holdPoints: next };
+    };
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleAddCuringTimer = async (
+    record: Omit<SiteCuringTimer, 'id' | 'created_at'>
+  ) => {
+    const created = await insertCuringTimer(useSupabase, record);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      curingTimers: [created, ...prev.curingTimers],
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleToggleCuringTimerCompleted = async (id: string, completed: boolean) => {
+    await updateCuringTimerCompleted(useSupabase, id, completed);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      curingTimers: prev.curingTimers.map((t) =>
+        t.id === id ? { ...t, completed } : t
+      ),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleDeleteCuringTimer = async (id: string) => {
+    await deleteCuringTimer(useSupabase, id);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      curingTimers: prev.curingTimers.filter((t) => t.id !== id),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleSaveMilestone = async (record: Omit<SiteMilestone, 'id'>) => {
+    const saved = await upsertMilestone(useSupabase, record);
+    const updater = (prev: WorkspaceData) => {
+      const idx = prev.milestones.findIndex(
+        (m) =>
+          m.site_id === saved.site_id &&
+          m.milestone_order === saved.milestone_order
+      );
+      const next = [...prev.milestones];
+      if (idx >= 0) next[idx] = saved;
+      else next.push(saved);
+      return { ...prev, milestones: next };
+    };
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleSignOut = async () => {
+    if (supabase && hasSession) {
+      await supabase.auth.signOut();
+    }
+    setHasSession(false);
+    setUserEmail(null);
+    setLocalModeForced(false);
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F4F6F8] flex items-center justify-center p-4 text-sm text-slate-600">
+        Loading workspace…
+      </div>
+    );
+  }
+
+  if (isSupabaseConfigured && !hasSession && !localModeForced) {
+    return (
+      <AuthGate
+        onAuthenticated={() => setLocalModeForced(false)}
+        onEnterLocalMode={() => setLocalModeForced(true)}
+      />
+    );
+  }
+
+  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'JCG PM Command';
+
+  return (
+    <div className="min-h-screen bg-[#F4F6F8] flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
+        <div className="h-14 px-5 border-b border-slate-200 flex items-center shrink-0">
+          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+            JCG PM Command
+          </span>
+        </div>
+
+        <nav aria-label="Primary navigation" className="flex-1 p-3 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`w-full min-h-[44px] px-3.5 rounded-lg flex items-center justify-between gap-2 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0 truncate">
+                  <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.id === 'blockers' && openBlockerCount > 0 && (
+                  <span
+                    className={`font-mono text-xs tabular-nums ${
+                      active ? 'text-[#FB923C]' : 'text-red-700 font-semibold'
+                    }`}
+                  >
+                    {openBlockerCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-200 space-y-3">
+          <PWAInstallButton />
+
+          <div className="text-xs text-slate-500 leading-relaxed">
+            {useSupabase ? (
+              <p className="truncate" title={userEmail ?? undefined}>
+                Synced · {userEmail ?? 'Supabase'}
+              </p>
+            ) : (
+              <p>Local device storage</p>
+            )}
+          </div>
+
+          {useSupabase && (
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Compact Sticky Global Header (<= 56px on mobile) */}
+        <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-sm border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4">
+          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 lg:hidden">
+            JCG PM Command
+          </span>
+          <h1 className="hidden lg:block font-display text-xl font-bold text-slate-900 truncate">
+            {activeNavLabel}
+          </h1>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="lg:hidden">
+              <PWAInstallButton compact />
+            </div>
+            <button
+              type="button"
+              onClick={() => setSpecsOpen(true)}
+              className="min-h-[40px] px-3.5 rounded-lg bg-[#0F172A] text-white text-xs sm:text-sm font-semibold hover:bg-slate-800 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#EA580C]"
+            >
+              <BookOpen className="w-4 h-4 text-[#FB923C]" aria-hidden="true" />
+              <span>JCG Specs</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-6 py-4 lg:py-6 pb-24 lg:pb-10">
+          {loading ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-600">
+              Loading construction logs…
+            </div>
+          ) : loadError ? (
+            <div className="bg-white border border-red-200 rounded-2xl p-6 space-y-3">
+              <p className="text-sm font-semibold text-red-800">
+                Could not load workspace data: {loadError}
+              </p>
+              <button
+                type="button"
+                onClick={loadData}
+                className="min-h-[40px] px-4 rounded-lg bg-[#0F172A] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'routine' && (
+                <RoutineTab
+                  logDate={logDate}
+                  onDateChange={setLogDate}
+                  sites={workspace.sites}
+                  routineChecks={workspace.routineChecks}
+                  dailySummary={currentSummary}
+                  siteLogs={workspace.siteLogs}
+                  blockers={workspace.blockers}
+                  curingTimers={workspace.curingTimers}
+                  onToggleRoutine={handleToggleRoutine}
+                  onSaveSummary={handleSaveSummary}
+                  onOpenBlockers={() => setActiveTab('blockers')}
+                  onOpenSiteTimers={(siteId) => {
+                    setSelectedSiteId(siteId);
+                    setSopSubView('timers');
+                    setActiveTab('sop');
+                  }}
+                />
+              )}
+
+              {activeTab === 'sites' && (
+                <SitesTab
+                  logDate={logDate}
+                  sites={workspace.sites}
+                  siteLogs={workspace.siteLogs}
+                  blockers={workspace.blockers}
+                  onSaveSiteLog={handleSaveSiteLog}
+                  onAddBlockerForSite={(siteId) => {
+                    setBlockerDefaultSiteId(siteId);
+                    setBlockerModalOpen(true);
+                  }}
+                  onOpenSopForSite={(siteId) => {
+                    setSelectedSiteId(siteId);
+                    setSopSubView('hold-points');
+                    setActiveTab('sop');
+                  }}
+                />
+              )}
+
+              {activeTab === 'sop' && (
+                <SopTimersTab
+                  sites={workspace.sites}
+                  selectedSiteId={selectedSiteId}
+                  onSelectSiteId={setSelectedSiteId}
+                  activeSubView={sopSubView}
+                  onSubViewChange={setSopSubView}
+                  holdPoints={workspace.holdPoints}
+                  curingTimers={workspace.curingTimers}
+                  milestones={workspace.milestones}
+                  onSaveHoldPoint={handleSaveHoldPoint}
+                  onAddCuringTimer={handleAddCuringTimer}
+                  onToggleCuringTimerCompleted={handleToggleCuringTimerCompleted}
+                  onDeleteCuringTimer={handleDeleteCuringTimer}
+                  onSaveMilestone={handleSaveMilestone}
+                />
+              )}
+
+              {activeTab === 'blockers' && (
+                <BlockersTab
+                  sites={workspace.sites}
+                  blockers={workspace.blockers}
+                  onOpenNewBlocker={() => {
+                    setBlockerDefaultSiteId(undefined);
+                    setBlockerModalOpen(true);
+                  }}
+                  onUpdateStatus={handleUpdateBlockerStatus}
+                  onDeleteBlocker={handleDeleteBlocker}
+                />
+              )}
+
+              {activeTab === 'history' && (
+                <HistoryTab
+                  sites={workspace.sites}
+                  dailySummaries={workspace.dailySummaries}
+                  siteLogs={workspace.siteLogs}
+                  holdPoints={workspace.holdPoints}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Tab Navigation (64px height + safe area; combined w/ 56px header = 120px <= 15% of 844px) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+      >
+        <div className="grid grid-cols-5 h-16">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] cursor-pointer transition-colors ${
+                  active ? 'text-[#C2410C]' : 'text-slate-600'
+                }`}
+              >
+                <Icon className="w-5 h-5" aria-hidden="true" />
+                <span className="text-[11px] font-medium leading-none tracking-tight">
+                  {item.shortLabel}
+                </span>
+                {item.id === 'blockers' && openBlockerCount > 0 && (
+                  <span
+                    aria-label={`${openBlockerCount} open blockers`}
+                    className="sr-only"
+                  >
+                    {openBlockerCount} open
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Global JCG Specs Drawer */}
+      <JcgSpecsDrawer open={specsOpen} onClose={() => setSpecsOpen(false)} />
+
+      {/* Reusable New Blocker Modal */}
+      <BlockerModal
+        open={blockerModalOpen}
+        sites={workspace.sites}
+        defaultSiteId={blockerDefaultSiteId}
+        onClose={() => setBlockerModalOpen(false)}
+        onSubmit={handleCreateBlocker}
+      />
+
+      {/* Offline Connectivity Banner */}
+      <OfflineBanner />
+    </div>
+  );
+}
