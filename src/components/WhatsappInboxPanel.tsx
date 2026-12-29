@@ -422,9 +422,37 @@ export function WhatsappInboxPanel({
             className="w-4 h-4 rounded border-slate-300 text-[#EA580C] accent-[#EA580C] shrink-0 cursor-pointer"
           />
           <span className="leading-snug">
-            Include my second WhatsApp <span className="text-slate-500">(what I did &amp; said)</span>
+            Include my WhatsApp messages{' '}
+            <span className="text-slate-500">(Me / Sachet &amp; 2nd WhatsApp)</span>
           </span>
         </label>
+
+        {useSupabase &&
+          (!appSettings.ingestEnabled ||
+            appSettings.onlyAllowedContacts ||
+            !appSettings.includeSelfMessages) && (
+            <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 space-y-0.5 leading-snug">
+              {!appSettings.ingestEnabled && (
+                <p>
+                  <strong>Ingest paused in Settings:</strong> MacroDroid requests return
+                  HTTP 200 without queuing.
+                </p>
+              )}
+              {appSettings.onlyAllowedContacts && (
+                <p>
+                  <strong>Only Allow Listed Names is ON:</strong> Senders/groups outside
+                  Settings → WhatsApp Contacts &amp; Roles return HTTP 200 ignored.
+                </p>
+              )}
+              {!appSettings.includeSelfMessages && (
+                <p>
+                  <strong>My messages paused:</strong> Messages from{' '}
+                  <span className="font-mono">Me (PM)</span> (Sachet) or your 2nd WhatsApp
+                  return HTTP 200 skipped.
+                </p>
+              )}
+            </div>
+          )}
 
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
           <span className="text-xs text-slate-600 tabular-nums">
@@ -471,6 +499,71 @@ export function WhatsappInboxPanel({
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900 leading-relaxed">
           Sign in with Supabase cloud sync to receive and review background WhatsApp
           notifications from MacroDroid. Your manual AI Chat still works here right now.
+        </div>
+      )}
+
+      {/* Pending Queue (always visible right at the top when messages arrive) */}
+      {useSupabase && pendingItems.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
+            Queued for Next Interval ({pendingItems.length})
+          </p>
+          <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
+            {pendingItems.map((item) => {
+              const matched = matchWhatsappContact(
+                {
+                  sender: item.sender,
+                  groupName: item.group_name,
+                  messageText: item.message_text,
+                },
+                appSettings.whatsappContacts
+              );
+              const isSelfRow =
+                isSelfWhatsappSender(item.sender) || matched?.role === 'Me (PM)';
+              const isExpanded = Boolean(expandedPendingIds[item.id]);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => togglePendingExpand(item.id)}
+                  aria-expanded={isExpanded}
+                  className="w-full text-left px-3.5 py-2.5 flex items-start justify-between gap-2 hover:bg-slate-50 cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-slate-800 truncate">
+                      {isSelfRow && (
+                        <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
+                      )}
+                      {item.group_name ||
+                        matched?.displayName ||
+                        stripSelfWhatsappPrefix(item.sender) ||
+                        'WhatsApp Message'}
+                      {matched && (
+                        <span className="ml-1.5 font-normal text-[11px] text-slate-500">
+                          {matched.role}
+                        </span>
+                      )}
+                    </p>
+                    <p
+                      className={`text-[11px] text-slate-500 mt-0.5 ${
+                        isExpanded ? 'whitespace-pre-wrap break-words leading-relaxed' : 'truncate'
+                      }`}
+                    >
+                      {item.message_text}
+                    </p>
+                  </div>
+                  <div className="flex flex-col items-end gap-0.5 shrink-0">
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {formatRelativeTime(item.received_at)}
+                    </span>
+                    <span className="text-[10px] font-medium text-[#C2410C]">
+                      {isExpanded ? 'Collapse' : 'Expand'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -672,71 +765,6 @@ export function WhatsappInboxPanel({
         </div>
       )}
 
-      {/* Pending Queue */}
-      {useSupabase && pendingItems.length > 0 && (
-        <div className="space-y-2">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
-            Queued for Next Interval ({pendingItems.length})
-          </p>
-          <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
-            {pendingItems.map((item) => {
-              const matched = matchWhatsappContact(
-                {
-                  sender: item.sender,
-                  groupName: item.group_name,
-                  messageText: item.message_text,
-                },
-                appSettings.whatsappContacts
-              );
-              const isSelfRow =
-                isSelfWhatsappSender(item.sender) || matched?.role === 'Me (PM)';
-              const isExpanded = Boolean(expandedPendingIds[item.id]);
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => togglePendingExpand(item.id)}
-                  aria-expanded={isExpanded}
-                  className="w-full text-left px-3.5 py-2.5 flex items-start justify-between gap-2 hover:bg-slate-50 cursor-pointer"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-slate-800 truncate">
-                      {isSelfRow && (
-                        <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
-                      )}
-                      {item.group_name ||
-                        matched?.displayName ||
-                        stripSelfWhatsappPrefix(item.sender) ||
-                        'WhatsApp Message'}
-                      {matched && (
-                        <span className="ml-1.5 font-normal text-[11px] text-slate-500">
-                          {matched.role}
-                        </span>
-                      )}
-                    </p>
-                    <p
-                      className={`text-[11px] text-slate-500 mt-0.5 ${
-                        isExpanded ? 'whitespace-pre-wrap break-words leading-relaxed' : 'truncate'
-                      }`}
-                    >
-                      {item.message_text}
-                    </p>
-                  </div>
-                  <div className="flex flex-col items-end gap-0.5 shrink-0">
-                    <span className="text-[11px] text-slate-400 tabular-nums">
-                      {formatRelativeTime(item.received_at)}
-                    </span>
-                    <span className="text-[10px] font-medium text-[#C2410C]">
-                      {isExpanded ? 'Collapse' : 'Expand'}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       {useSupabase && !loading && processedItems.length === 0 && pendingItems.length === 0 && (
         <div className="bg-white border border-slate-200 rounded-2xl p-4 text-center space-y-1">
           <p className="text-sm font-semibold text-slate-800">Inbox is clear</p>
@@ -823,8 +851,9 @@ export function WhatsappInboxPanel({
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
                   Include both <span className="font-mono">[not_text_big]</span> and{' '}
                   <span className="font-mono">[not_text_lines]</span> (square brackets, not{' '}
-                  <span className="font-mono">{'{...}'}</span>). Raw newlines and quotes from
-                  WhatsApp are repaired automatically by the server.
+                  <span className="font-mono">{'{...}'}</span>). MacroDroid{' '}
+                  <strong>HTTP 202</strong> means queued; <strong>HTTP 200</strong> means
+                  ignored/skipped/duplicate (check the filter notices above).
                 </p>
               </div>
             </div>

@@ -460,7 +460,7 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                 <ToggleRow
                   id="toggle-include-self"
                   label="Include My WhatsApp (What I Said)"
-                  description="Let AI read your second WhatsApp so it knows what you already approved, ordered, or promised."
+                  description="Let AI read messages from Me (PM) (Sachet) and your second WhatsApp so it knows what you already approved, ordered, or promised."
                   checked={settings.includeSelfMessages}
                   onChange={(v) => update('includeSelfMessages', v)}
                 />
