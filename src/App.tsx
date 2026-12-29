@@ -35,7 +35,12 @@ import {
   upsertRoutineCheck,
   upsertSiteLog,
 } from './lib/data-store';
-import { getTodayISO } from './lib/domain-utils';
+import {
+  getTodayISO,
+  isSiteRoutineKeyForItem,
+  makeSiteRoutineKey,
+} from './lib/domain-utils';
+import type { SiteToggleKey } from './lib/jcg-standards';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import type {
   AppTab,
@@ -64,9 +69,10 @@ export default function App() {
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [hasSession, setHasSession] = useState(false);
   const [localModeForced, setLocalModeForced] = useState(!isSupabaseConfigured || autostart);
+  const [loggedOut, setLoggedOut] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
 
-  const useSupabase = isSupabaseConfigured && hasSession && !localModeForced;
+  const useSupabase = isSupabaseConfigured && hasSession && !localModeForced && !loggedOut;
 
   const [workspace, setWorkspace] = useState<WorkspaceData>(() => createSeedWorkspace());
   const [loading, setLoading] = useState(true);
@@ -100,14 +106,20 @@ export default function App() {
       const session = data.session;
       setHasSession(Boolean(session));
       setUserEmail(session?.user?.email ?? null);
-      if (session) setLocalModeForced(false);
+      if (session) {
+        setLocalModeForced(false);
+        setLoggedOut(false);
+      }
       setAuthReady(true);
     });
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
       setHasSession(Boolean(session));
       setUserEmail(session?.user?.email ?? null);
-      if (session) setLocalModeForced(false);
+      if (session) {
+        setLocalModeForced(false);
+        setLoggedOut(false);
+      }
     });
 
     return () => {
@@ -174,51 +186,190 @@ export default function App() {
     };
 
     const prevChecks = workspace.routineChecks;
-    const applyCheck = (
+    const applyChecks = (
       checks: WorkspaceData['routineChecks'],
-      entry: typeof optimistic
+      entries: (typeof optimistic)[]
     ) => {
-      const idx = checks.findIndex(
-        (c) => c.log_date === entry.log_date && c.item_key === entry.item_key
-      );
-      if (idx >= 0) {
-        const next = [...checks];
-        next[idx] = entry;
-        return next;
+      const next = [...checks];
+      for (const entry of entries) {
+        const idx = next.findIndex(
+          (c) => c.log_date === entry.log_date && c.item_key === entry.item_key
+        );
+        if (idx >= 0) next[idx] = entry;
+        else next.push(entry);
       }
-      return [...checks, entry];
+      return next;
     };
+
+    // Sync any existing site-scoped records for this date + itemKey so Routine and Sites stay aligned
+    const matchingScoped = prevChecks.filter(
+      (c) => c.log_date === logDate && isSiteRoutineKeyForItem(c.item_key, itemKey)
+    );
+    const optimisticEntries = [
+      optimistic,
+      ...matchingScoped.map((c) => ({
+        ...c,
+        completed,
+        updated_at: optimistic.updated_at,
+      })),
+    ];
 
     if (useSupabase) {
       setWorkspace((prev) => ({
         ...prev,
-        routineChecks: applyCheck(prev.routineChecks, optimistic),
+        routineChecks: applyChecks(prev.routineChecks, optimisticEntries),
       }));
       try {
-        const saved = await upsertRoutineCheck(true, {
-          log_date: logDate,
-          block_name: blockName,
-          item_key: itemKey,
-          completed,
-        });
+        const savedList = await Promise.all([
+          upsertRoutineCheck(true, {
+            log_date: logDate,
+            block_name: blockName,
+            item_key: itemKey,
+            completed,
+          }),
+          ...matchingScoped.map((c) =>
+            upsertRoutineCheck(true, {
+              log_date: logDate,
+              block_name: c.block_name,
+              item_key: c.item_key,
+              completed,
+            })
+          ),
+        ]);
         setWorkspace((prev) => ({
           ...prev,
-          routineChecks: applyCheck(prev.routineChecks, saved),
+          routineChecks: applyChecks(prev.routineChecks, savedList),
         }));
       } catch (err) {
         setWorkspace((prev) => ({ ...prev, routineChecks: prevChecks }));
         throw err;
       }
     } else {
-      const saved = await upsertRoutineCheck(false, {
-        log_date: logDate,
-        block_name: blockName,
-        item_key: itemKey,
-        completed,
-      });
+      const savedList = await Promise.all([
+        upsertRoutineCheck(false, {
+          log_date: logDate,
+          block_name: blockName,
+          item_key: itemKey,
+          completed,
+        }),
+        ...matchingScoped.map((c) =>
+          upsertRoutineCheck(false, {
+            log_date: logDate,
+            block_name: c.block_name,
+            item_key: c.item_key,
+            completed,
+          })
+        ),
+      ]);
       commitLocal((prev) => ({
         ...prev,
-        routineChecks: applyCheck(prev.routineChecks, saved),
+        routineChecks: applyChecks(prev.routineChecks, savedList),
+      }));
+    }
+  };
+
+  const handleToggleSiteRoutineItem = async (
+    siteId: string,
+    checkKey: SiteToggleKey,
+    blockName: string,
+    itemKey: string,
+    completed: boolean
+  ) => {
+    const scopedKey = makeSiteRoutineKey(siteId, checkKey, itemKey);
+    const updatedAt = new Date().toISOString();
+    const prevChecks = workspace.routineChecks;
+
+    // When checking true from a site sheet, also mark the global Routine item true.
+    // When unchecking false, keep global Routine item true only if another site still has it checked.
+    const otherSiteChecked =
+      !completed &&
+      prevChecks.some(
+        (c) =>
+          c.log_date === logDate &&
+          c.item_key !== scopedKey &&
+          isSiteRoutineKeyForItem(c.item_key, itemKey) &&
+          c.completed
+      );
+    const nextGlobalCompleted = completed ? true : otherSiteChecked;
+
+    const applyChecks = (
+      checks: WorkspaceData['routineChecks'],
+      entries: WorkspaceData['routineChecks']
+    ) => {
+      const next = [...checks];
+      for (const entry of entries) {
+        const idx = next.findIndex(
+          (c) => c.log_date === entry.log_date && c.item_key === entry.item_key
+        );
+        if (idx >= 0) next[idx] = entry;
+        else next.push(entry);
+      }
+      return next;
+    };
+
+    const optimisticScoped = {
+      id: `${logDate}-${scopedKey}`,
+      log_date: logDate,
+      block_name: blockName,
+      item_key: scopedKey,
+      completed,
+      updated_at: updatedAt,
+    };
+    const optimisticGlobal = {
+      id: `${logDate}-${itemKey}`,
+      log_date: logDate,
+      block_name: blockName,
+      item_key: itemKey,
+      completed: nextGlobalCompleted,
+      updated_at: updatedAt,
+    };
+
+    if (useSupabase) {
+      setWorkspace((prev) => ({
+        ...prev,
+        routineChecks: applyChecks(prev.routineChecks, [optimisticScoped, optimisticGlobal]),
+      }));
+      try {
+        const [savedScoped, savedGlobal] = await Promise.all([
+          upsertRoutineCheck(true, {
+            log_date: logDate,
+            block_name: blockName,
+            item_key: scopedKey,
+            completed,
+          }),
+          upsertRoutineCheck(true, {
+            log_date: logDate,
+            block_name: blockName,
+            item_key: itemKey,
+            completed: nextGlobalCompleted,
+          }),
+        ]);
+        setWorkspace((prev) => ({
+          ...prev,
+          routineChecks: applyChecks(prev.routineChecks, [savedScoped, savedGlobal]),
+        }));
+      } catch (err) {
+        setWorkspace((prev) => ({ ...prev, routineChecks: prevChecks }));
+        throw err;
+      }
+    } else {
+      const [savedScoped, savedGlobal] = await Promise.all([
+        upsertRoutineCheck(false, {
+          log_date: logDate,
+          block_name: blockName,
+          item_key: scopedKey,
+          completed,
+        }),
+        upsertRoutineCheck(false, {
+          log_date: logDate,
+          block_name: blockName,
+          item_key: itemKey,
+          completed: nextGlobalCompleted,
+        }),
+      ]);
+      commitLocal((prev) => ({
+        ...prev,
+        routineChecks: applyChecks(prev.routineChecks, [savedScoped, savedGlobal]),
       }));
     }
   };
@@ -429,6 +580,7 @@ export default function App() {
     setHasSession(false);
     setUserEmail(null);
     setLocalModeForced(false);
+    setLoggedOut(true);
   };
 
   if (!authReady) {
@@ -439,11 +591,17 @@ export default function App() {
     );
   }
 
-  if (isSupabaseConfigured && !hasSession && !localModeForced) {
+  if (loggedOut || (isSupabaseConfigured && !hasSession && !localModeForced)) {
     return (
       <AuthGate
-        onAuthenticated={() => setLocalModeForced(false)}
-        onEnterLocalMode={() => setLocalModeForced(true)}
+        onAuthenticated={() => {
+          setLocalModeForced(false);
+          setLoggedOut(false);
+        }}
+        onEnterLocalMode={() => {
+          setLocalModeForced(true);
+          setLoggedOut(false);
+        }}
       />
     );
   }
@@ -507,33 +665,34 @@ export default function App() {
             )}
           </div>
 
-          {useSupabase && (
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="w-full min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Sign Out</span>
-            </button>
-          )}
-
           {isSupabaseConfigured && !useSupabase && (
             <button
               type="button"
-              onClick={() => setLocalModeForced(false)}
+              onClick={() => {
+                setLocalModeForced(false);
+                setLoggedOut(false);
+              }}
               className="w-full min-h-[40px] px-3 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer"
             >
               Sign In to Sync
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="w-full min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Log Out</span>
+          </button>
         </div>
       </aside>
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Compact Sticky Global Header (<= 56px on mobile) */}
-        <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-sm border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-sm border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-3">
           <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 lg:hidden">
             JCG PM Command
           </span>
@@ -552,6 +711,15 @@ export default function App() {
             >
               <BookOpen className="w-4 h-4 text-[#FB923C]" aria-hidden="true" />
               <span>JCG Specs</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              aria-label="Log out"
+              title="Log out"
+              className="lg:hidden min-w-[40px] min-h-[40px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#EA580C]"
+            >
+              <LogOut className="w-4 h-4" aria-hidden="true" />
             </button>
           </div>
         </header>
@@ -604,7 +772,9 @@ export default function App() {
                   sites={workspace.sites}
                   siteLogs={workspace.siteLogs}
                   blockers={workspace.blockers}
+                  routineChecks={workspace.routineChecks}
                   onSaveSiteLog={handleSaveSiteLog}
+                  onToggleSiteRoutineItem={handleToggleSiteRoutineItem}
                   onAddBlockerForSite={(siteId) => {
                     setBlockerDefaultSiteId(siteId);
                     setBlockerModalOpen(true);

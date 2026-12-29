@@ -3,12 +3,19 @@ import test from 'node:test';
 import {
   addDaysISO,
   computeCuringStatus,
+  computeSiteCheckProgress,
   countCompletedRoutine,
   countSiteChecks,
   diffDaysISO,
   formatWhatsAppReport,
+  getSiteCheckLabel,
+  getSiteCheckRoutineItems,
+  isSiteCheckItemCompleted,
   isSiteIncomplete,
+  isSiteRoutineKeyForItem,
+  makeSiteRoutineKey,
 } from './domain-utils';
+import { SITE_TOGGLE_FIELDS, TOTAL_ROUTINE_ITEMS } from './jcg-standards';
 import type { Site, SiteCuringTimer } from '../types/database';
 
 test('date math helpers add and diff calendar days accurately', () => {
@@ -165,3 +172,105 @@ test('formatWhatsAppReport includes date, routine score, logs, and site updates'
   assert.match(text, /6\/6 checks/);
   assert.match(text, /Shifted 1000L drum/);
 });
+
+test('makeSiteRoutineKey and isSiteRoutineKeyForItem isolate scoped keys cleanly', () => {
+  const key = makeSiteRoutineKey('site-kapan', 'morning_ok', 'm1');
+  assert.equal(key, 'site::site-kapan::morning_ok::m1');
+  assert.equal(isSiteRoutineKeyForItem(key, 'm1'), true);
+  assert.equal(isSiteRoutineKeyForItem(key, 'm2'), false);
+  assert.equal(isSiteRoutineKeyForItem('m1', 'm1'), false);
+});
+
+test('getSiteCheckRoutineItems maps all 6 site checks to all 16 unique routine items', () => {
+  const allKeys: string[] = [];
+  for (const field of SITE_TOGGLE_FIELDS) {
+    assert.ok(getSiteCheckLabel(field.key).length > 0);
+    const mapped = getSiteCheckRoutineItems(field.key);
+    assert.ok(mapped.length > 0, `expected items for ${field.key}`);
+    for (const entry of mapped) {
+      allKeys.push(entry.item.key);
+    }
+  }
+  assert.equal(allKeys.length, TOTAL_ROUTINE_ITEMS);
+  assert.equal(new Set(allKeys).size, TOTAL_ROUTINE_ITEMS);
+});
+
+test('isSiteCheckItemCompleted prefers site-scoped value and falls back to global Routine tab', () => {
+  const checks = [
+    {
+      id: 'g1',
+      log_date: '2026-12-28',
+      block_name: 'Morning Launch',
+      item_key: 'm1',
+      completed: true,
+      updated_at: '',
+    },
+    {
+      id: 's1',
+      log_date: '2026-12-28',
+      block_name: 'Morning Launch',
+      item_key: makeSiteRoutineKey('site-kapan', 'morning_ok', 'm1'),
+      completed: false,
+      updated_at: '',
+    },
+    {
+      id: 's2',
+      log_date: '2026-12-28',
+      block_name: 'Morning Launch',
+      item_key: makeSiteRoutineKey('site-kapan', 'morning_ok', 'm2'),
+      completed: true,
+      updated_at: '',
+    },
+  ];
+
+  // Site-scoped false overrides global true
+  assert.equal(
+    isSiteCheckItemCompleted(checks, '2026-12-28', 'site-kapan', 'morning_ok', 'm1'),
+    false
+  );
+  // Another site with no scoped row falls back to global true
+  assert.equal(
+    isSiteCheckItemCompleted(checks, '2026-12-28', 'site-thamel', 'morning_ok', 'm1'),
+    true
+  );
+  // Unset item defaults to false
+  assert.equal(
+    isSiteCheckItemCompleted(checks, '2026-12-28', 'site-kapan', 'morning_ok', 'm3'),
+    false
+  );
+  // Site-scoped rows never double-count the Routine tab score
+  assert.equal(countCompletedRoutine(checks, '2026-12-28'), 1);
+});
+
+test('computeSiteCheckProgress tracks done, total, and allDone accurately', () => {
+  const checks = ['m1', 'm2', 'm3'].map((k, idx) => ({
+    id: `c${idx}`,
+    log_date: '2026-12-28',
+    block_name: 'Morning Launch',
+    item_key: makeSiteRoutineKey('site-kapan', 'morning_ok', k),
+    completed: true,
+    updated_at: '',
+  }));
+
+  const partial = computeSiteCheckProgress(checks, '2026-12-28', 'site-kapan', 'morning_ok');
+  assert.deepEqual(partial, { done: 3, total: 4, allDone: false });
+
+  const complete = computeSiteCheckProgress(
+    [
+      ...checks,
+      {
+        id: 'c3',
+        log_date: '2026-12-28',
+        block_name: 'Morning Launch',
+        item_key: makeSiteRoutineKey('site-kapan', 'morning_ok', 'm4'),
+        completed: true,
+        updated_at: '',
+      },
+    ],
+    '2026-12-28',
+    'site-kapan',
+    'morning_ok'
+  );
+  assert.deepEqual(complete, { done: 4, total: 4, allDone: true });
+});
+

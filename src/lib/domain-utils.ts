@@ -5,7 +5,15 @@ import type {
   Site,
   SiteCuringTimer,
 } from '../types/database';
-import { CURING_RULES, ROUTINE_BLOCKS, TOTAL_ROUTINE_ITEMS } from './jcg-standards';
+import {
+  CURING_RULES,
+  ROUTINE_BLOCKS,
+  SITE_CHECK_ROUTINE_MAP,
+  SITE_TOGGLE_FIELDS,
+  TOTAL_ROUTINE_ITEMS,
+  type RoutineItemDef,
+  type SiteToggleKey,
+} from './jcg-standards';
 
 /**
  * Returns local calendar date formatted as YYYY-MM-DD.
@@ -148,6 +156,88 @@ export function countSiteChecks(log: PmSiteLog | undefined): number {
 
 export function isSiteIncomplete(log: PmSiteLog | undefined): boolean {
   return countSiteChecks(log) < 6;
+}
+
+const SITE_ROUTINE_PREFIX = 'site::';
+
+/**
+ * Encodes a site-scoped routine check item inside the shared daily_routine_checks
+ * item_key namespace so it persists cleanly in both localStorage and Supabase
+ * without requiring schema migrations or double-counting Routine totals.
+ */
+export function makeSiteRoutineKey(
+  siteId: string,
+  checkKey: SiteToggleKey,
+  itemKey: string
+): string {
+  return `${SITE_ROUTINE_PREFIX}${siteId}::${checkKey}::${itemKey}`;
+}
+
+export function isSiteRoutineKeyForItem(
+  storedItemKey: string,
+  itemKey: string
+): boolean {
+  return (
+    storedItemKey.startsWith(SITE_ROUTINE_PREFIX) &&
+    storedItemKey.endsWith(`::${itemKey}`)
+  );
+}
+
+export function getSiteCheckLabel(checkKey: SiteToggleKey): string {
+  return SITE_TOGGLE_FIELDS.find((f) => f.key === checkKey)?.label ?? checkKey;
+}
+
+export interface MappedRoutineItem {
+  time: string;
+  blockName: string;
+  item: RoutineItemDef;
+}
+
+export function getSiteCheckRoutineItems(
+  checkKey: SiteToggleKey
+): MappedRoutineItem[] {
+  const keys = SITE_CHECK_ROUTINE_MAP[checkKey] ?? [];
+  const lookup = new Map<string, MappedRoutineItem>();
+  for (const block of ROUTINE_BLOCKS) {
+    for (const item of block.items) {
+      lookup.set(item.key, { time: block.time, blockName: block.blockName, item });
+    }
+  }
+  return keys
+    .map((k) => lookup.get(k))
+    .filter((entry): entry is MappedRoutineItem => Boolean(entry));
+}
+
+export function isSiteCheckItemCompleted(
+  checks: DailyRoutineCheck[],
+  logDate: string,
+  siteId: string,
+  checkKey: SiteToggleKey,
+  itemKey: string
+): boolean {
+  const scopedKey = makeSiteRoutineKey(siteId, checkKey, itemKey);
+  const scoped = checks.find(
+    (c) => c.log_date === logDate && c.item_key === scopedKey
+  );
+  if (scoped) return scoped.completed;
+  const global = checks.find(
+    (c) => c.log_date === logDate && c.item_key === itemKey
+  );
+  return global?.completed ?? false;
+}
+
+export function computeSiteCheckProgress(
+  checks: DailyRoutineCheck[],
+  logDate: string,
+  siteId: string,
+  checkKey: SiteToggleKey
+): { done: number; total: number; allDone: boolean } {
+  const items = getSiteCheckRoutineItems(checkKey);
+  const total = items.length;
+  const done = items.filter(({ item }) =>
+    isSiteCheckItemCompleted(checks, logDate, siteId, checkKey, item.key)
+  ).length;
+  return { done, total, allDone: total > 0 && done === total };
 }
 
 /**

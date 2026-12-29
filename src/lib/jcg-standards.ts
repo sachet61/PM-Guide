@@ -209,6 +209,19 @@ export const SITE_TOGGLE_FIELDS = [
 
 export type SiteToggleKey = (typeof SITE_TOGGLE_FIELDS)[number]['key'];
 
+/**
+ * Maps each of the 6 site check buttons on the Sites tab directly to the
+ * required routine items from ROUTINE_BLOCKS (exact same source of truth).
+ */
+export const SITE_CHECK_ROUTINE_MAP: Record<SiteToggleKey, string[]> = {
+  morning_ok: ['m1', 'm2', 'm3', 'm4'],
+  tech_drawing_ok: ['d1', 'd2', 'd3'],
+  client_updated: ['d4', 'd5'],
+  erp_dsr_ok: ['a1', 'a2'],
+  bill_stock_ok: ['a3', 'a4', 'a5'],
+  tomorrow_ordered: ['e1', 'e2'],
+};
+
 export interface HoldPointDef {
   code: string;
   title: string;

@@ -15,6 +15,7 @@ import {
 } from '../lib/jcg-standards';
 import type {
   Blocker,
+  DailyRoutineCheck,
   EngineerName,
   FocusTag,
   PmSiteLog,
@@ -22,15 +23,123 @@ import type {
   Site,
 } from '../types/database';
 import { SaveIndicator } from './SaveIndicator';
+import { SiteCheckSheetModal } from './SiteCheckSheetModal';
+
+const LONG_PRESS_MS = 480;
+const MOVE_CANCEL_PX = 10;
+
+interface LongPressCheckButtonProps {
+  label: string;
+  active: boolean;
+  onShortTap: () => void;
+  onLongPress: () => void;
+}
+
+function LongPressCheckButton({
+  label,
+  active,
+  onShortTap,
+  onLongPress,
+}: LongPressCheckButtonProps) {
+  const timerRef = useRef<number | null>(null);
+  const startPosRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressClickRef = useRef(false);
+  const [holding, setHolding] = useState(false);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startPosRef.current = null;
+    setHolding(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    suppressClickRef.current = false;
+    startPosRef.current = { x: e.clientX, y: e.clientY };
+    setHolding(true);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      startPosRef.current = null;
+      suppressClickRef.current = true;
+      setHolding(false);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(25);
+      }
+      onLongPress();
+    }, LONG_PRESS_MS);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!startPosRef.current || timerRef.current === null) return;
+    const dx = e.clientX - startPosRef.current.x;
+    const dy = e.clientY - startPosRef.current.y;
+    if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) {
+      suppressClickRef.current = true;
+      clearTimer();
+    }
+  };
+
+  const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (suppressClickRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressClickRef.current = false;
+      return;
+    }
+    onShortTap();
+  };
+
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={clearTimer}
+      onPointerCancel={clearTimer}
+      onPointerLeave={clearTimer}
+      onClick={handleClick}
+      onContextMenu={(e) => e.preventDefault()}
+      className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold transition-all duration-150 whitespace-nowrap truncate cursor-pointer select-none touch-manipulation focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#EA580C] ${
+        holding ? 'scale-[0.97]' : ''
+      } ${
+        active
+          ? 'bg-emerald-700 border-emerald-700 text-white'
+          : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-400 hover:bg-white'
+      }`}
+    >
+      {active ? `✓ ${label}` : label}
+    </button>
+  );
+}
 
 interface SitesTabProps {
   logDate: string;
   sites: Site[];
   siteLogs: PmSiteLog[];
   blockers: Blocker[];
+  routineChecks: DailyRoutineCheck[];
   onSaveSiteLog: (
     siteId: string,
     patch: Partial<Omit<PmSiteLog, 'id' | 'log_date' | 'site_id' | 'updated_at'>>
+  ) => Promise<void>;
+  onToggleSiteRoutineItem: (
+    siteId: string,
+    checkKey: SiteToggleKey,
+    blockName: string,
+    itemKey: string,
+    completed: boolean
   ) => Promise<void>;
   onAddBlockerForSite: (siteId: string) => void;
   onOpenSopForSite: (siteId: string) => void;
@@ -43,6 +152,7 @@ interface SiteCardProps {
   onSave: (
     patch: Partial<Omit<PmSiteLog, 'id' | 'log_date' | 'site_id' | 'updated_at'>>
   ) => Promise<void>;
+  onOpenChecklist: (checkKey: SiteToggleKey) => void;
   onAddBlocker: () => void;
   onOpenSop: () => void;
   logDate: string;
@@ -53,6 +163,7 @@ function SiteCard({
   log,
   openBlockerCount,
   onSave,
+  onOpenChecklist,
   onAddBlocker,
   onOpenSop,
   logDate,
@@ -174,24 +285,18 @@ function SiteCard({
           </div>
         </div>
 
-        {/* 6 Fast 1-Tap Toggle Buttons */}
+        {/* 6 Fast 1-Tap Toggle Buttons (Hold ~480ms for checklist) */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
           {SITE_TOGGLE_FIELDS.map((field) => {
             const active = Boolean(log?.[field.key]);
             return (
-              <button
+              <LongPressCheckButton
                 key={field.key}
-                type="button"
-                aria-pressed={active}
-                onClick={() => handleToggle(field.key)}
-                className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#EA580C] ${
-                  active
-                    ? 'bg-emerald-700 border-emerald-700 text-white'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-400 hover:bg-white'
-                }`}
-              >
-                {active ? `✓ ${field.label}` : field.label}
-              </button>
+                label={field.label}
+                active={active}
+                onShortTap={() => handleToggle(field.key)}
+                onLongPress={() => onOpenChecklist(field.key)}
+              />
             );
           })}
         </div>
@@ -294,13 +399,25 @@ export function SitesTab({
   sites,
   siteLogs,
   blockers,
+  routineChecks,
   onSaveSiteLog,
+  onToggleSiteRoutineItem,
   onAddBlockerForSite,
   onOpenSopForSite,
 }: SitesTabProps) {
   const [engineerFilter, setEngineerFilter] = useState<'All' | EngineerName>('All');
   const [incompleteOnly, setIncompleteOnly] = useState(false);
   const [search, setSearch] = useState('');
+  const [activeSheet, setActiveSheet] = useState<{
+    siteId: string;
+    checkKey: SiteToggleKey;
+  } | null>(null);
+  const [sheetSaveState, setSheetSaveState] = useState<SaveState>('idle');
+
+  const activeSheetSite = useMemo(
+    () => (activeSheet ? sites.find((s) => s.id === activeSheet.siteId) ?? null : null),
+    [activeSheet, sites]
+  );
 
   const logMap = useMemo(() => {
     const map = new Map<string, PmSiteLog>();
@@ -395,6 +512,10 @@ export function SitesTab({
           </div>
         </div>
 
+        <p className="text-xs text-slate-500">
+          Tap any check to toggle · Hold a check button (~0.5s) to open its required routine checklist.
+        </p>
+
         <div className="relative">
           <Search
             className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -441,6 +562,10 @@ export function SitesTab({
                     log={logMap.get(site.id)}
                     openBlockerCount={blockerCountMap.get(site.id) ?? 0}
                     onSave={(patch) => onSaveSiteLog(site.id, patch)}
+                    onOpenChecklist={(checkKey) => {
+                      setSheetSaveState('idle');
+                      setActiveSheet({ siteId: site.id, checkKey });
+                    }}
                     onAddBlocker={() => onAddBlockerForSite(site.id)}
                     onOpenSop={() => onOpenSopForSite(site.id)}
                   />
@@ -450,6 +575,28 @@ export function SitesTab({
           ))}
         </div>
       )}
+
+      <SiteCheckSheetModal
+        open={Boolean(activeSheet && activeSheetSite)}
+        site={activeSheetSite}
+        checkKey={activeSheet?.checkKey ?? null}
+        logDate={logDate}
+        routineChecks={routineChecks}
+        saveState={sheetSaveState}
+        onToggleItem={async (siteId, checkKey, blockName, itemKey, completed) => {
+          setSheetSaveState('saving');
+          try {
+            await onToggleSiteRoutineItem(siteId, checkKey, blockName, itemKey, completed);
+            setSheetSaveState('saved');
+          } catch {
+            setSheetSaveState('error');
+          }
+        }}
+        onMarkComplete={async (siteId, checkKey) => {
+          await onSaveSiteLog(siteId, { [checkKey]: true });
+        }}
+        onClose={() => setActiveSheet(null)}
+      />
     </div>
   );
 }
