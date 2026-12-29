@@ -40,6 +40,8 @@ export interface AppSettings {
   autoDailySummaryEnabled: boolean;
   /** Maximum pending WhatsApp messages sent in a single Gemini batch call (5–50). */
   maxBatchSize: number;
+  /** Auto-archive zero-action, non-urgent messages directly into Applied (keeps in AI context). */
+  autoArchiveInfoOnly: boolean;
   /** Include messages from the PM's own WhatsApp ("what I did & said"). */
   includeSelfMessages: boolean;
   /** When true, ignore incoming WhatsApp messages that do not match whatsappContacts. */
@@ -60,6 +62,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   useFullContextEnabled: true,
   autoDailySummaryEnabled: true,
   maxBatchSize: 30,
+  autoArchiveInfoOnly: true,
   includeSelfMessages: true,
   onlyAllowedContacts: false,
   whatsappContacts: DEFAULT_WA_CONTACTS.map((c) => ({ ...c })),
@@ -150,6 +153,7 @@ export function sanitizeAppSettings(
       base.autoDailySummaryEnabled
     ),
     maxBatchSize: clampInt(obj.maxBatchSize, 5, 50, base.maxBatchSize),
+    autoArchiveInfoOnly: asBool(obj.autoArchiveInfoOnly, base.autoArchiveInfoOnly),
     includeSelfMessages: asBool(obj.includeSelfMessages, base.includeSelfMessages),
     onlyAllowedContacts: asBool(obj.onlyAllowedContacts, base.onlyAllowedContacts),
     whatsappContacts: sanitizeWhatsappContacts(

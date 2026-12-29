@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   appendNoteLine,
   buildAiWorkspaceSnapshot,
+  isDuplicateBlockerAction,
+  isDuplicateCuringTimerAction,
   sanitizeAiActions,
 } from './ai-actions';
 import type { WorkspaceData } from '../types/database';
@@ -208,4 +210,46 @@ test('sanitizeAiActions accepts valid typed actions and drops invalid targets', 
   assert.equal(sanitized[6].dueDate, null);
   assert.equal(sanitized[7].blockerId, 'b-open');
   assert.equal(sanitized[8].elementType, 'Staircase');
+});
+
+test('normalized note, blocker, and curing timer dedupe prevents duplicate entries', () => {
+  assert.equal(
+    appendNoteLine('Deliver 40 bags Shivam OPC cement to Kapan', 'deliver 40 bags shivam opc cement to kapan!'),
+    'Deliver 40 bags Shivam OPC cement to Kapan'
+  );
+  assert.equal(
+    appendNoteLine('Bhaisepati JCB arrival confirmed 8 AM', 'Bhaisepati JCB arrival confirmed 8 AM tomorrow'),
+    'Bhaisepati JCB arrival confirmed 8 AM'
+  );
+
+  const ws = makeWorkspace();
+  assert.equal(
+    isDuplicateBlockerAction(
+      { siteId: 'site-thimi', title: 'Wait for revised staircase PDF!' },
+      ws.blockers
+    ),
+    true
+  );
+  assert.equal(
+    isDuplicateBlockerAction(
+      { siteId: 'site-kapan', title: 'Cement delivered' },
+      ws.blockers
+    ),
+    false // resolved blockers may be re-opened
+  );
+  assert.equal(
+    isDuplicateCuringTimerAction(
+      {
+        siteId: 'site-kapan',
+        elementType: 'Slab',
+        elementLabel: '1st Slab',
+        castDate: '2026-12-15',
+      },
+      ws.curingTimers
+    ),
+    true
+  );
+
+  const snapWithWa = buildAiWorkspaceSnapshot(ws, '2026-12-29', 'Today Recap: Halchowk pour done.');
+  assert.equal(snapWithWa.recentWhatsappContext, 'Today Recap: Halchowk pour done.');
 });

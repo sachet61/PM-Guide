@@ -10,6 +10,7 @@ import {
   type AiChatTurn,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
+import { selectRelevantSkills } from './jcg-skills.ts';
 import { resolveCostEfficientModel } from './whatsapp-batch.ts';
 
 export const AI_SERVER_TIMEOUT_MS = 22_000;
@@ -365,6 +366,9 @@ export function normalizeAndValidateSnapshot(
       },
       openBlockers: openBlockers as AiWorkspaceSnapshot['openBlockers'],
       activeTimers: activeTimers as AiWorkspaceSnapshot['activeTimers'],
+      ...(typeof s.recentWhatsappContext === 'string' && s.recentWhatsappContext.trim()
+        ? { recentWhatsappContext: s.recentWhatsappContext.trim().slice(0, 1000) }
+        : {}),
     },
   };
 }
@@ -546,9 +550,14 @@ export async function handleAiChatRequest(params: {
   }
 
   const history = normalizeHistory(record.history);
+  const skills = selectRelevantSkills(
+    [message, ...history.map((h) => h.text)].join('\n'),
+    3
+  );
   const promptInput = [
     `ACTIVE_LOG_DATE: ${snapshot.logDate}`,
     `WORKSPACE_SNAPSHOT_JSON: ${JSON.stringify(snapshot)}`,
+    ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
     `RECENT_CHAT:\n${
       history.length > 0
         ? history.map((t) => `${t.role === 'user' ? 'PM' : 'Assistant'}: ${t.text}`).join('\n')

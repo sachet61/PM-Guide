@@ -24,6 +24,7 @@ import {
 } from '../lib/ai-actions';
 import { formatDateShort } from '../lib/domain-utils';
 import { supabase } from '../lib/supabase';
+import { extractManagedContextBlock } from '../lib/whatsapp-context';
 import type { WorkspaceData } from '../types/database';
 import { WhatsappInboxPanel } from './WhatsappInboxPanel';
 
@@ -138,7 +139,14 @@ export function AiHelperDrawer({
         role: m.role,
         text: m.text.slice(0, AI_MAX_HISTORY_ITEM_LEN),
       }));
-    const snapshot = buildAiWorkspaceSnapshot(workspace, logDate);
+    const activeSummary = workspace.dailySummaries.find((s) => s.log_date === logDate);
+    const waRecap = [
+      extractManagedContextBlock(activeSummary?.general_log),
+      extractManagedContextBlock(activeSummary?.tomorrow_priorities),
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const snapshot = buildAiWorkspaceSnapshot(workspace, logDate, waRecap);
     const snapshotJson = JSON.stringify(snapshot);
     if (new TextEncoder().encode(snapshotJson).byteLength > AI_MAX_SNAPSHOT_BYTES) {
       setError('Workspace snapshot exceeded size limit. Please shorten today\'s notes and retry.');

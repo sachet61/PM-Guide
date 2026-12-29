@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AiWorkspaceSnapshot } from './ai-actions.ts';
+import { selectRelevantSkills } from './jcg-skills.ts';
 import {
   computeWhatsappDedupeKey,
   evaluateBatchCooldown,
+  isRecentDuplicateWhatsappMessage,
   resolveBatchIntervalMinutes,
   resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
   selectNextBatchRows,
+  shouldAutoArchiveProcessedItem,
   validateWhatsappIngestPayload,
   WA_DEFAULT_INTERVAL_MINUTES,
   WA_DEFAULT_MODEL,
@@ -404,4 +407,80 @@ test('managed context block upsert/extract preserves manual PM notes without dup
     'Today Recap:\n- Cement confirmed\n- Steel delivered at Thimi'
   );
   assert.equal(updated.split('--- WhatsApp Daily Context ---').length - 1, 1);
+});
+
+test('isRecentDuplicateWhatsappMessage catches cross-bucket & stacked banners without dropping new lines', () => {
+  const now = Date.parse('2026-12-29T10:05:00.000Z');
+  const recent = [
+    {
+      sender: 'JCG-Internal – Milan',
+      group_name: 'Khumaltar Site',
+      message_text: 'Tile return approx 30 boxes ready',
+      received_at: '2026-12-29T10:01:58.000Z',
+    },
+  ];
+
+  // Crossed 2-minute bucket boundary -> still caught within 15 min window
+  assert.equal(
+    isRecentDuplicateWhatsappMessage(
+      {
+        sender: 'JCG-Internal – Milan (2 messages)',
+        groupName: 'Khumaltar Site',
+        messageText: 'Milan: Tile return approx 30 boxes ready',
+      },
+      recent,
+      15 * 60_000,
+      now
+    ),
+    true
+  );
+
+  // Stacked banner WITH a genuinely new second line -> NOT duplicate
+  assert.equal(
+    isRecentDuplicateWhatsappMessage(
+      {
+        sender: 'JCG-Internal – Milan (2 messages)',
+        groupName: 'Khumaltar Site',
+        messageText: 'Milan: Tile return approx 30 boxes ready\nMilan: Driver reached gate',
+      },
+      recent,
+      15 * 60_000,
+      now
+    ),
+    false
+  );
+});
+
+test('shouldAutoArchiveProcessedItem archives only non-urgent 0-action items and selectRelevantSkills matches domain keywords', () => {
+  assert.equal(
+    shouldAutoArchiveProcessedItem({
+      id: '1',
+      siteId: 'site-kapan',
+      siteName: 'Kapan',
+      priority: 'Normal',
+      summary: 'Noted thanks.',
+      watchOut: '',
+      draftReply: '',
+      actions: [],
+    }),
+    true
+  );
+  assert.equal(
+    shouldAutoArchiveProcessedItem({
+      id: '2',
+      siteId: 'site-kapan',
+      siteName: 'Kapan',
+      priority: 'High',
+      summary: 'Urgent pour pause.',
+      watchOut: '',
+      draftReply: '',
+      actions: [],
+    }),
+    false
+  );
+
+  const skills = selectRelevantSkills('Bhainsepati slab dhalan curing & Shivam OPC bill', 3);
+  assert.equal(skills.skillIds.includes('site_aliases'), true);
+  assert.equal(skills.skillIds.includes('concrete_curing'), true);
+  assert.equal(skills.skillIds.includes('erp_billing_stock'), true);
 });

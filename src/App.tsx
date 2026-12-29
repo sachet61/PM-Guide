@@ -38,7 +38,12 @@ import {
   upsertRoutineCheck,
   upsertSiteLog,
 } from './lib/data-store';
-import { appendNoteLine, type AiChatAction } from './lib/ai-actions';
+import {
+  appendNoteLine,
+  isDuplicateBlockerAction,
+  isDuplicateCuringTimerAction,
+  type AiChatAction,
+} from './lib/ai-actions';
 import {
   getTodayISO,
   isSiteRoutineKeyForItem,
@@ -654,32 +659,70 @@ export default function App() {
         );
         summaryChanged = true;
       } else if (action.type === 'create_blocker' && action.siteId && action.title) {
-        const site = workspace.sites.find((s) => s.id === action.siteId);
-        newBlockers.push({
-          site_id: action.siteId,
-          category: action.category ?? 'General',
-          title: action.title,
-          assigned_to: action.assignedTo || site?.engineer_name || 'PM',
-          due_date: action.dueDate ?? null,
-        });
+        if (
+          !isDuplicateBlockerAction(
+            { siteId: action.siteId, title: action.title },
+            [
+              ...workspace.blockers,
+              ...newBlockers.map((nb) => ({
+                site_id: nb.site_id,
+                title: nb.title,
+                status: 'Open',
+              })),
+            ]
+          )
+        ) {
+          const site = workspace.sites.find((s) => s.id === action.siteId);
+          newBlockers.push({
+            site_id: action.siteId,
+            category: action.category ?? 'General',
+            title: action.title,
+            assigned_to: action.assignedTo || site?.engineer_name || 'PM',
+            due_date: action.dueDate ?? null,
+          });
+        }
       } else if (action.type === 'resolve_blocker' && action.blockerId) {
-        resolveIds.push(action.blockerId);
+        if (!resolveIds.includes(action.blockerId)) {
+          resolveIds.push(action.blockerId);
+        }
       } else if (
         action.type === 'create_curing_timer' &&
         action.siteId &&
         action.elementType &&
         action.elementLabel
       ) {
-        const rule = CURING_RULES[action.elementType];
-        newTimers.push({
-          site_id: action.siteId,
-          element_type: action.elementType,
-          element_label: action.elementLabel,
-          cast_or_start_date: action.castDate || logDate,
-          deshutter_days: rule.deshutterDays,
-          curing_days: rule.curingDays,
-          completed: false,
-        });
+        const castDate = action.castDate || logDate;
+        if (
+          !isDuplicateCuringTimerAction(
+            {
+              siteId: action.siteId,
+              elementType: action.elementType,
+              elementLabel: action.elementLabel,
+              castDate,
+            },
+            [
+              ...workspace.curingTimers,
+              ...newTimers.map((nt) => ({
+                site_id: nt.site_id,
+                element_type: nt.element_type,
+                element_label: nt.element_label,
+                cast_or_start_date: nt.cast_or_start_date,
+                completed: false,
+              })),
+            ]
+          )
+        ) {
+          const rule = CURING_RULES[action.elementType];
+          newTimers.push({
+            site_id: action.siteId,
+            element_type: action.elementType,
+            element_label: action.elementLabel,
+            cast_or_start_date: castDate,
+            deshutter_days: rule.deshutterDays,
+            curing_days: rule.curingDays,
+            completed: false,
+          });
+        }
       }
     }
 

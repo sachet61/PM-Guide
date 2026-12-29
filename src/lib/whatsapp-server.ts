@@ -13,6 +13,7 @@ import {
   withTimeout,
   type AiHandlerResult,
 } from './ai-server.ts';
+import { selectRelevantSkills } from './jcg-skills.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
 import { loadServerAppSettings } from './settings-server.ts';
 import {
@@ -20,9 +21,11 @@ import {
   WA_FAST_CONTEXT_HISTORY,
   WA_MAX_ATTEMPTS,
   evaluateBatchCooldown,
+  isRecentDuplicateWhatsappMessage,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
   selectNextBatchRows,
+  shouldAutoArchiveProcessedItem,
   validateWhatsappIngestPayload,
   type PendingWhatsappRow,
 } from './whatsapp-batch.ts';
@@ -49,7 +52,7 @@ const WA_BATCH_SYSTEM_INSTRUCTION = [
   'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, checkKey, and blockerId values from the snapshot.',
   'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or `CEO / Director` / `Client` escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
   'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` concise (under 100 chars) and omit `draftReply` for Low/routine messages.',
-  'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Do not invent site IDs or blocker IDs.',
+  'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Check `STORED_CONTEXT_MESSAGES` (`status: "Applied"` / `summary`), `OPEN_BLOCKERS`, `ROUTINE_KEYS`, and `SITES.checks` — do NOT emit duplicate blockers, notes, or checks already marked `true` or already `Applied`.',
   'In `dailyContext`: synthesize stored messages from today (history + new batch, including what the PM said/did) plus yesterday carryover into concise bullets: `daySummary` (under 400 chars), `watchOuts` (under 300 chars), and `nextDayPriorities` (under 400 chars).',
 ].join('\n');
 
@@ -210,6 +213,44 @@ export async function handleWhatsappIngestRequest(params: {
       body: {
         error:
           'Database queue is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+      },
+    };
+  }
+
+  const fifteenMinAgoISO = new Date(Date.now() - 15 * 60_000).toISOString();
+  const recentRes = await sb
+    .from('whatsapp_inbox')
+    .select('sender, group_name, message_text, received_at')
+    .gte('received_at', fifteenMinAgoISO)
+    .in('status', ['Pending', 'Processed', 'Applied'])
+    .order('received_at', { ascending: false })
+    .limit(15);
+
+  if (
+    !recentRes.error &&
+    Array.isArray(recentRes.data) &&
+    isRecentDuplicateWhatsappMessage(
+      {
+        sender: storedSender,
+        groupName: validation.data.groupName,
+        messageText: validation.data.messageText,
+      },
+      recentRes.data as {
+        sender: string;
+        group_name: string;
+        message_text: string;
+        received_at: string;
+      }[]
+    )
+  ) {
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        queued: false,
+        duplicate: true,
+        id: null,
+        note: 'Duplicate or already-covered notification inside 15-min window.',
       },
     };
   }
@@ -416,7 +457,15 @@ export async function handleWhatsappProcessRequest(params: {
   const yesterdayISO = shiftDateISO(todayISO, -1);
   const historySinceISO = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString();
 
-  const [sitesRes, blockersRes, timersRes, summariesRes, historyRes] = await Promise.all([
+  const [
+    sitesRes,
+    blockersRes,
+    timersRes,
+    summariesRes,
+    historyRes,
+    routineTodayRes,
+    siteLogsTodayRes,
+  ] = await Promise.all([
     sb.from('sites').select('id, name, engineer_name').eq('is_active', true).limit(20),
     sb
       .from('blockers')
@@ -441,6 +490,16 @@ export async function handleWhatsappProcessRequest(params: {
           .order('received_at', { ascending: false })
           .limit(WA_FAST_CONTEXT_HISTORY)
       : Promise.resolve({ data: [], error: null }),
+    sb
+      .from('daily_routine_checks')
+      .select('item_key, completed')
+      .eq('log_date', todayISO)
+      .limit(25),
+    sb
+      .from('pm_site_logs')
+      .select('site_id, focus_tag, morning_ok, tech_drawing_ok, client_updated, erp_dsr_ok, bill_stock_ok, tomorrow_ordered')
+      .eq('log_date', todayISO)
+      .limit(20),
   ]);
 
   const sitesList = (sitesRes.data ?? []) as {
@@ -449,6 +508,26 @@ export async function handleWhatsappProcessRequest(params: {
     engineer_name: string;
   }[];
   const siteMap = new Map(sitesList.map((s) => [s.id, s]));
+
+  const routineDoneMap = new Map(
+    ((routineTodayRes.data ?? []) as { item_key: string; completed: boolean }[]).map(
+      (r) => [r.item_key, Boolean(r.completed)]
+    )
+  );
+  const siteLogTodayMap = new Map(
+    (
+      (siteLogsTodayRes.data ?? []) as {
+        site_id: string;
+        focus_tag: AiWorkspaceSnapshot['sites'][number]['focusTag'];
+        morning_ok: boolean;
+        tech_drawing_ok: boolean;
+        client_updated: boolean;
+        erp_dsr_ok: boolean;
+        bill_stock_ok: boolean;
+        tomorrow_ordered: boolean;
+      }[]
+    ).map((l) => [l.site_id, l])
+  );
 
   const summaryRows = (summariesRes.data ?? []) as {
     log_date: string;
@@ -493,23 +572,26 @@ export async function handleWhatsappProcessRequest(params: {
         blockName: b.blockName,
         time: b.time,
         title: item.title.slice(0, 80),
-        completed: false,
+        completed: routineDoneMap.get(item.key) ?? false,
       }))
     ),
-    sites: sitesList.map((s) => ({
-      id: s.id,
-      name: s.name,
-      engineer: s.engineer_name,
-      focusTag: 'Normal',
-      checks: {
-        morning_ok: false,
-        tech_drawing_ok: false,
-        client_updated: false,
-        erp_dsr_ok: false,
-        bill_stock_ok: false,
-        tomorrow_ordered: false,
-      },
-    })),
+    sites: sitesList.map((s) => {
+      const todaySiteLog = siteLogTodayMap.get(s.id);
+      return {
+        id: s.id,
+        name: s.name,
+        engineer: s.engineer_name,
+        focusTag: todaySiteLog?.focus_tag ?? 'Normal',
+        checks: {
+          morning_ok: todaySiteLog?.morning_ok ?? false,
+          tech_drawing_ok: todaySiteLog?.tech_drawing_ok ?? false,
+          client_updated: todaySiteLog?.client_updated ?? false,
+          erp_dsr_ok: todaySiteLog?.erp_dsr_ok ?? false,
+          bill_stock_ok: todaySiteLog?.bill_stock_ok ?? false,
+          tomorrow_ordered: todaySiteLog?.tomorrow_ordered ?? false,
+        },
+      };
+    }),
     dailySummary: {
       generalLog: (todaySummaryRow?.general_log ?? '').slice(0, 800),
       ceoSimonNotes: (todaySummaryRow?.ceo_simon_sync_notes ?? '').slice(0, 400),
@@ -586,16 +668,24 @@ export async function handleWhatsappProcessRequest(params: {
       name: contact?.displayName || stripSelfWhatsappPrefix(r.sender),
       group: r.group_name,
       site: r.ai_site_name,
+      status: r.status,
+      summary: (r.ai_summary || '').slice(0, 120),
       text: r.message_text.slice(0, 180),
     };
   });
 
+  const skills = selectRelevantSkills(
+    batchPayload.map((b) => `${b.group} ${b.text}`).join('\n'),
+    3
+  );
+
   const promptInput = [
     `ACTIVE_DATE: ${todayISO} (Timezone: ${process.env.APP_TIMEZONE || 'Asia/Kathmandu'})`,
-    `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer })))}`,
-    `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title })))}`,
+    `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer, focus: s.focusTag, checks: s.checks })))}`,
+    `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title, done: r.completed })))}`,
     `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
     `ACTIVE_TIMERS: ${JSON.stringify(snapshot.activeTimers.map((t) => ({ site: t.siteName, label: t.elementLabel, castDate: t.castDate })))}`,
+    ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
     `YESTERDAY_CARRYOVER (${yesterdayISO}): ${JSON.stringify({
       generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 500),
       tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 500),
@@ -646,13 +736,22 @@ export async function handleWhatsappProcessRequest(params: {
     const dailyContext = sanitizeWhatsappDailyContext(parsed);
     const resultMap = new Map(sanitized.map((r) => [r.id, r]));
 
+    let archivedInfoCount = 0;
+    let actionableCount = 0;
+
     await Promise.all(
       pendingRows.map((row) => {
         const res = resultMap.get(row.id);
+        const autoArchive =
+          appSettings.autoArchiveInfoOnly &&
+          (!res || shouldAutoArchiveProcessedItem(res));
+        if (autoArchive) archivedInfoCount++;
+        else actionableCount++;
+
         return sb
           .from('whatsapp_inbox')
           .update({
-            status: 'Processed',
+            status: autoArchive ? 'Applied' : 'Processed',
             ai_site_id: res?.siteId ?? null,
             ai_site_name: res?.siteName ?? '',
             ai_priority: res?.priority ?? 'Normal',
@@ -712,6 +811,9 @@ export async function handleWhatsappProcessRequest(params: {
       headers: { 'Cache-Control': 'no-store' },
       body: {
         processed: pendingRows.length,
+        archivedInfoCount,
+        actionableCount,
+        skillsUsed: skills.skillIds,
         remainingPending,
         contextMessagesRead: contextHistoryPayload.length,
         dailyContextUpdated: Boolean(dailyContext),

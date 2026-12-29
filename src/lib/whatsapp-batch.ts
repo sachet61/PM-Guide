@@ -573,3 +573,94 @@ export function sanitizeWhatsappDailyContext(rawParsed: unknown): WhatsappDailyC
   if (!daySummary && !watchOuts && !nextDayPriorities) return null;
   return { daySummary, watchOuts, nextDayPriorities };
 }
+
+export function normalizeWhatsappChatKey(
+  sender: string | null | undefined,
+  groupName: string | null | undefined
+): string {
+  const cleanGroup = (groupName ?? '')
+    .trim()
+    .replace(/\(\d+\s+(?:new\s+)?messages?\)$/i, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  if (cleanGroup) return cleanGroup;
+
+  return (sender ?? '')
+    .trim()
+    .replace(/^you:\s*/i, '')
+    .replace(/\(\d+\s+(?:new\s+)?messages?\)$/i, '')
+    .replace(/:\s*[^:]{1,40}$/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function normalizeWhatsappLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^[^:\n]{1,40}:\s+/, '')
+        .replace(/\s+/g, ' ')
+        .toLowerCase()
+    )
+    .filter(Boolean);
+}
+
+/**
+ * Detects duplicate WhatsApp notifications that cross fixed 2-minute bucket edges
+ * or repeat lines inside stacked Android notification banners within `windowMs`.
+ * Returns false whenever a stacked banner contains at least one genuinely new line.
+ */
+export function isRecentDuplicateWhatsappMessage(
+  candidate: { sender: string; groupName: string; messageText: string },
+  recentRows: {
+    sender: string;
+    group_name: string;
+    message_text: string;
+    received_at: string;
+  }[],
+  windowMs = 15 * 60_000,
+  nowMs = Date.now()
+): boolean {
+  if (!Array.isArray(recentRows) || recentRows.length === 0) return false;
+  const targetChat = normalizeWhatsappChatKey(candidate.sender, candidate.groupName);
+  const fullNormalized = candidate.messageText.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!fullNormalized) return false;
+  const incomingLines = normalizeWhatsappLines(candidate.messageText);
+
+  const seenFullTexts = new Set<string>();
+  const seenLines = new Set<string>();
+
+  for (const row of recentRows) {
+    const rowMs = Date.parse(row.received_at);
+    if (!Number.isNaN(rowMs) && nowMs - rowMs > windowMs) continue;
+    const rowChat = normalizeWhatsappChatKey(row.sender, row.group_name);
+    if (targetChat && rowChat && rowChat !== targetChat) continue;
+
+    const rowFull = row.message_text.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (rowFull) seenFullTexts.add(rowFull);
+    for (const line of normalizeWhatsappLines(row.message_text)) {
+      seenLines.add(line);
+    }
+  }
+
+  if (seenFullTexts.has(fullNormalized)) return true;
+  if (incomingLines.length > 0 && seenLines.size > 0) {
+    return incomingLines.every((line) => seenLines.has(line));
+  }
+  return false;
+}
+
+/**
+ * Pure info-only messages (no actionable tasks, non-High priority, no watchOut)
+ * can be archived directly as `'Applied'` so they stay in Daily Context & 36h AI
+ * memory without cluttering the PM's Ready for Review queue.
+ */
+export function shouldAutoArchiveProcessedItem(item: ProcessedWhatsappResult): boolean {
+  return (
+    item.actions.length === 0 &&
+    item.priority !== 'High' &&
+    !item.watchOut.trim()
+  );
+}

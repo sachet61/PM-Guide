@@ -27,6 +27,7 @@ test('sanitizeAppSettings returns defaults for invalid input and preserves valid
     useFullContextEnabled: false,
     autoDailySummaryEnabled: false,
     maxBatchSize: 15,
+    autoArchiveInfoOnly: false,
     includeSelfMessages: false,
     onlyAllowedContacts: true,
     whatsappContacts: [
@@ -48,6 +49,7 @@ test('sanitizeAppSettings returns defaults for invalid input and preserves valid
     useFullContextEnabled: false,
     autoDailySummaryEnabled: false,
     maxBatchSize: 15,
+    autoArchiveInfoOnly: false,
     includeSelfMessages: false,
     onlyAllowedContacts: true,
     whatsappContacts: [

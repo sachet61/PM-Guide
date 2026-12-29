@@ -99,6 +99,7 @@ export interface AiWorkspaceSnapshot {
     deshutterDays: number;
     curingDays: number;
   }[];
+  recentWhatsappContext?: string;
 }
 
 export interface AiChatResponse {
@@ -138,18 +139,83 @@ function clampText(value: unknown, maxLen: number): string {
   return value.trim().slice(0, maxLen);
 }
 
+function normalizeComparableText(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isNearDuplicateLine(existingLine: string, candidateLine: string): boolean {
+  const normA = normalizeComparableText(existingLine);
+  const normB = normalizeComparableText(candidateLine);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (
+    (normA.includes(normB) && normB.length >= 18) ||
+    (normB.includes(normA) && normA.length >= 18)
+  ) {
+    return true;
+  }
+
+  const wordsA = new Set(normA.split(' ').filter((w) => w.length > 2));
+  const wordsB = new Set(normB.split(' ').filter((w) => w.length > 2));
+  if (wordsA.size < 4 || wordsB.size < 4) return false;
+
+  let overlap = 0;
+  for (const w of wordsB) {
+    if (wordsA.has(w)) overlap++;
+  }
+  return overlap / Math.max(wordsA.size, wordsB.size) >= 0.85;
+}
+
 /**
- * Cleanly appends a new note or to-do line without duplicating exact lines
- * or introducing awkward blank gaps.
+ * Cleanly appends a new note or to-do line without duplicating exact or
+ * near-identical normalized lines or introducing awkward blank gaps.
  */
 export function appendNoteLine(existing: string, addition: string): string {
   const cleanAdd = addition.trim();
   if (!cleanAdd) return existing;
   const cleanExisting = existing.trim();
   if (!cleanExisting) return cleanAdd;
-  const existingLines = cleanExisting.split('\n').map((l) => l.trim());
-  if (existingLines.includes(cleanAdd)) return cleanExisting;
+  const existingLines = cleanExisting.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (existingLines.some((line) => isNearDuplicateLine(line, cleanAdd))) {
+    return cleanExisting;
+  }
   return `${cleanExisting}\n${cleanAdd}`;
+}
+
+export function isDuplicateBlockerAction(
+  candidate: { siteId: string; title: string },
+  existingBlockers: { site_id: string; title: string; status: string }[]
+): boolean {
+  const normCandidate = normalizeComparableText(candidate.title);
+  if (!normCandidate) return true;
+  return existingBlockers.some((b) => {
+    if (b.site_id !== candidate.siteId || b.status === 'Resolved') return false;
+    return isNearDuplicateLine(b.title, candidate.title);
+  });
+}
+
+export function isDuplicateCuringTimerAction(
+  candidate: { siteId: string; elementType: string; elementLabel: string; castDate: string },
+  existingTimers: {
+    site_id: string;
+    element_type: string;
+    element_label: string;
+    cast_or_start_date: string;
+    completed: boolean;
+  }[]
+): boolean {
+  const normLabel = normalizeComparableText(candidate.elementLabel);
+  return existingTimers.some((t) => {
+    if (t.completed || t.site_id !== candidate.siteId) return false;
+    if (t.element_type !== candidate.elementType) return false;
+    if (t.cast_or_start_date !== candidate.castDate) return false;
+    return normalizeComparableText(t.element_label) === normLabel || !normLabel;
+  });
 }
 
 /**
@@ -164,7 +230,8 @@ export const AI_MAX_SNAPSHOT_BYTES = 24_000;
 
 export function buildAiWorkspaceSnapshot(
   workspace: WorkspaceData,
-  logDate: string
+  logDate: string,
+  extraWhatsappContext?: string
 ): AiWorkspaceSnapshot {
   const siteMap = new Map(workspace.sites.map((s) => [s.id, s]));
   const routineMap = new Map(
@@ -237,6 +304,9 @@ export function buildAiWorkspaceSnapshot(
         deshutterDays: t.deshutter_days,
         curingDays: t.curing_days,
       })),
+    ...(extraWhatsappContext?.trim()
+      ? { recentWhatsappContext: extraWhatsappContext.trim().slice(0, 1000) }
+      : {}),
   };
 }
 

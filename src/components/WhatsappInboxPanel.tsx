@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Archive,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -77,9 +78,30 @@ export function WhatsappInboxPanel({
   });
   const [savingSelfToggle, setSavingSelfToggle] = useState(false);
   const [expandedPendingIds, setExpandedPendingIds] = useState<Record<string, boolean>>({});
+  const [actionsOnly, setActionsOnly] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('jcg-pm-command:wa-actions-only:v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [loadingArchived, setLoadingArchived] = useState(false);
+  const [archivedItems, setArchivedItems] = useState<WhatsappInboxItem[]>([]);
 
   const togglePendingExpand = (id: string) => {
     setExpandedPendingIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const setActionsOnlyMode = (only: boolean) => {
+    setActionsOnly(only);
+    try {
+      window.localStorage.setItem('jcg-pm-command:wa-actions-only:v1', String(only));
+    } catch {
+      // ignore storage errors
+    }
   };
 
   const ingestUrl =
@@ -117,6 +139,21 @@ export function WhatsappInboxPanel({
     2
   );
 
+  const computeBadgeCount = useCallback(
+    (rows: WhatsappInboxItem[]) => {
+      const snap = buildAiWorkspaceSnapshot(workspace, logDate);
+      return rows.reduce((count, r) => {
+        if (r.status === 'Pending') return count + 1;
+        if (r.status === 'Processed') {
+          const valid = sanitizeAiActions(r.ai_actions_json, snap);
+          return valid.length > 0 ? count + 1 : count;
+        }
+        return count;
+      }, 0);
+    },
+    [workspace, logDate]
+  );
+
   const loadInbox = useCallback(async () => {
     if (!useSupabase || !supabase) {
       setItems([]);
@@ -146,7 +183,7 @@ export function WhatsappInboxPanel({
       }
       const rows = (inboxRes.data ?? []) as WhatsappInboxItem[];
       setItems(rows);
-      onPendingCountChange?.(rows.length);
+      onPendingCountChange?.(computeBadgeCount(rows));
 
       const summaryRow = summaryRes.data as {
         general_log?: string | null;
@@ -163,7 +200,28 @@ export function WhatsappInboxPanel({
     } finally {
       setLoading(false);
     }
-  }, [useSupabase, logDate, onPendingCountChange]);
+  }, [useSupabase, logDate, onPendingCountChange, computeBadgeCount]);
+
+  const loadArchived = useCallback(async () => {
+    if (!useSupabase || !supabase) return;
+    setLoadingArchived(true);
+    try {
+      const { data, error } = await supabase
+        .from('whatsapp_inbox')
+        .select('*')
+        .eq('status', 'Applied')
+        .order('processed_at', { ascending: false })
+        .limit(20);
+      if (error) throw new Error(error.message);
+      setArchivedItems((data ?? []) as WhatsappInboxItem[]);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to load archived WhatsApp history.'
+      );
+    } finally {
+      setLoadingArchived(false);
+    }
+  }, [useSupabase]);
 
   useEffect(() => {
     void loadInbox();
@@ -265,6 +323,8 @@ export function WhatsappInboxPanel({
 
       const data = (await res.json().catch(() => ({}))) as {
         processed?: number;
+        archivedInfoCount?: number;
+        actionableCount?: number;
         remainingPending?: number;
         contextMessagesRead?: number;
         dailyContextUpdated?: boolean;
@@ -294,21 +354,23 @@ export function WhatsappInboxPanel({
       if ((data.processed ?? 0) > 0) {
         const ctxNote =
           (data.contextMessagesRead ?? 0) > 0
-            ? ` using ${data.contextMessagesRead} stored context msg${
+            ? ` using ${data.contextMessagesRead} stored msg${
                 data.contextMessagesRead === 1 ? '' : 's'
               }`
             : '';
+        const archiveNote =
+          (data.archivedInfoCount ?? 0) > 0
+            ? ` (${data.archivedInfoCount} info-only auto-archived)`
+            : '';
         const remNote =
           (data.remainingPending ?? 0) > 0
-            ? ` (${data.remainingPending} left queued for next run.)`
+            ? ` · ${data.remainingPending} still queued.`
             : '';
         const summaryNote = data.dailyContextUpdated
-          ? ' Daily & next-day brief updated.'
+          ? ' Daily brief updated.'
           : '';
         setStatusMessage(
-          `Processed ${data.processed} message${data.processed === 1 ? '' : 's'}${ctxNote} in 1 ${
-            data.model || 'Flash Lite'
-          } call.${remNote}${summaryNote}`
+          `Processed ${data.processed} message${data.processed === 1 ? '' : 's'}${ctxNote}${archiveNote}.${remNote}${summaryNote}`
         );
       } else {
         setStatusMessage(data.reason || 'No pending messages waiting.');
@@ -345,7 +407,7 @@ export function WhatsappInboxPanel({
       if (error) throw new Error(error.message);
       setItems((prev) => {
         const next = prev.filter((r) => r.id !== item.id);
-        onPendingCountChange?.(next.length);
+        onPendingCountChange?.(computeBadgeCount(next));
         return next;
       });
     } catch (err) {
@@ -369,7 +431,7 @@ export function WhatsappInboxPanel({
       if (error) throw new Error(error.message);
       setItems((prev) => {
         const next = prev.filter((r) => r.id !== itemId);
-        onPendingCountChange?.(next.length);
+        onPendingCountChange?.(computeBadgeCount(next));
         return next;
       });
     } catch (err) {
@@ -381,9 +443,45 @@ export function WhatsappInboxPanel({
     }
   };
 
+  const handleBulkArchiveIds = async (ids: string[], label: string) => {
+    if (!supabase || bulkBusy || ids.length === 0) return;
+    setBulkBusy(true);
+    setErrorMessage(null);
+    try {
+      const { error } = await supabase
+        .from('whatsapp_inbox')
+        .update({ status: 'Applied' })
+        .in('id', ids);
+      if (error) throw new Error(error.message);
+      const idSet = new Set(ids);
+      setItems((prev) => {
+        const next = prev.filter((r) => !idSet.has(r.id));
+        onPendingCountChange?.(computeBadgeCount(next));
+        return next;
+      });
+      setStatusMessage(`${label} (${ids.length} archived to Reviewed & kept in AI context).`);
+      if (archivedOpen) {
+        void loadArchived();
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not archive selected inbox items.'
+      );
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const processedItems = items.filter((i) => i.status === 'Processed');
   const pendingItems = items.filter((i) => i.status === 'Pending');
   const snapshot = buildAiWorkspaceSnapshot(workspace, logDate);
+  const processedEntries = processedItems.map((item) => ({
+    item,
+    validActions: sanitizeAiActions(item.ai_actions_json, snapshot),
+  }));
+  const actionableEntries = processedEntries.filter((e) => e.validActions.length > 0);
+  const infoOnlyEntries = processedEntries.filter((e) => e.validActions.length === 0);
+  const visibleEntries = actionsOnly ? actionableEntries : processedEntries;
 
   return (
     <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 bg-[#F4F6F8]">
@@ -456,7 +554,7 @@ export function WhatsappInboxPanel({
 
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
           <span className="text-xs text-slate-600 tabular-nums">
-            {processedItems.length} ready · {pendingItems.length} queued
+            {actionableEntries.length} actions · {infoOnlyEntries.length} info · {pendingItems.length} queued
           </span>
           <button
             type="button"
@@ -617,11 +715,108 @@ export function WhatsappInboxPanel({
       {/* Ready to Review (Processed) */}
       {useSupabase && processedItems.length > 0 && (
         <div className="space-y-3">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
-            Ready for Your Review ({processedItems.length})
-          </p>
-          {processedItems.map((item) => {
-            const validActions = sanitizeAiActions(item.ai_actions_json, snapshot);
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <div
+              role="group"
+              aria-label="Filter processed inbox messages"
+              className="inline-flex rounded-xl bg-white border border-slate-200 p-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => setActionsOnlyMode(true)}
+                className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                  actionsOnly
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Actions Only ({actionableEntries.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActionsOnlyMode(false)}
+                className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                  !actionsOnly
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                All Ready ({processedItems.length})
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {infoOnlyEntries.length > 0 && (
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() =>
+                    void handleBulkArchiveIds(
+                      infoOnlyEntries.map((e) => e.item.id),
+                      'Archived info-only messages'
+                    )
+                  }
+                  className="min-h-[32px] px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Archive className="w-3 h-3 text-slate-500" aria-hidden="true" />
+                  <span>Archive Info ({infoOnlyEntries.length})</span>
+                </button>
+              )}
+              {visibleEntries.length > 1 && (
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() =>
+                    void handleBulkArchiveIds(
+                      visibleEntries.map((e) => e.item.id),
+                      'Marked visible items reviewed'
+                    )
+                  }
+                  className="min-h-[32px] px-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold hover:bg-emerald-100 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Check className="w-3 h-3" aria-hidden="true" />
+                  <span>Mark All Reviewed</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {visibleEntries.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 text-center space-y-2">
+              <p className="text-xs font-semibold text-slate-800">
+                No messages with suggested actions right now
+              </p>
+              <p className="text-[11px] text-slate-500">
+                {infoOnlyEntries.length} info-only message
+                {infoOnlyEntries.length === 1 ? ' is' : 's are'} hidden under Actions Only.
+              </p>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setActionsOnlyMode(false)}
+                  className="min-h-[34px] px-3 rounded-lg bg-slate-100 text-slate-800 text-[11px] font-semibold hover:bg-slate-200 cursor-pointer"
+                >
+                  Show All ({processedItems.length})
+                </button>
+                {infoOnlyEntries.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() =>
+                      void handleBulkArchiveIds(
+                        infoOnlyEntries.map((e) => e.item.id),
+                        'Archived info-only messages'
+                      )
+                    }
+                    className="min-h-[34px] px-3 rounded-lg bg-[#0F172A] text-white text-[11px] font-semibold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    Archive Info ({infoOnlyEntries.length})
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            visibleEntries.map(({ item, validActions }) => {
             const busy = busyId === item.id;
             const priorityColor =
               item.ai_priority === 'High'
@@ -761,7 +956,8 @@ export function WhatsappInboxPanel({
                 </div>
               </div>
             );
-          })}
+          })
+          )}
         </div>
       )}
 
@@ -772,6 +968,66 @@ export function WhatsappInboxPanel({
             New filtered WhatsApp notifications from MacroDroid will queue here and batch
             when your scheduled MacroDroid timer runs (or tap Run Batch Now).
           </p>
+        </div>
+      )}
+
+      {/* Reviewed / Archived History */}
+      {useSupabase && (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !archivedOpen;
+              setArchivedOpen(next);
+              if (next && archivedItems.length === 0) {
+                void loadArchived();
+              }
+            }}
+            aria-expanded={archivedOpen}
+            className="w-full min-h-[46px] px-4 py-2.5 flex items-center justify-between text-left text-xs font-semibold text-slate-900 hover:bg-slate-50 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Archive className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+              <span>Reviewed &amp; Archived History</span>
+            </span>
+            {archivedOpen ? (
+              <ChevronUp className="w-4 h-4 text-slate-500" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-500" aria-hidden="true" />
+            )}
+          </button>
+
+          {archivedOpen && (
+            <div className="border-t border-slate-100 divide-y divide-slate-100">
+              {loadingArchived ? (
+                <div className="px-4 py-3 text-xs text-slate-500 flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  <span>Loading reviewed items…</span>
+                </div>
+              ) : archivedItems.length === 0 ? (
+                <p className="px-4 py-3 text-xs text-slate-500">
+                  No archived or reviewed items yet.
+                </p>
+              ) : (
+                archivedItems.map((arch) => (
+                  <div key={arch.id} className="px-3.5 py-2.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold text-slate-800 truncate">
+                        {arch.group_name || stripSelfWhatsappPrefix(arch.sender) || 'WhatsApp'}
+                        {arch.ai_site_name ? ` · ${arch.ai_site_name}` : ''}
+                      </p>
+                      <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                        {formatRelativeTime(arch.processed_at || arch.received_at)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700 leading-snug">
+                      {arch.ai_summary || arch.message_text}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
         </div>
       )}
 

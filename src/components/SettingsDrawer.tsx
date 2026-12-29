@@ -458,6 +458,14 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                 />
 
                 <ToggleRow
+                  id="toggle-auto-archive"
+                  label="Auto-Archive Info-Only Messages"
+                  description="Move 0-action non-urgent messages directly to Reviewed/Daily Context so WA Inbox only highlights actionable items."
+                  checked={settings.autoArchiveInfoOnly}
+                  onChange={(v) => update('autoArchiveInfoOnly', v)}
+                />
+
+                <ToggleRow
                   id="toggle-include-self"
                   label="Include My WhatsApp (What I Said)"
                   description="Let AI read messages from Me (PM) (Sachet) and your second WhatsApp so it knows what you already approved, ordered, or promised."
