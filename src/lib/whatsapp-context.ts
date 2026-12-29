@@ -38,3 +38,20 @@ export function upsertManagedContextBlock(
   const trimmedBase = base.trim();
   return trimmedBase ? `${trimmedBase}\n\n${managedBlock}` : managedBlock;
 }
+
+export const SELF_SENDER_PREFIX = 'YOU: ';
+
+export function isSelfWhatsappSender(sender: string | null | undefined): boolean {
+  if (!sender) return false;
+  return /^you:\s*/i.test(sender.trim());
+}
+
+export function stripSelfWhatsappPrefix(sender: string | null | undefined): string {
+  if (!sender) return '';
+  return sender.trim().replace(/^you:\s*/i, '');
+}
+
+export function formatSelfWhatsappSender(sender: string): string {
+  const clean = stripSelfWhatsappPrefix(sender);
+  return clean ? `${SELF_SENDER_PREFIX}${clean}` : `${SELF_SENDER_PREFIX}My WhatsApp`;
+}

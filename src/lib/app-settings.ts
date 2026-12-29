@@ -32,6 +32,8 @@ export interface AppSettings {
   autoDailySummaryEnabled: boolean;
   /** Maximum pending WhatsApp messages sent in a single Gemini batch call (5–50). */
   maxBatchSize: number;
+  /** Include messages from the PM's second WhatsApp ("what I did & said"). */
+  includeSelfMessages: boolean;
   /** Cost-efficient Gemini model used for both AI Chat and WhatsApp batch runs. */
   model: AllowedAiModel;
 }
@@ -46,6 +48,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   useFullContextEnabled: true,
   autoDailySummaryEnabled: true,
   maxBatchSize: 30,
+  includeSelfMessages: true,
   model: 'gemini-3.5-flash-lite',
 };
 
@@ -90,6 +93,7 @@ export function sanitizeAppSettings(
       base.autoDailySummaryEnabled
     ),
     maxBatchSize: clampInt(obj.maxBatchSize, 5, 50, base.maxBatchSize),
+    includeSelfMessages: asBool(obj.includeSelfMessages, base.includeSelfMessages),
     model,
   };
 }

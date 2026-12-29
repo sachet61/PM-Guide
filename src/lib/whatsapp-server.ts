@@ -25,22 +25,27 @@ import {
   validateWhatsappIngestPayload,
   type PendingWhatsappRow,
 } from './whatsapp-batch.ts';
-import { upsertManagedContextBlock } from './whatsapp-context.ts';
+import {
+  isSelfWhatsappSender,
+  upsertManagedContextBlock,
+} from './whatsapp-context.ts';
 
 const WA_INGEST_RATE_LIMIT_MAX = 30;
 const WA_INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
 
 const WA_BATCH_SYSTEM_INSTRUCTION = [
   'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
+  'Messages have `from: "PM_SELF"` (sent from the PM\'s own second WhatsApp — what the PM already did, approved, ordered, instructed, or promised) or `from: "EXTERNAL"` (incoming from engineers, vendors, or clients).',
   'You are given: (1) all pending messages to classify now, (2) stored earlier messages from today/yesterday for FULL conversation context, (3) yesterday and today daily summaries, (4) active sites, open blockers, and active curing timers.',
   'Return strictly JSON matching the provided schema: { "items": [ { id, siteName, priority, summary, watchOut, draftReply, actions } ], "dailyContext": { daySummary, watchOuts, nextDayPriorities } }.',
   'Include exactly one output item per PENDING input message ID (do NOT emit items for historical context rows).',
+  'For `PM_SELF` messages: treat them as actions/decisions the PM ALREADY took — do NOT create duplicate to-dos for things already completed/approved; instead record what the PM did in `daySummary`, suggest marking related blockers/checks done if clear, and track any promise or pending reply in `watchOuts` and `nextDayPriorities`. Leave `draftReply` empty for `PM_SELF` messages unless a follow-up reminder helps.',
   'Use the FULL stored message history and prior day summary to resolve shorthand references (like "same site", "still waiting", "done now", "approved").',
   'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, checkKey, and blockerId values from the snapshot.',
   'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or client escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
   'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` under 140 chars.',
   'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Do not invent site IDs or blocker IDs.',
-  'In `dailyContext`: synthesize ALL stored messages from today (history + new batch) plus yesterday carryover into concise bullet lines: `daySummary` (what happened today across sites), `watchOuts` (unresolved risks/follow-ups), and `nextDayPriorities` (prioritized checklist for TOMORROW morning).',
+  'In `dailyContext`: synthesize ALL stored messages from today (history + new batch, including what the PM said/did) plus yesterday carryover into concise bullet lines: `daySummary` (what happened and what the PM handled today), `watchOuts` (unresolved risks/follow-ups), and `nextDayPriorities` (prioritized checklist for TOMORROW morning).',
 ].join('\n');
 
 function createServiceSupabaseClient() {
@@ -151,6 +156,18 @@ export async function handleWhatsappIngestRequest(params: {
       status: 400,
       headers: { 'Cache-Control': 'no-store' },
       body: { error: validation.error },
+    };
+  }
+
+  if (validation.data.isSelf && !appSettings.includeSelfMessages) {
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        queued: false,
+        skipped: true,
+        reason: 'My WhatsApp (what I said) is turned off in Settings.',
+      },
     };
   }
 
@@ -283,7 +300,10 @@ export async function handleWhatsappProcessRequest(params: {
     };
   }
 
-  const pendingRows = (pendingRes.data ?? []) as PendingWhatsappRow[];
+  const allPendingRows = (pendingRes.data ?? []) as PendingWhatsappRow[];
+  const pendingRows = appSettings.includeSelfMessages
+    ? allPendingRows
+    : allPendingRows.filter((r) => !isSelfWhatsappSender(r.sender));
   if (pendingRows.length === 0) {
     return {
       status: 200,
@@ -405,7 +425,11 @@ export async function handleWhatsappProcessRequest(params: {
       ai_site_name: string;
       ai_summary: string;
     }[]
-  ).filter((r) => !pendingIdSet.has(r.id));
+  ).filter(
+    (r) =>
+      !pendingIdSet.has(r.id) &&
+      (appSettings.includeSelfMessages || !isSelfWhatsappSender(r.sender))
+  );
 
   const snapshot: AiWorkspaceSnapshot = {
     logDate: todayISO,
@@ -480,6 +504,7 @@ export async function handleWhatsappProcessRequest(params: {
 
   const batchPayload = pendingRows.map((row) => ({
     id: row.id,
+    from: isSelfWhatsappSender(row.sender) ? 'PM_SELF' : 'EXTERNAL',
     sender: row.sender,
     group: row.group_name,
     receivedAt: row.received_at,
@@ -488,6 +513,7 @@ export async function handleWhatsappProcessRequest(params: {
 
   const contextHistoryPayload = priorHistoryRows.map((r) => ({
     time: r.received_at,
+    from: isSelfWhatsappSender(r.sender) ? 'PM_SELF' : 'EXTERNAL',
     sender: r.sender,
     group: r.group_name,
     site: r.ai_site_name,

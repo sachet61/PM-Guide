@@ -398,6 +398,14 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                   onChange={(v) => update('autoDailySummaryEnabled', v)}
                 />
 
+                <ToggleRow
+                  id="toggle-include-self"
+                  label="Include My WhatsApp (What I Said)"
+                  description="Let AI read your second WhatsApp so it knows what you already approved, ordered, or promised."
+                  checked={settings.includeSelfMessages}
+                  onChange={(v) => update('includeSelfMessages', v)}
+                />
+
                 <div className="py-3 flex items-center justify-between gap-3">
                   <div>
                     <label htmlFor="max-batch-size" className="block text-sm font-medium text-slate-900">

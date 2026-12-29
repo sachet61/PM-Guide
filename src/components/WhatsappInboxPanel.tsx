@@ -16,8 +16,18 @@ import {
   sanitizeAiActions,
   type AiChatAction,
 } from '../lib/ai-actions';
+import {
+  DEFAULT_APP_SETTINGS,
+  SETTINGS_LOCAL_KEY,
+  sanitizeAppSettings,
+  type AppSettings,
+} from '../lib/app-settings';
 import { supabase } from '../lib/supabase';
-import { extractManagedContextBlock } from '../lib/whatsapp-context';
+import {
+  extractManagedContextBlock,
+  isSelfWhatsappSender,
+  stripSelfWhatsappPrefix,
+} from '../lib/whatsapp-context';
 import type { WhatsappInboxItem, WorkspaceData } from '../types/database';
 
 interface WhatsappInboxPanelProps {
@@ -56,6 +66,15 @@ export function WhatsappInboxPanel({
   const [guideOpen, setGuideOpen] = useState(false);
   const [dailyRecap, setDailyRecap] = useState('');
   const [nextDayBrief, setNextDayBrief] = useState('');
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem(SETTINGS_LOCAL_KEY);
+      return raw ? sanitizeAppSettings(JSON.parse(raw), DEFAULT_APP_SETTINGS) : DEFAULT_APP_SETTINGS;
+    } catch {
+      return DEFAULT_APP_SETTINGS;
+    }
+  });
+  const [savingSelfToggle, setSavingSelfToggle] = useState(false);
 
   const ingestUrl =
     typeof window !== 'undefined'
@@ -69,6 +88,18 @@ export function WhatsappInboxPanel({
 
   const macroBodyTemplate = JSON.stringify(
     {
+      sender: '[not_title]',
+      groupName: '[not_sub_text]',
+      text: '[notification]',
+      bigText: '[not_text_big]',
+    },
+    null,
+    2
+  );
+
+  const macroSelfBodyTemplate = JSON.stringify(
+    {
+      direction: 'sent',
       sender: '[not_title]',
       groupName: '[not_sub_text]',
       text: '[notification]',
@@ -129,6 +160,68 @@ export function WhatsappInboxPanel({
   useEffect(() => {
     void loadInbox();
   }, [loadInbox]);
+
+  useEffect(() => {
+    if (!useSupabase || !supabase) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const token = sessionData.session?.access_token;
+        const res = await fetch('/api/ai/settings', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!res.ok) return;
+        const json = (await res.json().catch(() => ({}))) as { settings?: unknown };
+        if (cancelled) return;
+        const clean = sanitizeAppSettings(json.settings, DEFAULT_APP_SETTINGS);
+        setAppSettings(clean);
+        try {
+          window.localStorage.setItem(SETTINGS_LOCAL_KEY, JSON.stringify(clean));
+        } catch {
+          // ignore
+        }
+      } catch {
+        // keep cached value
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [useSupabase]);
+
+  const handleToggleIncludeSelf = async (checked: boolean) => {
+    const next = { ...appSettings, includeSelfMessages: checked };
+    setAppSettings(next);
+    try {
+      window.localStorage.setItem(SETTINGS_LOCAL_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    if (!useSupabase || !supabase) return;
+    setSavingSelfToggle(true);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/ai/settings', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(next),
+      });
+      if (!res.ok) throw new Error('Could not update setting.');
+      setStatusMessage(
+        checked
+          ? 'Included your second WhatsApp in AI context.'
+          : 'Paused your second WhatsApp from AI context.'
+      );
+    } catch {
+      setErrorMessage('Could not sync "Include My WhatsApp" setting to server.');
+    } finally {
+      setSavingSelfToggle(false);
+    }
+  };
 
   const handleCopy = async (key: string, value: string) => {
     try {
@@ -307,7 +400,20 @@ export function WhatsappInboxPanel({
           </button>
         </div>
 
-        <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
+        <label className="flex items-center gap-2.5 pt-2 border-t border-slate-100 text-xs text-slate-700 cursor-pointer select-none min-h-[36px]">
+          <input
+            type="checkbox"
+            checked={appSettings.includeSelfMessages}
+            disabled={savingSelfToggle}
+            onChange={(e) => void handleToggleIncludeSelf(e.target.checked)}
+            className="w-4 h-4 rounded border-slate-300 text-[#EA580C] accent-[#EA580C] shrink-0 cursor-pointer"
+          />
+          <span className="leading-snug">
+            Include my second WhatsApp <span className="text-slate-500">(what I did &amp; said)</span>
+          </span>
+        </label>
+
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
           <span className="text-xs text-slate-600 tabular-nums">
             {processedItems.length} ready · {pendingItems.length} queued
           </span>
@@ -427,10 +533,17 @@ export function WhatsappInboxPanel({
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-slate-900 truncate">
-                        {item.group_name || item.sender || 'WhatsApp Update'}
+                        {isSelfWhatsappSender(item.sender) && (
+                          <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
+                        )}
+                        {item.group_name ||
+                          stripSelfWhatsappPrefix(item.sender) ||
+                          'WhatsApp Update'}
                       </p>
                       <p className="text-[11px] text-slate-500 tabular-nums">
-                        {item.sender && item.group_name ? `${item.sender} · ` : ''}
+                        {item.sender && item.group_name
+                          ? `${stripSelfWhatsappPrefix(item.sender)} · `
+                          : ''}
                         {formatRelativeTime(item.received_at)}
                         {item.ai_site_name ? ` · ${item.ai_site_name}` : ''}
                       </p>
@@ -669,6 +782,45 @@ export function WhatsappInboxPanel({
                   {copiedKey === 'process-url' ? 'Copied' : 'Copy'}
                 </button>
               </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <p className="font-semibold text-slate-900">
+                Macro 3 — My Second WhatsApp (What I Did &amp; Said)
+              </p>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>
+                  Trigger: <strong>Notification Received</strong> → filter by your second
+                  WhatsApp number/name (or select <strong>WhatsApp Business</strong> if
+                  sent from another phone into your chats).
+                </li>
+                <li>
+                  Action: <strong>HTTP Request → POST</strong> to the same ingest URL and{' '}
+                  <span className="font-mono">x-ingest-secret</span> header, using this
+                  JSON body:
+                </li>
+              </ol>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <p className="font-semibold text-slate-900">Self / Sent JSON Body</p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('macro-self-body', macroSelfBodyTemplate)}
+                    className="text-[11px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                  >
+                    {copiedKey === 'macro-self-body' ? 'Copied ✓' : 'Copy JSON'}
+                  </button>
+                </div>
+                <pre className="text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg p-2.5 overflow-x-auto text-slate-800">
+                  {macroSelfBodyTemplate}
+                </pre>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Tip: Android only fires notifications for received messages — if both apps
+                are on one phone, post quick updates into a site/notes group from your
+                second WhatsApp so your primary WhatsApp receives the notification.
+              </p>
             </div>
 
             <p className="text-[11px] text-slate-500">

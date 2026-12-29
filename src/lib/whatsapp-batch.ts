@@ -5,6 +5,7 @@ import {
   type AiChatAction,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
+import { formatSelfWhatsappSender } from './whatsapp-context.ts';
 
 export const WA_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 export const WA_ALLOWED_MODELS = new Set<string>([
@@ -31,6 +32,7 @@ export interface ValidatedWhatsappIngest {
   messageText: string;
   receivedAt: string;
   dedupeKey: string;
+  isSelf: boolean;
 }
 
 export interface PendingWhatsappRow {
@@ -158,8 +160,25 @@ export function validateWhatsappIngestPayload(
         ? val.trim().slice(0, maxLen)
         : '';
 
-  const sender = cleanField(body.sender, WA_MAX_SENDER_LEN);
+  const rawSender = cleanField(body.sender, WA_MAX_SENDER_LEN);
   const groupName = cleanField(body.groupName, WA_MAX_GROUP_LEN);
+
+  const rawDir =
+    typeof body.direction === 'string' ? body.direction.trim().toLowerCase() : '';
+  const rawSource =
+    typeof body.source === 'string' ? body.source.trim().toLowerCase() : '';
+  const isSelf =
+    body.isSelf === true ||
+    rawDir === 'sent' ||
+    rawDir === 'outgoing' ||
+    rawDir === 'self' ||
+    rawSource === 'self' ||
+    rawSource === 'my-whatsapp' ||
+    rawSource === 'business-self';
+
+  const sender = isSelf
+    ? formatSelfWhatsappSender(rawSender).slice(0, WA_MAX_SENDER_LEN)
+    : rawSender;
 
   const primaryText = cleanField(body.text, WA_MAX_MESSAGE_TEXT_LEN);
   const bigText = cleanField(body.bigText, WA_MAX_MESSAGE_TEXT_LEN);
@@ -211,6 +230,7 @@ export function validateWhatsappIngestPayload(
       messageText,
       receivedAt: new Date(receivedAtMs).toISOString(),
       dedupeKey,
+      isSelf,
     },
   };
 }
