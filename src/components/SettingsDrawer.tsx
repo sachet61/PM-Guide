@@ -412,7 +412,7 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                       Max Messages per Batch
                     </label>
                     <span className="block text-xs text-slate-500">
-                      Pending rows bundled per Gemini call (5–50)
+                      Target max per run (5–50); auto-chunks to 10 (6 on Helium) to avoid cron timeouts
                     </span>
                   </div>
                   <input

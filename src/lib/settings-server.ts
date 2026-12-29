@@ -46,7 +46,9 @@ export function resetSettingsCacheForTests() {
  * Loads server-persisted settings with a short 15s cache to avoid extra
  * Supabase reads on bursts. Always falls back safely to env defaults.
  */
-export async function loadServerAppSettings(): Promise<{
+export async function loadServerAppSettings(
+  existingClient?: ReturnType<typeof createServiceClient>
+): Promise<{
   settings: AppSettings;
   persisted: boolean;
 }> {
@@ -55,7 +57,7 @@ export async function loadServerAppSettings(): Promise<{
   }
 
   const fallback = envBaseSettings();
-  const sb = createServiceClient();
+  const sb = existingClient ?? createServiceClient();
   if (!sb) {
     return { settings: fallback, persisted: false };
   }

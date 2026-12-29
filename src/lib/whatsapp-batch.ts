@@ -17,6 +17,10 @@ export const WA_DEFAULT_INTERVAL_MINUTES = 10;
 export const WA_MIN_INTERVAL_MINUTES = 5;
 export const WA_MAX_INTERVAL_MINUTES = 120;
 export const WA_MAX_BATCH_SIZE = 30;
+export const WA_MAX_FAST_CHUNK_LITE = 10;
+export const WA_MAX_FAST_CHUNK_HELIUM = 6;
+export const WA_RETRY_SAFE_CHUNK = 3;
+export const WA_FAST_CONTEXT_HISTORY = 35;
 export const WA_MAX_CONTEXT_HISTORY = 60;
 export const WA_MAX_MESSAGE_TEXT_LEN = 1200;
 export const WA_MAX_SENDER_LEN = 160;
@@ -106,6 +110,27 @@ export function evaluateBatchCooldown(
     waitSeconds: Math.max(1, Math.ceil((eligibleAtMs - nowMs) / 1000)),
     nextEligibleAt: new Date(eligibleAtMs).toISOString(),
   };
+}
+
+/**
+ * Selects a timeout-safe subset of pending messages (oldest first) for a single
+ * synchronous serverless call so Vercel and cron-job.org (<30s HTTP timeout)
+ * finish cleanly. Shrinks further to 3 rows if the oldest row already retried.
+ */
+export function selectNextBatchRows(
+  pendingRows: PendingWhatsappRow[],
+  configuredMax: number,
+  model: string
+): PendingWhatsappRow[] {
+  if (pendingRows.length === 0) return [];
+  const safeConfigured = Math.max(1, Math.round(configuredMax || WA_MAX_BATCH_SIZE));
+  const modelCap =
+    model === 'gemini-helium' ? WA_MAX_FAST_CHUNK_HELIUM : WA_MAX_FAST_CHUNK_LITE;
+  let chunkLimit = Math.min(safeConfigured, modelCap);
+  if (pendingRows[0].attempts > 0) {
+    chunkLimit = Math.min(chunkLimit, WA_RETRY_SAFE_CHUNK);
+  }
+  return pendingRows.slice(0, chunkLimit);
 }
 
 /**
@@ -263,15 +288,15 @@ export const WA_BATCH_RESPONSE_SCHEMA = {
           },
           summary: {
             type: 'string',
-            description: 'Short 1-sentence summary of the job/update (under 140 chars).',
+            description: 'Concise 1-sentence summary (under 100 chars).',
           },
           watchOut: {
             type: 'string',
-            description: 'Risk, delay, safety issue, or missing item to watch out for, or empty string.',
+            description: 'Concrete risk/follow-up, or empty string if none.',
           },
           draftReply: {
             type: 'string',
-            description: 'Optional short reply the PM can copy back to WhatsApp, or empty string.',
+            description: 'Short optional reply, empty string for Low/routine/PM_SELF.',
           },
           actions: AI_RESPONSE_JSON_SCHEMA.properties.actions,
         },
@@ -281,22 +306,19 @@ export const WA_BATCH_RESPONSE_SCHEMA = {
     dailyContext: {
       type: 'object',
       description:
-        'Rolling full-day context synthesized from ALL stored messages today, prior day carryover, blockers, and curing timers.',
+        'Concise rolling context synthesized from stored history + current batch + carryover.',
       properties: {
         daySummary: {
           type: 'string',
-          description:
-            'Concise bulleted recap of today across sites/engineers (under 600 chars).',
+          description: 'Compact bullets of today (under 400 chars).',
         },
         watchOuts: {
           type: 'string',
-          description:
-            'Key unresolved risks, material shortages, approvals, or safety follow-ups (under 400 chars).',
+          description: 'Key unresolved risks/follow-ups (under 300 chars).',
         },
         nextDayPriorities: {
           type: 'string',
-          description:
-            'Prioritized bulleted action list for TOMORROW morning carried forward from today (under 600 chars).',
+          description: 'Prioritized bullets for TOMORROW morning (under 400 chars).',
         },
       },
       required: ['daySummary', 'watchOuts', 'nextDayPriorities'],

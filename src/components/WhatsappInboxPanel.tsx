@@ -257,6 +257,7 @@ export function WhatsappInboxPanel({
 
       const data = (await res.json().catch(() => ({}))) as {
         processed?: number;
+        remainingPending?: number;
         contextMessagesRead?: number;
         dailyContextUpdated?: boolean;
         cooldownActive?: boolean;
@@ -289,13 +290,17 @@ export function WhatsappInboxPanel({
                 data.contextMessagesRead === 1 ? '' : 's'
               }`
             : '';
+        const remNote =
+          (data.remainingPending ?? 0) > 0
+            ? ` (${data.remainingPending} left queued for next run.)`
+            : '';
         const summaryNote = data.dailyContextUpdated
           ? ' Daily & next-day brief updated.'
           : '';
         setStatusMessage(
           `Processed ${data.processed} message${data.processed === 1 ? '' : 's'}${ctxNote} in 1 ${
             data.model || 'Flash Lite'
-          } call.${summaryNote}`
+          } call.${remNote}${summaryNote}`
         );
       } else {
         setStatusMessage(data.reason || 'No pending messages waiting.');
@@ -382,8 +387,8 @@ export function WhatsappInboxPanel({
               Scheduled Flash Lite Batching
             </p>
             <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-              Every message is stored. Each batch reads up to 30 pending plus prior stored
-              day history in 1 Flash Lite call and updates your daily &amp; next-day brief.
+              Every message is stored. Each run processes up to 10 pending messages (6 on
+              Helium) with the latest 35 stored msgs for context so cron jobs finish fast.
             </p>
           </div>
           <button

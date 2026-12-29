@@ -8,14 +8,18 @@ import {
   resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
+  selectNextBatchRows,
   validateWhatsappIngestPayload,
   WA_DEFAULT_INTERVAL_MINUTES,
   WA_DEFAULT_MODEL,
+  WA_MAX_FAST_CHUNK_HELIUM,
+  WA_MAX_FAST_CHUNK_LITE,
   WA_MAX_GROUP_LEN,
   WA_MAX_INTERVAL_MINUTES,
   WA_MAX_MESSAGE_TEXT_LEN,
   WA_MAX_SENDER_LEN,
   WA_MIN_INTERVAL_MINUTES,
+  WA_RETRY_SAFE_CHUNK,
 } from './whatsapp-batch.ts';
 import {
   extractManagedContextBlock,
@@ -108,6 +112,36 @@ test('evaluateBatchCooldown allows first/expired run and blocks during cooldown 
   assert.equal(active.allowed, false);
   assert.equal(active.waitSeconds, 360);
   assert.equal(active.nextEligibleAt, '2026-12-29T10:06:00.000Z');
+});
+
+test('selectNextBatchRows caps chunks per model and shrinks on retry to prevent 504 timeouts', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    id: `row-${i}`,
+    sender: 'Prabin R.',
+    group_name: 'Kapan',
+    message_text: `Message ${i}`,
+    received_at: '2026-12-29T10:00:00.000Z',
+    attempts: 0,
+  }));
+
+  assert.equal(selectNextBatchRows([], 30, 'gemini-3.5-flash-lite').length, 0);
+  assert.equal(
+    selectNextBatchRows(rows, 30, 'gemini-3.5-flash-lite').length,
+    WA_MAX_FAST_CHUNK_LITE
+  );
+  assert.equal(
+    selectNextBatchRows(rows, 30, 'gemini-helium').length,
+    WA_MAX_FAST_CHUNK_HELIUM
+  );
+  assert.equal(selectNextBatchRows(rows, 5, 'gemini-3.5-flash-lite').length, 5);
+
+  const retrying = rows.map((r, i) => (i === 0 ? { ...r, attempts: 1 } : r));
+  const retryChunk = selectNextBatchRows(retrying, 30, 'gemini-3.5-flash-lite');
+  assert.equal(retryChunk.length, WA_RETRY_SAFE_CHUNK);
+  assert.deepEqual(
+    retryChunk.map((r) => r.id),
+    ['row-0', 'row-1', 'row-2']
+  );
 });
 
 test('computeWhatsappDedupeKey deduplicates normalized messages inside 2-min bucket only', () => {

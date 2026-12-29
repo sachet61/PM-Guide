@@ -17,11 +17,12 @@ import { ROUTINE_BLOCKS } from './jcg-standards.ts';
 import { loadServerAppSettings } from './settings-server.ts';
 import {
   WA_BATCH_RESPONSE_SCHEMA,
+  WA_FAST_CONTEXT_HISTORY,
   WA_MAX_ATTEMPTS,
-  WA_MAX_CONTEXT_HISTORY,
   evaluateBatchCooldown,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
+  selectNextBatchRows,
   validateWhatsappIngestPayload,
   type PendingWhatsappRow,
 } from './whatsapp-batch.ts';
@@ -32,6 +33,7 @@ import {
 
 const WA_INGEST_RATE_LIMIT_MAX = 30;
 const WA_INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
+const WA_BATCH_TIMEOUT_MS = 20_000;
 
 const WA_BATCH_SYSTEM_INSTRUCTION = [
   'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
@@ -43,9 +45,9 @@ const WA_BATCH_SYSTEM_INSTRUCTION = [
   'Use the FULL stored message history and prior day summary to resolve shorthand references (like "same site", "still waiting", "done now", "approved").',
   'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, checkKey, and blockerId values from the snapshot.',
   'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or client escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
-  'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` under 140 chars.',
+  'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` concise (under 100 chars) and omit `draftReply` for Low/routine messages.',
   'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Do not invent site IDs or blocker IDs.',
-  'In `dailyContext`: synthesize ALL stored messages from today (history + new batch, including what the PM said/did) plus yesterday carryover into concise bullet lines: `daySummary` (what happened and what the PM handled today), `watchOuts` (unresolved risks/follow-ups), and `nextDayPriorities` (prioritized checklist for TOMORROW morning).',
+  'In `dailyContext`: synthesize stored messages from today (history + new batch, including what the PM said/did) plus yesterday carryover into concise bullets: `daySummary` (under 400 chars), `watchOuts` (under 300 chars), and `nextDayPriorities` (under 400 chars).',
 ].join('\n');
 
 function createServiceSupabaseClient() {
@@ -229,9 +231,6 @@ export async function handleWhatsappProcessRequest(params: {
   clientIp?: string;
 }): Promise<AiHandlerResult> {
   const { headers, clientIp = 'unknown' } = params;
-  const { settings: appSettings } = await loadServerAppSettings();
-  const intervalMinutes = appSettings.batchIntervalMinutes;
-  const model = appSettings.model;
 
   // Authorize via Vercel Cron CRON_SECRET, ingest secret, or verified Supabase user session
   const authHeader = getHeaderValue(headers, 'authorization');
@@ -283,14 +282,20 @@ export async function handleWhatsappProcessRequest(params: {
     };
   }
 
-  // 1. Check oldest pending messages first — empty queues return 200 immediately without hitting cooldown errors
-  const pendingRes = await sb
-    .from('whatsapp_inbox')
-    .select('id, sender, group_name, message_text, received_at, attempts')
-    .eq('status', 'Pending')
-    .lt('attempts', WA_MAX_ATTEMPTS)
-    .order('received_at', { ascending: true })
-    .limit(appSettings.maxBatchSize);
+  // 1. Load settings + oldest pending messages in parallel on one shared Supabase client.
+  // Empty queues return 200 immediately without hitting cooldown errors.
+  const [{ settings: appSettings }, pendingRes] = await Promise.all([
+    loadServerAppSettings(sb),
+    sb
+      .from('whatsapp_inbox')
+      .select('id, sender, group_name, message_text, received_at, attempts')
+      .eq('status', 'Pending')
+      .lt('attempts', WA_MAX_ATTEMPTS)
+      .order('received_at', { ascending: true })
+      .limit(60),
+  ]);
+  const intervalMinutes = appSettings.batchIntervalMinutes;
+  const model = appSettings.model;
 
   if (pendingRes.error) {
     return {
@@ -301,10 +306,10 @@ export async function handleWhatsappProcessRequest(params: {
   }
 
   const allPendingRows = (pendingRes.data ?? []) as PendingWhatsappRow[];
-  const pendingRows = appSettings.includeSelfMessages
+  const eligiblePendingRows = appSettings.includeSelfMessages
     ? allPendingRows
     : allPendingRows.filter((r) => !isSelfWhatsappSender(r.sender));
-  if (pendingRows.length === 0) {
+  if (eligiblePendingRows.length === 0) {
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -312,11 +317,16 @@ export async function handleWhatsappProcessRequest(params: {
         skipped: true,
         reason: 'No pending WhatsApp messages to process.',
         processed: 0,
+        remainingPending: 0,
         intervalMinutes,
         model,
       },
     };
   }
+
+  // Pick a fast, timeout-safe chunk (<=10 on Flash Lite, <=6 on Helium, <=3 on retries)
+  const pendingRows = selectNextBatchRows(eligiblePendingRows, appSettings.maxBatchSize, model);
+  const remainingPending = Math.max(0, eligiblePendingRows.length - pendingRows.length);
 
   // 2. Check durable cooldown interval (when enabled in Settings).
   // Return 200 (not 429) with `cooldownActive: true` so external schedulers like
@@ -392,8 +402,8 @@ export async function handleWhatsappProcessRequest(params: {
           .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary')
           .gte('received_at', historySinceISO)
           .in('status', ['Processed', 'Applied', 'Pending'])
-          .order('received_at', { ascending: true })
-          .limit(WA_MAX_CONTEXT_HISTORY)
+          .order('received_at', { ascending: false })
+          .limit(WA_FAST_CONTEXT_HISTORY)
       : Promise.resolve({ data: [], error: null }),
   ]);
 
@@ -425,11 +435,13 @@ export async function handleWhatsappProcessRequest(params: {
       ai_site_name: string;
       ai_summary: string;
     }[]
-  ).filter(
-    (r) =>
-      !pendingIdSet.has(r.id) &&
-      (appSettings.includeSelfMessages || !isSelfWhatsappSender(r.sender))
-  );
+  )
+    .filter(
+      (r) =>
+        !pendingIdSet.has(r.id) &&
+        (appSettings.includeSelfMessages || !isSelfWhatsappSender(r.sender))
+    )
+    .reverse();
 
   const snapshot: AiWorkspaceSnapshot = {
     logDate: todayISO,
@@ -508,7 +520,7 @@ export async function handleWhatsappProcessRequest(params: {
     sender: row.sender,
     group: row.group_name,
     receivedAt: row.received_at,
-    text: row.message_text,
+    text: row.message_text.slice(0, 600),
   }));
 
   const contextHistoryPayload = priorHistoryRows.map((r) => ({
@@ -517,7 +529,7 @@ export async function handleWhatsappProcessRequest(params: {
     sender: r.sender,
     group: r.group_name,
     site: r.ai_site_name,
-    text: r.message_text.slice(0, 300),
+    text: r.message_text.slice(0, 180),
   }));
 
   const promptInput = [
@@ -527,18 +539,19 @@ export async function handleWhatsappProcessRequest(params: {
     `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
     `ACTIVE_TIMERS: ${JSON.stringify(snapshot.activeTimers.map((t) => ({ site: t.siteName, label: t.elementLabel, castDate: t.castDate })))}`,
     `YESTERDAY_CARRYOVER (${yesterdayISO}): ${JSON.stringify({
-      generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 600),
-      tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 600),
+      generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 500),
+      tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 500),
     })}`,
     `STORED_CONTEXT_MESSAGES (${contextHistoryPayload.length}):\n${JSON.stringify(contextHistoryPayload)}`,
     `PENDING_MESSAGES_TO_ANALYZE (${batchPayload.length}):\n${JSON.stringify(batchPayload)}`,
   ].join('\n\n');
 
+  const batchTimeoutMs = Math.min(AI_SERVER_TIMEOUT_MS, WA_BATCH_TIMEOUT_MS);
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: { 'User-Agent': 'aistudio-build' },
-      timeout: AI_SERVER_TIMEOUT_MS,
+      timeout: batchTimeoutMs,
     },
   });
 
@@ -563,7 +576,7 @@ export async function handleWhatsappProcessRequest(params: {
           },
           { signal }
         ),
-      AI_SERVER_TIMEOUT_MS
+      batchTimeoutMs
     );
 
     const rawText = interaction.output_text?.trim();
@@ -641,6 +654,7 @@ export async function handleWhatsappProcessRequest(params: {
       headers: { 'Cache-Control': 'no-store' },
       body: {
         processed: pendingRows.length,
+        remainingPending,
         contextMessagesRead: contextHistoryPayload.length,
         dailyContextUpdated: Boolean(dailyContext),
         dailyContext,
@@ -650,12 +664,12 @@ export async function handleWhatsappProcessRequest(params: {
       },
     };
   } catch (err) {
-    const errMsg =
-      err instanceof Error && err.name === 'AbortError'
-        ? 'Batch request timed out; will retry on next interval.'
-        : err instanceof Error
-          ? err.message.slice(0, 200)
-          : 'Batch AI request failed.';
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    const errMsg = isTimeout
+      ? 'Batch timed out; next run will automatically retry a smaller chunk (up to 3 messages).'
+      : err instanceof Error
+        ? err.message.slice(0, 200)
+        : 'Batch AI request failed.';
 
     await Promise.all(
       pendingRows.map((row) => {
@@ -672,11 +686,14 @@ export async function handleWhatsappProcessRequest(params: {
     );
 
     return {
-      status: err instanceof Error && err.name === 'AbortError' ? 504 : 502,
+      status: isTimeout ? 504 : 502,
       headers: { 'Cache-Control': 'no-store' },
       body: {
-        error: 'Batch processing failed; pending messages remain queued for the next interval.',
+        error: isTimeout
+          ? 'Batch timed out after 20s; pending messages remain queued and will retry in a smaller chunk.'
+          : 'Batch processing failed; pending messages remain queued for the next interval.',
         processed: 0,
+        remainingPending: eligiblePendingRows.length,
         model,
       },
     };
