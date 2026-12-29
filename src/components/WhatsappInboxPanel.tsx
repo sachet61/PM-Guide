@@ -59,6 +59,11 @@ export function WhatsappInboxPanel({
       ? `${window.location.origin}/api/ai/whatsapp-ingest`
       : 'https://your-app.vercel.app/api/ai/whatsapp-ingest';
 
+  const processUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/ai/whatsapp-process`
+      : 'https://your-app.vercel.app/api/ai/whatsapp-process';
+
   const macroBodyTemplate = JSON.stringify(
     {
       sender: '{not_title}',
@@ -252,8 +257,9 @@ export function WhatsappInboxPanel({
               Scheduled Flash Lite Batching
             </p>
             <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-              Incoming messages queue at zero AI cost and process together every 15 min
-              (up to 15 messages per call) to protect your Gemini rate limit.
+              Incoming messages queue at zero AI cost and process in batches on your
+              MacroDroid timer (10 min cooldown, up to 15 messages per call) to protect
+              your Gemini rate limit.
             </p>
           </div>
           <button
@@ -478,7 +484,7 @@ export function WhatsappInboxPanel({
           <p className="text-sm font-semibold text-slate-800">Inbox is clear</p>
           <p className="text-xs text-slate-500">
             New filtered WhatsApp notifications from MacroDroid will queue here and batch
-            automatically every 15 minutes.
+            when your scheduled MacroDroid timer runs (or tap Run Batch Now).
           </p>
         </div>
       )}
@@ -501,51 +507,84 @@ export function WhatsappInboxPanel({
 
         {guideOpen && (
           <div className="px-4 pb-4 pt-1 border-t border-slate-100 space-y-3 text-xs text-slate-700 leading-relaxed">
-            <ol className="list-decimal list-inside space-y-1.5">
-              <li>
-                In MacroDroid, add trigger <strong>Notification Received → WhatsApp</strong>{' '}
-                and filter only your 4 engineers&apos; chats or site group titles so personal
-                chats never leave your phone.
-              </li>
-              <li>
-                Add action <strong>HTTP Request → POST</strong> to the URL below:
-              </li>
-            </ol>
+            <div className="space-y-2">
+              <p className="font-semibold text-slate-900">
+                Macro 1 — Queue WhatsApp Messages
+              </p>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>
+                  Trigger: <strong>Notification Received → WhatsApp</strong> and filter
+                  only your 4 engineers&apos; chats or site group titles (do not use{' '}
+                  <em>Any Content</em>).
+                </li>
+                <li>
+                  Action: <strong>HTTP Request → POST</strong> to the URL below with header{' '}
+                  <span className="font-mono">x-ingest-secret</span>:
+                </li>
+              </ol>
 
-            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
-              <code className="text-[11px] font-mono text-slate-900 truncate flex-1">
-                {ingestUrl}
-              </code>
-              <button
-                type="button"
-                onClick={() => void handleCopy('ingest-url', ingestUrl)}
-                className="min-h-[30px] px-2 rounded bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-              >
-                {copiedKey === 'ingest-url' ? 'Copied' : 'Copy'}
-              </button>
-            </div>
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+                <code className="text-[11px] font-mono text-slate-900 truncate flex-1">
+                  {ingestUrl}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('ingest-url', ingestUrl)}
+                  className="min-h-[30px] px-2 rounded bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  {copiedKey === 'ingest-url' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
 
-            <div className="space-y-1">
-              <p className="font-semibold text-slate-900">Required Header</p>
               <code className="block text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 text-slate-800">
                 x-ingest-secret: YOUR_WHATSAPP_INGEST_SECRET
               </code>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <p className="font-semibold text-slate-900">JSON Body</p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('macro-body', macroBodyTemplate)}
+                    className="text-[11px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                  >
+                    {copiedKey === 'macro-body' ? 'Copied ✓' : 'Copy JSON'}
+                  </button>
+                </div>
+                <pre className="text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg p-2.5 overflow-x-auto text-slate-800">
+                  {macroBodyTemplate}
+                </pre>
+              </div>
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <p className="font-semibold text-slate-900">JSON Body</p>
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <p className="font-semibold text-slate-900">
+                Macro 2 — Scheduled Batch Timer (Replaces Vercel Cron)
+              </p>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>
+                  Trigger: <strong>Date/Time → Regular Interval</strong> every{' '}
+                  <strong>15 minutes</strong> (or 30 min).
+                </li>
+                <li>
+                  Action: <strong>HTTP Request → POST</strong> to the URL below with the
+                  same <span className="font-mono">x-ingest-secret</span> header (or{' '}
+                  <span className="font-mono">Authorization: Bearer CRON_SECRET</span>):
+                </li>
+              </ol>
+
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+                <code className="text-[11px] font-mono text-slate-900 truncate flex-1">
+                  {processUrl}
+                </code>
                 <button
                   type="button"
-                  onClick={() => void handleCopy('macro-body', macroBodyTemplate)}
-                  className="text-[11px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                  onClick={() => void handleCopy('process-url', processUrl)}
+                  className="min-h-[30px] px-2 rounded bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0 cursor-pointer"
                 >
-                  {copiedKey === 'macro-body' ? 'Copied ✓' : 'Copy JSON'}
+                  {copiedKey === 'process-url' ? 'Copied' : 'Copy'}
                 </button>
               </div>
-              <pre className="text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg p-2.5 overflow-x-auto text-slate-800">
-                {macroBodyTemplate}
-              </pre>
             </div>
 
             <p className="text-[11px] text-slate-500">
