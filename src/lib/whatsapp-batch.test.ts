@@ -7,12 +7,20 @@ import {
   resolveBatchIntervalMinutes,
   resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
+  sanitizeWhatsappDailyContext,
   validateWhatsappIngestPayload,
   WA_DEFAULT_INTERVAL_MINUTES,
   WA_DEFAULT_MODEL,
+  WA_MAX_GROUP_LEN,
   WA_MAX_INTERVAL_MINUTES,
+  WA_MAX_MESSAGE_TEXT_LEN,
+  WA_MAX_SENDER_LEN,
   WA_MIN_INTERVAL_MINUTES,
 } from './whatsapp-batch.ts';
+import {
+  extractManagedContextBlock,
+  upsertManagedContextBlock,
+} from './whatsapp-context.ts';
 
 function makeSnapshot(): AiWorkspaceSnapshot {
   return {
@@ -139,19 +147,51 @@ test('validateWhatsappIngestPayload rejects empty/collapsed Android summaries an
   assert.equal(checking.ok, false);
   if (!checking.ok) assert.equal(checking.ignored, true);
 
+  const unexpandedCurly = validateWhatsappIngestPayload(
+    { sender: 'Milan', text: '{not_text}' },
+    now
+  );
+  assert.equal(unexpandedCurly.ok, false);
+  if (!unexpandedCurly.ok) assert.equal(unexpandedCurly.ignored, true);
+
+  const unexpandedBracket = validateWhatsappIngestPayload(
+    { sender: 'Milan', text: '[not_text_big]' },
+    now
+  );
+  assert.equal(unexpandedBracket.ok, false);
+  if (!unexpandedBracket.ok) assert.equal(unexpandedBracket.ignored, true);
+
+  const prefersBigText = validateWhatsappIngestPayload(
+    {
+      sender: 'Prabin R.',
+      groupName: '[not_sub_text]',
+      text: 'Short preview',
+      bigText: 'Full expanded WhatsApp message: Deliver 40 bags Shivam OPC to Kapan before 10 AM.',
+    },
+    now
+  );
+  assert.equal(prefersBigText.ok, true);
+  if (prefersBigText.ok) {
+    assert.equal(prefersBigText.data.groupName, '');
+    assert.equal(
+      prefersBigText.data.messageText,
+      'Full expanded WhatsApp message: Deliver 40 bags Shivam OPC to Kapan before 10 AM.'
+    );
+  }
+
   const valid = validateWhatsappIngestPayload(
     {
-      sender: 'A'.repeat(200),
-      groupName: 'B'.repeat(200),
-      text: 'C'.repeat(1200),
+      sender: 'A'.repeat(250),
+      groupName: 'B'.repeat(250),
+      text: 'C'.repeat(1500),
     },
     now
   );
   assert.equal(valid.ok, true);
   if (valid.ok) {
-    assert.equal(valid.data.sender.length, 120);
-    assert.equal(valid.data.groupName.length, 120);
-    assert.equal(valid.data.messageText.length, 1000);
+    assert.equal(valid.data.sender.length, WA_MAX_SENDER_LEN);
+    assert.equal(valid.data.groupName.length, WA_MAX_GROUP_LEN);
+    assert.equal(valid.data.messageText.length, WA_MAX_MESSAGE_TEXT_LEN);
     assert.equal(valid.data.dedupeKey.length, 40);
   }
 });
@@ -241,4 +281,50 @@ test('sanitizeWhatsappBatchResults filters unknown/duplicate IDs and sanitizes n
   );
   assert.equal(invalidPriority[0].priority, 'Normal');
   assert.equal(invalidPriority[0].summary, 'Update reviewed from WhatsApp notification.');
+});
+
+test('sanitizeWhatsappDailyContext validates fields and ignores empty payloads', () => {
+  assert.equal(sanitizeWhatsappDailyContext(null), null);
+  assert.equal(
+    sanitizeWhatsappDailyContext({
+      dailyContext: { daySummary: '  ', watchOuts: '', nextDayPriorities: '' },
+    }),
+    null
+  );
+
+  const parsed = sanitizeWhatsappDailyContext({
+    dailyContext: {
+      daySummary: '  - Kapan slab prep checked\n- Thimi cement delayed  ',
+      watchOuts: '  Verify Shivam OPC delivery tomorrow AM.  ',
+      nextDayPriorities: '  1. Confirm Kapan pour crew  ',
+    },
+  });
+  assert.deepEqual(parsed, {
+    daySummary: '- Kapan slab prep checked\n- Thimi cement delayed',
+    watchOuts: 'Verify Shivam OPC delivery tomorrow AM.',
+    nextDayPriorities: '1. Confirm Kapan pour crew',
+  });
+});
+
+test('managed context block upsert/extract preserves manual PM notes without duplicating', () => {
+  const first = upsertManagedContextBlock(
+    'My manual site note: met client at Kapan.',
+    'Today Recap:\n- Cement confirmed'
+  );
+  assert.match(first, /My manual site note: met client at Kapan\./);
+  assert.equal(
+    extractManagedContextBlock(first),
+    'Today Recap:\n- Cement confirmed'
+  );
+
+  const updated = upsertManagedContextBlock(
+    first,
+    'Today Recap:\n- Cement confirmed\n- Steel delivered at Thimi'
+  );
+  assert.match(updated, /My manual site note: met client at Kapan\./);
+  assert.equal(
+    extractManagedContextBlock(updated),
+    'Today Recap:\n- Cement confirmed\n- Steel delivered at Thimi'
+  );
+  assert.equal(updated.split('--- WhatsApp Daily Context ---').length - 1, 1);
 });

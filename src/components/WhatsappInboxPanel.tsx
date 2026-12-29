@@ -17,6 +17,7 @@ import {
   type AiChatAction,
 } from '../lib/ai-actions';
 import { supabase } from '../lib/supabase';
+import { extractManagedContextBlock } from '../lib/whatsapp-context';
 import type { WhatsappInboxItem, WorkspaceData } from '../types/database';
 
 interface WhatsappInboxPanelProps {
@@ -53,6 +54,8 @@ export function WhatsappInboxPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [dailyRecap, setDailyRecap] = useState('');
+  const [nextDayBrief, setNextDayBrief] = useState('');
 
   const ingestUrl =
     typeof window !== 'undefined'
@@ -66,9 +69,10 @@ export function WhatsappInboxPanel({
 
   const macroBodyTemplate = JSON.stringify(
     {
-      sender: '{not_title}',
-      groupName: '{not_sub_text}',
-      text: '{not_text}',
+      sender: '[not_title]',
+      groupName: '[not_sub_text]',
+      text: '[notification]',
+      bigText: '[not_text_big]',
     },
     null,
     2
@@ -77,24 +81,40 @@ export function WhatsappInboxPanel({
   const loadInbox = useCallback(async () => {
     if (!useSupabase || !supabase) {
       setItems([]);
+      setDailyRecap('');
+      setNextDayBrief('');
       onPendingCountChange?.(0);
       return;
     }
     setLoading(true);
     setErrorMessage(null);
     try {
-      const { data, error } = await supabase
-        .from('whatsapp_inbox')
-        .select('*')
-        .in('status', ['Pending', 'Processed'])
-        .order('received_at', { ascending: false })
-        .limit(40);
-      if (error) {
-        throw new Error(error.message);
+      const [inboxRes, summaryRes] = await Promise.all([
+        supabase
+          .from('whatsapp_inbox')
+          .select('*')
+          .in('status', ['Pending', 'Processed'])
+          .order('received_at', { ascending: false })
+          .limit(60),
+        supabase
+          .from('pm_daily_summaries')
+          .select('general_log, tomorrow_priorities')
+          .eq('log_date', logDate)
+          .maybeSingle(),
+      ]);
+      if (inboxRes.error) {
+        throw new Error(inboxRes.error.message);
       }
-      const rows = (data ?? []) as WhatsappInboxItem[];
+      const rows = (inboxRes.data ?? []) as WhatsappInboxItem[];
       setItems(rows);
       onPendingCountChange?.(rows.length);
+
+      const summaryRow = summaryRes.data as {
+        general_log?: string | null;
+        tomorrow_priorities?: string | null;
+      } | null;
+      setDailyRecap(extractManagedContextBlock(summaryRow?.general_log));
+      setNextDayBrief(extractManagedContextBlock(summaryRow?.tomorrow_priorities));
     } catch (err) {
       setErrorMessage(
         err instanceof Error
@@ -104,7 +124,7 @@ export function WhatsappInboxPanel({
     } finally {
       setLoading(false);
     }
-  }, [useSupabase, onPendingCountChange]);
+  }, [useSupabase, logDate, onPendingCountChange]);
 
   useEffect(() => {
     void loadInbox();
@@ -144,6 +164,8 @@ export function WhatsappInboxPanel({
 
       const data = (await res.json().catch(() => ({}))) as {
         processed?: number;
+        contextMessagesRead?: number;
+        dailyContextUpdated?: boolean;
         waitSeconds?: number;
         reason?: string;
         error?: string;
@@ -167,10 +189,19 @@ export function WhatsappInboxPanel({
       }
 
       if ((data.processed ?? 0) > 0) {
+        const ctxNote =
+          (data.contextMessagesRead ?? 0) > 0
+            ? ` using ${data.contextMessagesRead} stored context msg${
+                data.contextMessagesRead === 1 ? '' : 's'
+              }`
+            : '';
+        const summaryNote = data.dailyContextUpdated
+          ? ' Daily & next-day brief updated.'
+          : '';
         setStatusMessage(
-          `Processed ${data.processed} message${data.processed === 1 ? '' : 's'} in 1 ${
+          `Processed ${data.processed} message${data.processed === 1 ? '' : 's'}${ctxNote} in 1 ${
             data.model || 'Flash Lite'
-          } call.`
+          } call.${summaryNote}`
         );
       } else {
         setStatusMessage(data.reason || 'No pending messages waiting.');
@@ -257,9 +288,8 @@ export function WhatsappInboxPanel({
               Scheduled Flash Lite Batching
             </p>
             <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-              Incoming messages queue at zero AI cost and process in batches on your
-              MacroDroid timer (10 min cooldown, up to 15 messages per call) to protect
-              your Gemini rate limit.
+              Every message is stored. Each batch reads up to 30 pending plus prior stored
+              day history in 1 Flash Lite call and updates your daily &amp; next-day brief.
             </p>
           </div>
           <button
@@ -321,6 +351,53 @@ export function WhatsappInboxPanel({
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900 leading-relaxed">
           Sign in with Supabase cloud sync to receive and review background WhatsApp
           notifications from MacroDroid. Your manual AI Chat still works here right now.
+        </div>
+      )}
+
+      {/* Rolling Daily Context & Next-Day Brief */}
+      {useSupabase && (dailyRecap || nextDayBrief) && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-slate-900">
+              Daily Context &amp; Next-Day Brief
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopy(
+                  'daily-brief',
+                  [dailyRecap, nextDayBrief].filter(Boolean).join('\n\n')
+                )
+              }
+              className="min-h-[30px] px-2.5 rounded-lg bg-slate-100 text-slate-800 text-[11px] font-semibold hover:bg-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              {copiedKey === 'daily-brief' ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" aria-hidden="true" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+          {dailyRecap && (
+            <div className="text-xs text-slate-700 bg-slate-50 border border-slate-100 rounded-xl px-3 py-2 whitespace-pre-wrap leading-relaxed">
+              {dailyRecap}
+            </div>
+          )}
+          {nextDayBrief && (
+            <div className="text-xs text-slate-800 bg-orange-50/70 border border-orange-200/70 rounded-xl px-3 py-2 whitespace-pre-wrap leading-relaxed">
+              {nextDayBrief}
+            </div>
+          )}
+          <p className="text-[11px] text-slate-500">
+            Synced automatically into your Routine tab&apos;s Daily Summary &amp; Tomorrow&apos;s
+            Priorities without touching your manual notes.
+          </p>
         </div>
       )}
 
@@ -554,6 +631,12 @@ export function WhatsappInboxPanel({
                 <pre className="text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg p-2.5 overflow-x-auto text-slate-800">
                   {macroBodyTemplate}
                 </pre>
+                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                  Use <strong>square brackets</strong>{' '}
+                  <span className="font-mono">[...]</span> — not curly braces{' '}
+                  <span className="font-mono">{'{...}'}</span> — or tap MacroDroid&apos;s{' '}
+                  <strong>...</strong> button to insert Magic Text tokens.
+                </p>
               </div>
             </div>
 

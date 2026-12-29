@@ -15,10 +15,11 @@ export const WA_ALLOWED_MODELS = new Set<string>([
 export const WA_DEFAULT_INTERVAL_MINUTES = 10;
 export const WA_MIN_INTERVAL_MINUTES = 5;
 export const WA_MAX_INTERVAL_MINUTES = 120;
-export const WA_MAX_BATCH_SIZE = 15;
-export const WA_MAX_MESSAGE_TEXT_LEN = 1000;
-export const WA_MAX_SENDER_LEN = 120;
-export const WA_MAX_GROUP_LEN = 120;
+export const WA_MAX_BATCH_SIZE = 30;
+export const WA_MAX_CONTEXT_HISTORY = 60;
+export const WA_MAX_MESSAGE_TEXT_LEN = 1200;
+export const WA_MAX_SENDER_LEN = 160;
+export const WA_MAX_GROUP_LEN = 160;
 export const WA_DEDUPE_BUCKET_MS = 2 * 60 * 1000; // 2-minute dedupe window for Android notification retries
 export const WA_MAX_ATTEMPTS = 3;
 
@@ -50,6 +51,12 @@ export interface ProcessedWhatsappResult {
   watchOut: string;
   draftReply: string;
   actions: AiChatAction[];
+}
+
+export interface WhatsappDailyContext {
+  daySummary: string;
+  watchOuts: string;
+  nextDayPriorities: string;
 }
 
 export function resolveCostEfficientModel(rawEnv?: string): string {
@@ -119,9 +126,20 @@ export function computeWhatsappDedupeKey(
   return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 40);
 }
 
+const UNEXPANDED_TOKEN_RE =
+  /^(\{not_[a-z_]+\}|\[not_[a-z_]+\]|\[notification\]|\{notification\})$/i;
+
+function cleanMagicTextField(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim().slice(0, maxLen);
+  if (!trimmed || UNEXPANDED_TOKEN_RE.test(trimmed)) return '';
+  return trimmed;
+}
+
 /**
  * Rejects empty/collapsed Android summary notifications (e.g. "3 new messages")
- * and enforces strict payload bounds before saving to the inbox queue.
+ * and unexpanded MacroDroid placeholder tokens (e.g. "{not_text}"), preferring
+ * expanded `bigText` when both `bigText` and `text` are supplied.
  */
 export function validateWhatsappIngestPayload(
   raw: unknown,
@@ -131,23 +149,37 @@ export function validateWhatsappIngestPayload(
     return { ok: false, error: 'Invalid JSON notification payload.' };
   }
   const body = raw as Record<string, unknown>;
-  const sender =
-    typeof body.sender === 'string' ? body.sender.trim().slice(0, WA_MAX_SENDER_LEN) : '';
-  const groupName =
-    typeof body.groupName === 'string'
-      ? body.groupName.trim().slice(0, WA_MAX_GROUP_LEN)
-      : '';
+  const sender = cleanMagicTextField(body.sender, WA_MAX_SENDER_LEN);
+  const groupName = cleanMagicTextField(body.groupName, WA_MAX_GROUP_LEN);
+
+  const primaryText = cleanMagicTextField(body.text, WA_MAX_MESSAGE_TEXT_LEN);
+  const bigText = cleanMagicTextField(body.bigText, WA_MAX_MESSAGE_TEXT_LEN);
+  // Prefer bigText when available and richer than the collapsed single-line text
   const messageText =
-    typeof body.text === 'string'
-      ? body.text.trim().slice(0, WA_MAX_MESSAGE_TEXT_LEN)
-      : '';
+    bigText && bigText.length >= primaryText.length ? bigText : primaryText;
+
+  const rawTextAttempt =
+    (typeof body.text === 'string' && body.text.trim()) ||
+    (typeof body.bigText === 'string' && body.bigText.trim()) ||
+    '';
 
   if (!messageText) {
+    if (rawTextAttempt && UNEXPANDED_TOKEN_RE.test(rawTextAttempt)) {
+      return {
+        ok: false,
+        error:
+          'Unexpanded MacroDroid placeholder received (use square brackets [not_text_big] / [notification], not curly braces {not_text}).',
+        ignored: true,
+      };
+    }
     return { ok: false, error: 'Notification text is required.' };
   }
 
   // Skip Android grouped-notification placeholders that carry zero actionable content
-  if (/^\d+\s+new\s+messages?$/i.test(messageText) || /^checking for new messages/i.test(messageText)) {
+  if (
+    /^\d+\s+new\s+messages?$/i.test(messageText) ||
+    /^checking for new messages/i.test(messageText)
+  ) {
     return { ok: false, error: 'Ignored grouped notification summary.', ignored: true };
   }
 
@@ -174,7 +206,8 @@ export function validateWhatsappIngestPayload(
 }
 
 /**
- * Compact JSON Schema for processing up to 15 queued WhatsApp messages in
+ * Compact JSON Schema for processing queued WhatsApp messages WITH full daily
+ * stored message history and generating a rolling daily/next-day summary in
  * a SINGLE cost-efficient Gemini Flash Lite call.
  */
 export const WA_BATCH_RESPONSE_SCHEMA = {
@@ -182,7 +215,7 @@ export const WA_BATCH_RESPONSE_SCHEMA = {
   properties: {
     items: {
       type: 'array',
-      description: 'One analysis entry per input message ID.',
+      description: 'One analysis entry per pending input message ID.',
       items: {
         type: 'object',
         properties: {
@@ -215,8 +248,31 @@ export const WA_BATCH_RESPONSE_SCHEMA = {
         required: ['id', 'priority', 'summary', 'actions'],
       },
     },
+    dailyContext: {
+      type: 'object',
+      description:
+        'Rolling full-day context synthesized from ALL stored messages today, prior day carryover, blockers, and curing timers.',
+      properties: {
+        daySummary: {
+          type: 'string',
+          description:
+            'Concise bulleted recap of today across sites/engineers (under 600 chars).',
+        },
+        watchOuts: {
+          type: 'string',
+          description:
+            'Key unresolved risks, material shortages, approvals, or safety follow-ups (under 400 chars).',
+        },
+        nextDayPriorities: {
+          type: 'string',
+          description:
+            'Prioritized bulleted action list for TOMORROW morning carried forward from today (under 600 chars).',
+        },
+      },
+      required: ['daySummary', 'watchOuts', 'nextDayPriorities'],
+    },
   },
-  required: ['items'],
+  required: ['items', 'dailyContext'],
 } as const;
 
 /**
@@ -274,4 +330,22 @@ export function sanitizeWhatsappBatchResults(
   }
 
   return results;
+}
+
+export function sanitizeWhatsappDailyContext(rawParsed: unknown): WhatsappDailyContext | null {
+  if (!rawParsed || typeof rawParsed !== 'object') return null;
+  const ctx = (rawParsed as Record<string, unknown>).dailyContext;
+  if (!ctx || typeof ctx !== 'object') return null;
+  const obj = ctx as Record<string, unknown>;
+  const daySummary =
+    typeof obj.daySummary === 'string' ? obj.daySummary.trim().slice(0, 900) : '';
+  const watchOuts =
+    typeof obj.watchOuts === 'string' ? obj.watchOuts.trim().slice(0, 600) : '';
+  const nextDayPriorities =
+    typeof obj.nextDayPriorities === 'string'
+      ? obj.nextDayPriorities.trim().slice(0, 900)
+      : '';
+
+  if (!daySummary && !watchOuts && !nextDayPriorities) return null;
+  return { daySummary, watchOuts, nextDayPriorities };
 }

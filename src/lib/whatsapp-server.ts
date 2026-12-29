@@ -18,26 +18,31 @@ import {
   WA_BATCH_RESPONSE_SCHEMA,
   WA_MAX_ATTEMPTS,
   WA_MAX_BATCH_SIZE,
+  WA_MAX_CONTEXT_HISTORY,
   evaluateBatchCooldown,
   resolveBatchIntervalMinutes,
   resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
+  sanitizeWhatsappDailyContext,
   validateWhatsappIngestPayload,
   type PendingWhatsappRow,
 } from './whatsapp-batch.ts';
+import { upsertManagedContextBlock } from './whatsapp-context.ts';
 
 const WA_INGEST_RATE_LIMIT_MAX = 30;
 const WA_INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
 
 const WA_BATCH_SYSTEM_INSTRUCTION = [
   'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
-  'Return strictly JSON matching the provided schema: { "items": [ { id, siteName, priority, summary, watchOut, draftReply, actions } ] }.',
-  'Include exactly one output item per input message ID.',
+  'You are given: (1) all pending messages to classify now, (2) stored earlier messages from today/yesterday for FULL conversation context, (3) yesterday and today daily summaries, (4) active sites, open blockers, and active curing timers.',
+  'Return strictly JSON matching the provided schema: { "items": [ { id, siteName, priority, summary, watchOut, draftReply, actions } ], "dailyContext": { daySummary, watchOuts, nextDayPriorities } }.',
+  'Include exactly one output item per PENDING input message ID (do NOT emit items for historical context rows).',
+  'Use the FULL stored message history and prior day summary to resolve shorthand references (like "same site", "still waiting", "done now", "approved").',
   'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, checkKey, and blockerId values from the snapshot.',
   'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or client escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
-  'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep `summary` under 140 chars.',
+  'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` under 140 chars.',
   'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Do not invent site IDs or blocker IDs.',
-  'For greetings or noise like "ok" or "good morning", return empty `actions` and Low priority.',
+  'In `dailyContext`: synthesize ALL stored messages from today (history + new batch) plus yesterday carryover into concise bullet lines: `daySummary` (what happened today across sites), `watchOuts` (unresolved risks/follow-ups), and `nextDayPriorities` (prioritized checklist for TOMORROW morning).',
 ].join('\n');
 
 function createServiceSupabaseClient() {
@@ -49,12 +54,24 @@ function createServiceSupabaseClient() {
   });
 }
 
-function getLocalTodayISO(): string {
-  const now = new Date();
-  const y = now.getUTCFullYear();
-  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(now.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+function getLocalTodayISO(now = new Date()): string {
+  const tz = (process.env.APP_TIMEZONE || 'Asia/Kathmandu').trim();
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+  } catch {
+    return now.toISOString().slice(0, 10);
+  }
+}
+
+function shiftDateISO(dateISO: string, deltaDays: number): string {
+  const [y, m, d] = dateISO.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return dt.toISOString().slice(0, 10);
 }
 
 /**
@@ -310,14 +327,35 @@ export async function handleWhatsappProcessRequest(params: {
     };
   }
 
-  // 3. Build compact context snapshot (sites + open blockers + routine keys)
-  const [sitesRes, blockersRes] = await Promise.all([
+  // 3. Build FULL stored day context (sites + open blockers + curing timers +
+  // today/yesterday daily summaries + ALL stored messages from last 36h)
+  const todayISO = getLocalTodayISO();
+  const yesterdayISO = shiftDateISO(todayISO, -1);
+  const historySinceISO = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString();
+
+  const [sitesRes, blockersRes, timersRes, summariesRes, historyRes] = await Promise.all([
     sb.from('sites').select('id, name, engineer_name').eq('is_active', true).limit(20),
     sb
       .from('blockers')
       .select('id, site_id, category, title, assigned_to, due_date, status')
       .in('status', ['Open', 'In Progress'])
-      .limit(25),
+      .limit(30),
+    sb
+      .from('site_curing_timers')
+      .select('id, site_id, element_type, element_label, cast_or_start_date, deshutter_days, curing_days')
+      .eq('completed', false)
+      .limit(20),
+    sb
+      .from('pm_daily_summaries')
+      .select('log_date, general_log, ceo_simon_sync_notes, tomorrow_priorities')
+      .in('log_date', [yesterdayISO, todayISO]),
+    sb
+      .from('whatsapp_inbox')
+      .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary')
+      .gte('received_at', historySinceISO)
+      .in('status', ['Processed', 'Applied', 'Pending'])
+      .order('received_at', { ascending: true })
+      .limit(WA_MAX_CONTEXT_HISTORY),
   ]);
 
   const sitesList = (sitesRes.data ?? []) as {
@@ -327,8 +365,31 @@ export async function handleWhatsappProcessRequest(params: {
   }[];
   const siteMap = new Map(sitesList.map((s) => [s.id, s]));
 
+  const summaryRows = (summariesRes.data ?? []) as {
+    log_date: string;
+    general_log: string | null;
+    ceo_simon_sync_notes: string | null;
+    tomorrow_priorities: string | null;
+  }[];
+  const todaySummaryRow = summaryRows.find((r) => r.log_date === todayISO);
+  const yesterdaySummaryRow = summaryRows.find((r) => r.log_date === yesterdayISO);
+
+  const pendingIdSet = new Set(pendingRows.map((r) => r.id));
+  const priorHistoryRows = (
+    (historyRes.data ?? []) as {
+      id: string;
+      sender: string;
+      group_name: string;
+      message_text: string;
+      received_at: string;
+      status: string;
+      ai_site_name: string;
+      ai_summary: string;
+    }[]
+  ).filter((r) => !pendingIdSet.has(r.id));
+
   const snapshot: AiWorkspaceSnapshot = {
-    logDate: getLocalTodayISO(),
+    logDate: todayISO,
     routineItems: ROUTINE_BLOCKS.flatMap((b) =>
       b.items.map((item) => ({
         key: item.key,
@@ -352,16 +413,22 @@ export async function handleWhatsappProcessRequest(params: {
         tomorrow_ordered: false,
       },
     })),
-    dailySummary: { generalLog: '', ceoSimonNotes: '', tomorrowPriorities: '' },
-    openBlockers: ((blockersRes.data ?? []) as {
-      id: string;
-      site_id: string;
-      category: string;
-      title: string;
-      assigned_to: string;
-      due_date: string | null;
-      status: string;
-    }[]).map((b) => ({
+    dailySummary: {
+      generalLog: (todaySummaryRow?.general_log ?? '').slice(0, 800),
+      ceoSimonNotes: (todaySummaryRow?.ceo_simon_sync_notes ?? '').slice(0, 400),
+      tomorrowPriorities: (todaySummaryRow?.tomorrow_priorities ?? '').slice(0, 800),
+    },
+    openBlockers: (
+      (blockersRes.data ?? []) as {
+        id: string;
+        site_id: string;
+        category: string;
+        title: string;
+        assigned_to: string;
+        due_date: string | null;
+        status: string;
+      }[]
+    ).map((b) => ({
       id: b.id,
       siteId: b.site_id,
       siteName: siteMap.get(b.site_id)?.name ?? 'Unknown Site',
@@ -371,7 +438,25 @@ export async function handleWhatsappProcessRequest(params: {
       dueDate: b.due_date,
       status: b.status,
     })),
-    activeTimers: [],
+    activeTimers: (
+      (timersRes.data ?? []) as {
+        id: string;
+        site_id: string;
+        element_type: string;
+        element_label: string;
+        cast_or_start_date: string;
+        deshutter_days: number;
+        curing_days: number;
+      }[]
+    ).map((t) => ({
+      id: t.id,
+      siteName: siteMap.get(t.site_id)?.name ?? 'Unknown Site',
+      elementType: t.element_type as AiWorkspaceSnapshot['activeTimers'][number]['elementType'],
+      elementLabel: (t.element_label || '').slice(0, 60),
+      castDate: t.cast_or_start_date,
+      deshutterDays: t.deshutter_days,
+      curingDays: t.curing_days,
+    })),
   };
 
   const batchPayload = pendingRows.map((row) => ({
@@ -382,12 +467,26 @@ export async function handleWhatsappProcessRequest(params: {
     text: row.message_text,
   }));
 
+  const contextHistoryPayload = priorHistoryRows.map((r) => ({
+    time: r.received_at,
+    sender: r.sender,
+    group: r.group_name,
+    site: r.ai_site_name,
+    text: r.message_text.slice(0, 300),
+  }));
+
   const promptInput = [
-    `ACTIVE_DATE: ${snapshot.logDate}`,
+    `ACTIVE_DATE: ${todayISO} (Timezone: ${process.env.APP_TIMEZONE || 'Asia/Kathmandu'})`,
     `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer })))}`,
     `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title })))}`,
     `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
-    `BATCHED_WHATSAPP_MESSAGES (${batchPayload.length}):\n${JSON.stringify(batchPayload)}`,
+    `ACTIVE_TIMERS: ${JSON.stringify(snapshot.activeTimers.map((t) => ({ site: t.siteName, label: t.elementLabel, castDate: t.castDate })))}`,
+    `YESTERDAY_CARRYOVER (${yesterdayISO}): ${JSON.stringify({
+      generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 600),
+      tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 600),
+    })}`,
+    `STORED_CONTEXT_MESSAGES (${contextHistoryPayload.length}):\n${JSON.stringify(contextHistoryPayload)}`,
+    `PENDING_MESSAGES_TO_ANALYZE (${batchPayload.length}):\n${JSON.stringify(batchPayload)}`,
   ].join('\n\n');
 
   const ai = new GoogleGenAI({
@@ -428,6 +527,7 @@ export async function handleWhatsappProcessRequest(params: {
     }
     const parsed = JSON.parse(rawText);
     const sanitized = sanitizeWhatsappBatchResults(parsed, pendingRows, snapshot);
+    const dailyContext = sanitizeWhatsappDailyContext(parsed);
     const resultMap = new Map(sanitized.map((r) => [r.id, r]));
 
     await Promise.all(
@@ -452,11 +552,53 @@ export async function handleWhatsappProcessRequest(params: {
       })
     );
 
+    // Non-destructively save the rolling daily context summary & next-day priorities
+    // inside pm_daily_summaries so hand-typed PM notes are always preserved.
+    if (dailyContext) {
+      const generalBlockParts = [
+        dailyContext.daySummary ? `Today Recap:\n${dailyContext.daySummary}` : '',
+        dailyContext.watchOuts ? `Watch Outs:\n${dailyContext.watchOuts}` : '',
+      ].filter(Boolean);
+      const nextGeneralLog = generalBlockParts.length
+        ? upsertManagedContextBlock(
+            todaySummaryRow?.general_log,
+            generalBlockParts.join('\n\n')
+          )
+        : (todaySummaryRow?.general_log ?? '');
+
+      const tomorrowBlockParts = [
+        dailyContext.nextDayPriorities
+          ? `Next-Day Priorities (from WhatsApp context):\n${dailyContext.nextDayPriorities}`
+          : '',
+        dailyContext.watchOuts ? `Risks to Watch:\n${dailyContext.watchOuts}` : '',
+      ].filter(Boolean);
+      const nextTomorrowPriorities = tomorrowBlockParts.length
+        ? upsertManagedContextBlock(
+            todaySummaryRow?.tomorrow_priorities,
+            tomorrowBlockParts.join('\n\n')
+          )
+        : (todaySummaryRow?.tomorrow_priorities ?? '');
+
+      await sb.from('pm_daily_summaries').upsert(
+        {
+          log_date: todayISO,
+          general_log: nextGeneralLog,
+          ceo_simon_sync_notes: todaySummaryRow?.ceo_simon_sync_notes ?? '',
+          tomorrow_priorities: nextTomorrowPriorities,
+          updated_at: nowISO,
+        },
+        { onConflict: 'log_date' }
+      );
+    }
+
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
       body: {
         processed: pendingRows.length,
+        contextMessagesRead: contextHistoryPayload.length,
+        dailyContextUpdated: Boolean(dailyContext),
+        dailyContext,
         model,
         intervalMinutes,
         nextEligibleAt: new Date(Date.now() + intervalMinutes * 60_000).toISOString(),
