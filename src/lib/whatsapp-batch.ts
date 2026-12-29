@@ -182,6 +182,141 @@ function cleanTextLinesField(
   return filterNoise ? cleanMagicTextField(value, maxLen) : value.trim().slice(0, maxLen);
 }
 
+const LOOSE_INGEST_KEYS = [
+  'direction',
+  'source',
+  'isSelf',
+  'sender',
+  'groupName',
+  'text',
+  'bigText',
+  'textLines',
+  'receivedAt',
+] as const;
+
+function escapeControlCharsInsideJsonStrings(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function extractKnownJsonFieldsFallback(raw: string): Record<string, unknown> | null {
+  const keyPattern = new RegExp(
+    `"(?:${LOOSE_INGEST_KEYS.join('|')})"\\s*:\\s*"`,
+    'g'
+  );
+  const matches: { key: string; valueStart: number; tokenStart: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = keyPattern.exec(raw)) !== null) {
+    const keyMatch = /^"([^"]+)"/.exec(m[0]);
+    if (keyMatch?.[1]) {
+      matches.push({
+        key: keyMatch[1],
+        valueStart: m.index + m[0].length,
+        tokenStart: m.index,
+      });
+    }
+  }
+  if (matches.length === 0) return null;
+
+  const obj: Record<string, unknown> = {};
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].tokenStart : raw.length;
+    let slice = raw.slice(cur.valueStart, nextStart).trimEnd();
+    if (i + 1 < matches.length) {
+      slice = slice.replace(/",\s*$/, '');
+    } else {
+      slice = slice.replace(/"\s*,?\s*\}\s*$/, '');
+    }
+    obj[cur.key] = slice.replace(/\\n/g, '\n').replace(/\\"/g, '"');
+  }
+  return obj;
+}
+
+/**
+ * Parses MacroDroid / HTTP ingest bodies defensively. MacroDroid substitutes
+ * [not_text_big] and [not_text_lines] literally without JSON-escaping newlines
+ * or quotes, so this handles valid JSON, raw-newline JSON, form-urlencoded
+ * payloads, and unescaped-quote fallbacks without failing with 400.
+ */
+export function parseLooseWhatsappIngestBody(
+  raw: unknown
+): Record<string, unknown> | null {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // fall through to newline / form recovery
+  }
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const repaired = escapeControlCharsInsideJsonStrings(trimmed);
+      const parsed = JSON.parse(repaired);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      const extracted = extractKnownJsonFieldsFallback(trimmed);
+      if (extracted) return extracted;
+    }
+  }
+
+  if (trimmed.includes('=')) {
+    const params = new URLSearchParams(trimmed);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of params.entries()) {
+      out[k] = v;
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+
+  return null;
+}
+
 /**
  * Rejects empty/collapsed Android summary notifications (e.g. "3 new messages")
  * and unexpanded MacroDroid placeholder tokens (e.g. "{not_text}"), preferring
@@ -193,10 +328,10 @@ export function validateWhatsappIngestPayload(
   options: { filterNoise?: boolean } = {}
 ): { ok: true; data: ValidatedWhatsappIngest } | { ok: false; error: string; ignored?: boolean } {
   const filterNoise = options.filterNoise !== false;
-  if (!raw || typeof raw !== 'object') {
-    return { ok: false, error: 'Invalid JSON notification payload.' };
+  const body = parseLooseWhatsappIngestBody(raw);
+  if (!body) {
+    return { ok: false, error: 'Invalid notification payload.' };
   }
-  const body = raw as Record<string, unknown>;
   const cleanField = (val: unknown, maxLen: number) =>
     filterNoise
       ? cleanMagicTextField(val, maxLen)

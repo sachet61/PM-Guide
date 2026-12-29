@@ -230,6 +230,32 @@ test('validateWhatsappIngestPayload rejects empty/collapsed Android summaries an
     );
   }
 
+  const rawNewlinesAndQuotes = validateWhatsappIngestPayload(
+    `{
+  "sender": "JCG-Internal – Milan",
+  "groupName": "",
+  "text": "2 new messages",
+  "bigText": "",
+  "textLines": "Rojal: Delivered "40" bags cement\nSachet: Checked on site"
+}`,
+    now
+  );
+  assert.equal(rawNewlinesAndQuotes.ok, true);
+  if (rawNewlinesAndQuotes.ok) {
+    assert.match(rawNewlinesAndQuotes.data.messageText, /40/);
+    assert.match(rawNewlinesAndQuotes.data.messageText, /Checked on site/);
+  }
+
+  const formEncoded = validateWhatsappIngestPayload(
+    'sender=Prabin+R.&text=Short&textLines=Line+1%0ALine+2+cement+ready',
+    now
+  );
+  assert.equal(formEncoded.ok, true);
+  if (formEncoded.ok) {
+    assert.equal(formEncoded.data.sender, 'Prabin R.');
+    assert.equal(formEncoded.data.messageText, 'Line 1\nLine 2 cement ready');
+  }
+
   const valid = validateWhatsappIngestPayload(
     {
       sender: 'A'.repeat(250),

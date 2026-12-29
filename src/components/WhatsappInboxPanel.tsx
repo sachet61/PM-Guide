@@ -771,13 +771,21 @@ export function WhatsappInboxPanel({
               </p>
               <ol className="list-decimal list-inside space-y-1">
                 <li>
-                  Trigger: <strong>Notification Received → WhatsApp</strong> and filter
-                  only your 4 engineers&apos; chats or site group titles (do not use{' '}
-                  <em>Any Content</em>).
+                  Trigger: <strong>Notification Received → WhatsApp</strong>. If filtering
+                  multiple names, either keep <strong>Any Content</strong> + enable{' '}
+                  <strong>Settings → Only Allow Listed Names</strong>, or add one separate
+                  trigger per group/name (never comma-separated in one box).
                 </li>
                 <li>
-                  Action: <strong>HTTP Request → POST</strong> to the URL below with header{' '}
-                  <span className="font-mono">x-ingest-secret</span>:
+                  Action 1: <strong>Wait 2 seconds</strong> (and turn on{' '}
+                  <strong>Prevent multiple triggers</strong>) so rapid message bursts do not
+                  stall your Wi-Fi connection.
+                </li>
+                <li>
+                  Action 2: <strong>HTTP Request → POST</strong> to the URL below with header{' '}
+                  <span className="font-mono">x-ingest-secret</span> (Content Type:{' '}
+                  <span className="font-mono">text/plain</span> or{' '}
+                  <span className="font-mono">application/json</span>):
                 </li>
               </ol>
 
@@ -815,11 +823,8 @@ export function WhatsappInboxPanel({
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
                   Include both <span className="font-mono">[not_text_big]</span> and{' '}
                   <span className="font-mono">[not_text_lines]</span> (square brackets, not{' '}
-                  <span className="font-mono">{'{...}'}</span>) so expanded WhatsApp multi-message
-                  notifications are captured in full. Add a{' '}
-                  <strong>Wait 2 seconds</strong> action before HTTP Request and enable{' '}
-                  <strong>Prevent multiple triggers</strong> (or filter away from{' '}
-                  <em>Any Content</em>) to stop <span className="font-mono">SocketTimeoutException</span> bursts.
+                  <span className="font-mono">{'{...}'}</span>). Raw newlines and quotes from
+                  WhatsApp are repaired automatically by the server.
                 </p>
               </div>
             </div>

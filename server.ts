@@ -26,6 +26,28 @@ const isProduction = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // MacroDroid often inserts raw newlines inside JSON strings; parse ingest before strict express.json()
+  app.post(
+    '/api/ai/whatsapp-ingest',
+    express.text({ type: ['text/*', 'application/json'], limit: '48kb' }),
+    express.urlencoded({ extended: true, limit: '48kb' }),
+    async (req: Request, res: Response) => {
+      const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+      const result = await handleWhatsappIngestRequest({
+        headers: req.headers,
+        body: req.body,
+        clientIp,
+      });
+      if (result.headers) {
+        for (const [k, v] of Object.entries(result.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      res.status(result.status).json(result.body);
+    }
+  );
+
   app.use(express.json({ limit: '48kb' }));
 
   app.get('/api/ai/status', (_req: Request, res: Response) => {
@@ -73,21 +95,6 @@ async function startServer() {
   app.get('/api/ai/settings', settingsHandler);
   app.put('/api/ai/settings', settingsHandler);
   app.post('/api/ai/settings', settingsHandler);
-
-  app.post('/api/ai/whatsapp-ingest', async (req: Request, res: Response) => {
-    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
-    const result = await handleWhatsappIngestRequest({
-      headers: req.headers,
-      body: req.body,
-      clientIp,
-    });
-    if (result.headers) {
-      for (const [k, v] of Object.entries(result.headers)) {
-        res.setHeader(k, v);
-      }
-    }
-    res.status(result.status).json(result.body);
-  });
 
   const processHandler = async (req: Request, res: Response) => {
     const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
