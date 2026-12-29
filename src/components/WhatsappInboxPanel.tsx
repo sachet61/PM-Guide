@@ -76,6 +76,11 @@ export function WhatsappInboxPanel({
     }
   });
   const [savingSelfToggle, setSavingSelfToggle] = useState(false);
+  const [expandedPendingIds, setExpandedPendingIds] = useState<Record<string, boolean>>({});
+
+  const togglePendingExpand = (id: string) => {
+    setExpandedPendingIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   const ingestUrl =
     typeof window !== 'undefined'
@@ -93,6 +98,7 @@ export function WhatsappInboxPanel({
       groupName: '[not_sub_text]',
       text: '[notification]',
       bigText: '[not_text_big]',
+      textLines: '[not_text_lines]',
     },
     null,
     2
@@ -105,6 +111,7 @@ export function WhatsappInboxPanel({
       groupName: '[not_sub_text]',
       text: '[notification]',
       bigText: '[not_text_big]',
+      textLines: '[not_text_lines]',
     },
     null,
     2
@@ -608,8 +615,10 @@ export function WhatsappInboxPanel({
                   )}
 
                   {item.ai_draft_reply && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-700">
-                      <span className="truncate">Draft: {item.ai_draft_reply}</span>
+                    <div className="flex items-start justify-between gap-2 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-700">
+                      <span className="whitespace-pre-wrap break-words leading-snug">
+                        Draft: {item.ai_draft_reply}
+                      </span>
                       <button
                         type="button"
                         onClick={() =>
@@ -681,9 +690,16 @@ export function WhatsappInboxPanel({
               );
               const isSelfRow =
                 isSelfWhatsappSender(item.sender) || matched?.role === 'Me (PM)';
+              const isExpanded = Boolean(expandedPendingIds[item.id]);
               return (
-                <div key={item.id} className="px-3.5 py-2.5 flex items-start justify-between gap-2">
-                  <div className="min-w-0">
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => togglePendingExpand(item.id)}
+                  aria-expanded={isExpanded}
+                  className="w-full text-left px-3.5 py-2.5 flex items-start justify-between gap-2 hover:bg-slate-50 cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-slate-800 truncate">
                       {isSelfRow && (
                         <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
@@ -698,14 +714,23 @@ export function WhatsappInboxPanel({
                         </span>
                       )}
                     </p>
-                    <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                    <p
+                      className={`text-[11px] text-slate-500 mt-0.5 ${
+                        isExpanded ? 'whitespace-pre-wrap break-words leading-relaxed' : 'truncate'
+                      }`}
+                    >
                       {item.message_text}
                     </p>
                   </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                    {formatRelativeTime(item.received_at)}
-                  </span>
-                </div>
+                  <div className="flex flex-col items-end gap-0.5 shrink-0">
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {formatRelativeTime(item.received_at)}
+                    </span>
+                    <span className="text-[10px] font-medium text-[#C2410C]">
+                      {isExpanded ? 'Collapse' : 'Expand'}
+                    </span>
+                  </div>
+                </button>
               );
             })}
           </div>
@@ -788,10 +813,13 @@ export function WhatsappInboxPanel({
                   {macroBodyTemplate}
                 </pre>
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                  Use <strong>square brackets</strong>{' '}
-                  <span className="font-mono">[...]</span> — not curly braces{' '}
-                  <span className="font-mono">{'{...}'}</span> — or tap MacroDroid&apos;s{' '}
-                  <strong>...</strong> button to insert Magic Text tokens.
+                  Include both <span className="font-mono">[not_text_big]</span> and{' '}
+                  <span className="font-mono">[not_text_lines]</span> (square brackets, not{' '}
+                  <span className="font-mono">{'{...}'}</span>) so expanded WhatsApp multi-message
+                  notifications are captured in full. Add a{' '}
+                  <strong>Wait 2 seconds</strong> action before HTTP Request and enable{' '}
+                  <strong>Prevent multiple triggers</strong> (or filter away from{' '}
+                  <em>Any Content</em>) to stop <span className="font-mono">SocketTimeoutException</span> bursts.
                 </p>
               </div>
             </div>

@@ -213,6 +213,23 @@ test('validateWhatsappIngestPayload rejects empty/collapsed Android summaries an
     );
   }
 
+  const prefersExpandedLines = validateWhatsappIngestPayload(
+    {
+      sender: 'JCG-Internal – Milan (3 messages)',
+      text: '3 new messages',
+      bigText: '[not_text_big]',
+      textLines: 'Rojal: 25 bags cement arrived\nSachet: Good, check water tank too',
+    },
+    now
+  );
+  assert.equal(prefersExpandedLines.ok, true);
+  if (prefersExpandedLines.ok) {
+    assert.equal(
+      prefersExpandedLines.data.messageText,
+      'Rojal: 25 bags cement arrived\nSachet: Good, check water tank too'
+    );
+  }
+
   const valid = validateWhatsappIngestPayload(
     {
       sender: 'A'.repeat(250),

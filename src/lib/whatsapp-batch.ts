@@ -159,14 +159,33 @@ const UNEXPANDED_TOKEN_RE =
 function cleanMagicTextField(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim().slice(0, maxLen);
-  if (!trimmed || UNEXPANDED_TOKEN_RE.test(trimmed)) return '';
+  if (!trimmed || UNEXPANDED_TOKEN_RE.test(trimmed) || trimmed === '[]') return '';
   return trimmed;
+}
+
+function cleanTextLinesField(
+  value: unknown,
+  maxLen: number,
+  filterNoise: boolean
+): string {
+  if (Array.isArray(value)) {
+    const joined = value
+      .filter((v): v is string => typeof v === 'string')
+      .map((v) => v.trim())
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, maxLen);
+    if (!joined) return '';
+    return filterNoise && UNEXPANDED_TOKEN_RE.test(joined) ? '' : joined;
+  }
+  if (typeof value !== 'string') return '';
+  return filterNoise ? cleanMagicTextField(value, maxLen) : value.trim().slice(0, maxLen);
 }
 
 /**
  * Rejects empty/collapsed Android summary notifications (e.g. "3 new messages")
  * and unexpanded MacroDroid placeholder tokens (e.g. "{not_text}"), preferring
- * expanded `bigText` when both `bigText` and `text` are supplied.
+ * expanded `textLines` / `bigText` over collapsed single-line `text`.
  */
 export function validateWhatsappIngestPayload(
   raw: unknown,
@@ -205,15 +224,33 @@ export function validateWhatsappIngestPayload(
     ? formatSelfWhatsappSender(rawSender).slice(0, WA_MAX_SENDER_LEN)
     : rawSender;
 
+  const isCollapsedSummary = (val: string) =>
+    /^\d+\s+new\s+messages?$/i.test(val) || /^checking for new messages/i.test(val);
+
   const primaryText = cleanField(body.text, WA_MAX_MESSAGE_TEXT_LEN);
   const bigText = cleanField(body.bigText, WA_MAX_MESSAGE_TEXT_LEN);
-  // Prefer bigText when available and richer than the collapsed single-line text
-  const messageText =
-    bigText && bigText.length >= primaryText.length ? bigText : primaryText;
+  const textLines = cleanTextLinesField(
+    body.textLines,
+    WA_MAX_MESSAGE_TEXT_LEN,
+    filterNoise
+  );
+
+  // Pick the richest expanded notification text, never letting a collapsed
+  // "3 new messages" line beat expanded `textLines` or `bigText`.
+  const candidates = [textLines, bigText, primaryText].filter(Boolean);
+  const nonSummaryCandidates = filterNoise
+    ? candidates.filter((c) => !isCollapsedSummary(c))
+    : candidates;
+  const bestPool = nonSummaryCandidates.length > 0 ? nonSummaryCandidates : candidates;
+  const messageText = bestPool.reduce(
+    (best, cur) => (cur.length > best.length ? cur : best),
+    ''
+  );
 
   const rawTextAttempt =
     (typeof body.text === 'string' && body.text.trim()) ||
     (typeof body.bigText === 'string' && body.bigText.trim()) ||
+    (typeof body.textLines === 'string' && body.textLines.trim()) ||
     '';
 
   if (!messageText) {
@@ -221,7 +258,7 @@ export function validateWhatsappIngestPayload(
       return {
         ok: false,
         error:
-          'Unexpanded MacroDroid placeholder received (use square brackets [not_text_big] / [notification], not curly braces {not_text}).',
+          'Unexpanded MacroDroid placeholder received (use square brackets [not_text_big] / [not_text_lines] / [notification], not curly braces {not_text}).',
         ignored: true,
       };
     }
