@@ -9,6 +9,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AiHelperDrawer } from './components/AiHelperDrawer';
 import { AuthGate } from './components/AuthGate';
 import { BlockerModal } from './components/BlockerModal';
 import { BlockersTab } from './components/BlockersTab';
@@ -35,12 +36,13 @@ import {
   upsertRoutineCheck,
   upsertSiteLog,
 } from './lib/data-store';
+import { appendNoteLine, type AiChatAction } from './lib/ai-actions';
 import {
   getTodayISO,
   isSiteRoutineKeyForItem,
   makeSiteRoutineKey,
 } from './lib/domain-utils';
-import type { SiteToggleKey } from './lib/jcg-standards';
+import { CURING_RULES, type SiteToggleKey } from './lib/jcg-standards';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import type {
   AppTab,
@@ -573,6 +575,155 @@ export default function App() {
     else commitLocal(updater);
   };
 
+  const handleApplyAiActions = async (actions: AiChatAction[]) => {
+    const existingSummary = workspace.dailySummaries.find((s) => s.log_date === logDate);
+    let summaryChanged = false;
+    const summaryDraft = {
+      general_log: existingSummary?.general_log ?? '',
+      ceo_simon_sync_notes: existingSummary?.ceo_simon_sync_notes ?? '',
+      tomorrow_priorities: existingSummary?.tomorrow_priorities ?? '',
+    };
+
+    // Merge multiple site updates targeting the same siteId so nothing overwrites itself
+    const sitePatchMap = new Map<
+      string,
+      Omit<PmSiteLog, 'id' | 'updated_at'>
+    >();
+    const getSiteDraft = (siteId: string): Omit<PmSiteLog, 'id' | 'updated_at'> => {
+      const existingDraft = sitePatchMap.get(siteId);
+      if (existingDraft) return existingDraft;
+      const existingLog = workspace.siteLogs.find(
+        (l) => l.log_date === logDate && l.site_id === siteId
+      );
+      const draft: Omit<PmSiteLog, 'id' | 'updated_at'> = {
+        log_date: logDate,
+        site_id: siteId,
+        focus_tag: existingLog?.focus_tag ?? 'Normal',
+        morning_ok: existingLog?.morning_ok ?? false,
+        tech_drawing_ok: existingLog?.tech_drawing_ok ?? false,
+        client_updated: existingLog?.client_updated ?? false,
+        erp_dsr_ok: existingLog?.erp_dsr_ok ?? false,
+        bill_stock_ok: existingLog?.bill_stock_ok ?? false,
+        tomorrow_ordered: existingLog?.tomorrow_ordered ?? false,
+        pm_log_note: existingLog?.pm_log_note ?? '',
+        audit_or_transfer_note: existingLog?.audit_or_transfer_note ?? '',
+      };
+      sitePatchMap.set(siteId, draft);
+      return draft;
+    };
+
+    const routineChanges: { blockName: string; itemKey: string; completed: boolean }[] = [];
+    const newBlockers: {
+      site_id: string;
+      category: BlockerCategory;
+      title: string;
+      assigned_to: string;
+      due_date: string | null;
+    }[] = [];
+    const resolveIds: string[] = [];
+    const newTimers: Omit<SiteCuringTimer, 'id' | 'created_at'>[] = [];
+
+    for (const action of actions) {
+      if (action.type === 'toggle_routine' && action.itemKey && action.blockName) {
+        routineChanges.push({
+          blockName: action.blockName,
+          itemKey: action.itemKey,
+          completed: action.completed !== false,
+        });
+      } else if (action.type === 'toggle_site_check' && action.siteId && action.checkKey) {
+        const draft = getSiteDraft(action.siteId);
+        draft[action.checkKey] = action.completed !== false;
+      } else if (action.type === 'set_site_focus' && action.siteId && action.focusTag) {
+        const draft = getSiteDraft(action.siteId);
+        draft.focus_tag = action.focusTag;
+      } else if (action.type === 'append_site_note' && action.siteId && action.text) {
+        const draft = getSiteDraft(action.siteId);
+        const field = action.noteField ?? 'pm_log_note';
+        draft[field] = appendNoteLine(draft[field], action.text);
+      } else if (
+        action.type === 'update_daily_summary' &&
+        action.summaryField &&
+        action.text
+      ) {
+        summaryDraft[action.summaryField] = appendNoteLine(
+          summaryDraft[action.summaryField],
+          action.text
+        );
+        summaryChanged = true;
+      } else if (action.type === 'create_blocker' && action.siteId && action.title) {
+        const site = workspace.sites.find((s) => s.id === action.siteId);
+        newBlockers.push({
+          site_id: action.siteId,
+          category: action.category ?? 'General',
+          title: action.title,
+          assigned_to: action.assignedTo || site?.engineer_name || 'PM',
+          due_date: action.dueDate ?? null,
+        });
+      } else if (action.type === 'resolve_blocker' && action.blockerId) {
+        resolveIds.push(action.blockerId);
+      } else if (
+        action.type === 'create_curing_timer' &&
+        action.siteId &&
+        action.elementType &&
+        action.elementLabel
+      ) {
+        const rule = CURING_RULES[action.elementType];
+        newTimers.push({
+          site_id: action.siteId,
+          element_type: action.elementType,
+          element_label: action.elementLabel,
+          cast_or_start_date: action.castDate || logDate,
+          deshutter_days: rule.deshutterDays,
+          curing_days: rule.curingDays,
+          completed: false,
+        });
+      }
+    }
+
+    // Apply all routine check updates in sequence through the shared sync handler
+    for (const rc of routineChanges) {
+      await handleToggleRoutine(rc.blockName, rc.itemKey, rc.completed);
+    }
+
+    // Persist merged site logs cleanly
+    if (sitePatchMap.size > 0) {
+      const savedLogs = await Promise.all(
+        Array.from(sitePatchMap.values()).map((draft) =>
+          upsertSiteLog(useSupabase, draft)
+        )
+      );
+      const updater = (prev: WorkspaceData) => {
+        const next = [...prev.siteLogs];
+        for (const saved of savedLogs) {
+          const idx = next.findIndex(
+            (l) => l.log_date === saved.log_date && l.site_id === saved.site_id
+          );
+          if (idx >= 0) next[idx] = saved;
+          else next.unshift(saved);
+        }
+        return { ...prev, siteLogs: next };
+      };
+      if (useSupabase) setWorkspace(updater);
+      else commitLocal(updater);
+    }
+
+    if (summaryChanged) {
+      await handleSaveSummary(logDate, summaryDraft);
+    }
+
+    for (const b of newBlockers) {
+      await handleCreateBlocker(b);
+    }
+
+    for (const id of resolveIds) {
+      await handleUpdateBlockerStatus(id, 'Resolved');
+    }
+
+    for (const timer of newTimers) {
+      await handleAddCuringTimer(timer);
+    }
+  };
+
   const handleSignOut = async () => {
     if (supabase && hasSession) {
       await supabase.auth.signOut();
@@ -724,7 +875,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-6 py-4 lg:py-6 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-6 py-4 lg:py-6 pb-36 lg:pb-24">
           {loading ? (
             <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-600">
               Loading construction logs…
@@ -879,6 +1030,15 @@ export default function App() {
         onClose={() => setBlockerModalOpen(false)}
         onSubmit={handleCreateBlocker}
       />
+
+      {/* AI Task & Logbook Helper */}
+      {!loading && !loadError && (
+        <AiHelperDrawer
+          logDate={logDate}
+          workspace={workspace}
+          onApplyActions={handleApplyAiActions}
+        />
+      )}
 
       {/* Offline Connectivity Banner */}
       <OfflineBanner />
