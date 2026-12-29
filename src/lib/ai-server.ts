@@ -10,6 +10,7 @@ import {
   type AiChatTurn,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
+import { resolveCostEfficientModel } from './whatsapp-batch.ts';
 
 export const AI_SERVER_TIMEOUT_MS = 22_000;
 export const AI_AUTH_TIMEOUT_MS = 5_000;
@@ -115,7 +116,7 @@ export function getHeaderValue(
   return '';
 }
 
-function getSupabaseServerConfig(): { url: string; anonKey: string } | null {
+export function getSupabaseServerConfig(): { url: string; anonKey: string } | null {
   const url = (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
@@ -141,7 +142,7 @@ function getSupabaseServerConfig(): { url: string; anonKey: string } | null {
   return { url: url.replace(/\/+$/, ''), anonKey };
 }
 
-function isProductionRuntime(): boolean {
+export function isProductionRuntime(): boolean {
   return process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
 }
 
@@ -155,7 +156,7 @@ function getAllowedEmails(): Set<string> | null {
   return list.length > 0 ? new Set(list) : null;
 }
 
-function timingSafeMatch(candidate: string, expected: string): boolean {
+export function timingSafeMatch(candidate: string, expected: string): boolean {
   const a = Buffer.from(candidate);
   const b = Buffer.from(expected);
   if (a.length !== b.length) return false;
@@ -176,7 +177,7 @@ interface AuthCheckResult {
  * - Always fails closed in production / Vercel when unauthenticated.
  * - Supports optional AI_ALLOWED_EMAILS allowlist and optional AI_ACCESS_TOKEN.
  */
-async function verifyAiCaller(
+export async function verifyAiCaller(
   headers: Record<string, string | string[] | undefined>,
   fallbackIp: string
 ): Promise<AuthCheckResult> {
@@ -410,7 +411,7 @@ function getUpstreamErrorResponse(err: unknown): { status: number; message: stri
   };
 }
 
-async function withTimeout<T>(
+export async function withTimeout<T>(
   work: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number
 ): Promise<T> {
@@ -442,6 +443,7 @@ export function handleAiStatusRequest(): AiHandlerResult {
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       authRequired: isProductionRuntime(),
       authConfigured: Boolean(supaCfg || process.env.AI_ACCESS_TOKEN?.trim()),
+      model: resolveCostEfficientModel(process.env.AI_MODEL),
     },
   };
 }
@@ -547,15 +549,18 @@ export async function handleAiChatRequest(params: {
     },
   });
 
+  const model = resolveCostEfficientModel(process.env.AI_MODEL);
+  const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+
   try {
     const interaction = await withTimeout(
       (signal) =>
         ai.interactions.create(
           {
-            model: 'gemini-helium',
+            model,
             input: promptInput,
             system_instruction: SYSTEM_INSTRUCTION,
-            generation_config: { thinking_level: 'low' },
+            generation_config: { thinking_level: thinkingLevel },
             response_format: {
               type: 'text',
               mime_type: 'application/json',

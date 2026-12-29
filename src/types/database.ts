@@ -117,6 +117,34 @@ export interface SiteMilestone {
   status: MilestoneStatus;
 }
 
+export type WhatsappInboxStatus =
+  | 'Pending'
+  | 'Processed'
+  | 'Applied'
+  | 'Dismissed'
+  | 'Failed';
+
+export interface WhatsappInboxItem {
+  id: string;
+  dedupe_key: string;
+  sender: string;
+  group_name: string;
+  message_text: string;
+  received_at: string;
+  status: WhatsappInboxStatus;
+  ai_site_id: string | null;
+  ai_site_name: string;
+  ai_priority: 'High' | 'Normal' | 'Low';
+  ai_summary: string;
+  ai_watchout: string;
+  ai_draft_reply: string;
+  ai_actions_json: unknown[];
+  attempts: number;
+  last_error: string;
+  processed_at: string | null;
+  created_at: string;
+}
+
 export interface WorkspaceData {
   sites: Site[];
   routineChecks: DailyRoutineCheck[];

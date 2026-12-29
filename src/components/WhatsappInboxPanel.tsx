@@ -1,0 +1,561 @@
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  Loader2,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  buildAiWorkspaceSnapshot,
+  sanitizeAiActions,
+  type AiChatAction,
+} from '../lib/ai-actions';
+import { supabase } from '../lib/supabase';
+import type { WhatsappInboxItem, WorkspaceData } from '../types/database';
+
+interface WhatsappInboxPanelProps {
+  logDate: string;
+  useSupabase: boolean;
+  workspace: WorkspaceData;
+  onApplyActions: (actions: AiChatAction[]) => Promise<void>;
+  onPendingCountChange?: (count: number) => void;
+}
+
+function formatRelativeTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  const diffMin = Math.floor((Date.now() - ms) / 60_000);
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+export function WhatsappInboxPanel({
+  logDate,
+  useSupabase,
+  workspace,
+  onApplyActions,
+  onPendingCountChange,
+}: WhatsappInboxPanelProps) {
+  const [items, setItems] = useState<WhatsappInboxItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const ingestUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/ai/whatsapp-ingest`
+      : 'https://your-app.vercel.app/api/ai/whatsapp-ingest';
+
+  const macroBodyTemplate = JSON.stringify(
+    {
+      sender: '{not_title}',
+      groupName: '{not_sub_text}',
+      text: '{not_text}',
+    },
+    null,
+    2
+  );
+
+  const loadInbox = useCallback(async () => {
+    if (!useSupabase || !supabase) {
+      setItems([]);
+      onPendingCountChange?.(0);
+      return;
+    }
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const { data, error } = await supabase
+        .from('whatsapp_inbox')
+        .select('*')
+        .in('status', ['Pending', 'Processed'])
+        .order('received_at', { ascending: false })
+        .limit(40);
+      if (error) {
+        throw new Error(error.message);
+      }
+      const rows = (data ?? []) as WhatsappInboxItem[];
+      setItems(rows);
+      onPendingCountChange?.(rows.length);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load WhatsApp inbox. Ensure supabase/schema.sql has been run.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [useSupabase, onPendingCountChange]);
+
+  useEffect(() => {
+    void loadInbox();
+  }, [loadInbox]);
+
+  const handleCopy = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } catch {
+      setStatusMessage('Copy failed — please select and copy manually.');
+    }
+  };
+
+  const handleRunBatch = async () => {
+    if (!useSupabase || !supabase || processing) return;
+    setProcessing(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 25_000);
+      const res = await fetch('/api/ai/whatsapp-process', {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+
+      const data = (await res.json().catch(() => ({}))) as {
+        processed?: number;
+        waitSeconds?: number;
+        reason?: string;
+        error?: string;
+        model?: string;
+      };
+
+      if (res.status === 429) {
+        const secs = data.waitSeconds ?? 60;
+        const mins = Math.floor(secs / 60);
+        const rem = secs % 60;
+        setStatusMessage(
+          `Cooldown active to protect your rate limit. Next batch run in ${
+            mins > 0 ? `${mins}m ${rem}s` : `${rem}s`
+          }.`
+        );
+        return;
+      }
+
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not process WhatsApp batch.');
+      }
+
+      if ((data.processed ?? 0) > 0) {
+        setStatusMessage(
+          `Processed ${data.processed} message${data.processed === 1 ? '' : 's'} in 1 ${
+            data.model || 'Flash Lite'
+          } call.`
+        );
+      } else {
+        setStatusMessage(data.reason || 'No pending messages waiting.');
+      }
+      await loadInbox();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Batch request timed out. Messages stay queued safely.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to run batch right now.'
+      );
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleApplyInboxItem = async (
+    item: WhatsappInboxItem,
+    actions: AiChatAction[]
+  ) => {
+    if (!supabase || busyId) return;
+    setBusyId(item.id);
+    setErrorMessage(null);
+    try {
+      if (actions.length > 0) {
+        await onApplyActions(actions);
+      }
+      const { error } = await supabase
+        .from('whatsapp_inbox')
+        .update({ status: 'Applied' })
+        .eq('id', item.id);
+      if (error) throw new Error(error.message);
+      setItems((prev) => {
+        const next = prev.filter((r) => r.id !== item.id);
+        onPendingCountChange?.(next.length);
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not apply inbox item.'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDismissItem = async (itemId: string) => {
+    if (!supabase || busyId) return;
+    setBusyId(itemId);
+    setErrorMessage(null);
+    try {
+      const { error } = await supabase
+        .from('whatsapp_inbox')
+        .update({ status: 'Dismissed' })
+        .eq('id', itemId);
+      if (error) throw new Error(error.message);
+      setItems((prev) => {
+        const next = prev.filter((r) => r.id !== itemId);
+        onPendingCountChange?.(next.length);
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not dismiss inbox item.'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const processedItems = items.filter((i) => i.status === 'Processed');
+  const pendingItems = items.filter((i) => i.status === 'Pending');
+  const snapshot = buildAiWorkspaceSnapshot(workspace, logDate);
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 bg-[#F4F6F8]">
+      {/* Batch Controls & Rate-Limit Info */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-slate-900">
+              Scheduled Flash Lite Batching
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+              Incoming messages queue at zero AI cost and process together every 15 min
+              (up to 15 messages per call) to protect your Gemini rate limit.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={!useSupabase || loading}
+            onClick={() => void loadInbox()}
+            aria-label="Refresh WhatsApp inbox"
+            className="min-w-[40px] min-h-[40px] rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <RefreshCw
+              className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
+          <span className="text-xs text-slate-600 tabular-nums">
+            {processedItems.length} ready · {pendingItems.length} queued
+          </span>
+          <button
+            type="button"
+            disabled={!useSupabase || processing || pendingItems.length === 0}
+            onClick={() => void handleRunBatch()}
+            className="min-h-[38px] px-3.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            {processing ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                <span>Processing…</span>
+              </>
+            ) : (
+              <>
+                <Clock className="w-3.5 h-3.5 text-[#FB923C]" aria-hidden="true" />
+                <span>Run Batch Now</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {statusMessage && (
+          <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+            {statusMessage}
+          </p>
+        )}
+
+        {errorMessage && (
+          <p
+            role="alert"
+            className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2"
+          >
+            {errorMessage}
+          </p>
+        )}
+      </div>
+
+      {/* Cloud Sync Required Notice */}
+      {!useSupabase && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900 leading-relaxed">
+          Sign in with Supabase cloud sync to receive and review background WhatsApp
+          notifications from MacroDroid. Your manual AI Chat still works here right now.
+        </div>
+      )}
+
+      {/* Ready to Review (Processed) */}
+      {useSupabase && processedItems.length > 0 && (
+        <div className="space-y-3">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
+            Ready for Your Review ({processedItems.length})
+          </p>
+          {processedItems.map((item) => {
+            const validActions = sanitizeAiActions(item.ai_actions_json, snapshot);
+            const busy = busyId === item.id;
+            const priorityColor =
+              item.ai_priority === 'High'
+                ? 'text-red-700'
+                : item.ai_priority === 'Low'
+                  ? 'text-slate-400'
+                  : 'text-slate-600';
+
+            return (
+              <div
+                key={item.id}
+                className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
+              >
+                <div className="p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-900 truncate">
+                        {item.group_name || item.sender || 'WhatsApp Update'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 tabular-nums">
+                        {item.sender && item.group_name ? `${item.sender} · ` : ''}
+                        {formatRelativeTime(item.received_at)}
+                        {item.ai_site_name ? ` · ${item.ai_site_name}` : ''}
+                      </p>
+                    </div>
+                    <span className={`text-[11px] font-semibold shrink-0 ${priorityColor}`}>
+                      {item.ai_priority}
+                    </span>
+                  </div>
+
+                  <p className="text-xs font-medium text-slate-900 leading-snug">
+                    {item.ai_summary}
+                  </p>
+
+                  {item.ai_watchout && (
+                    <div className="flex items-start gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                      <AlertTriangle
+                        className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700"
+                        aria-hidden="true"
+                      />
+                      <span>{item.ai_watchout}</span>
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-100 rounded-lg px-2.5 py-2 whitespace-pre-wrap break-words">
+                    “{item.message_text}”
+                  </p>
+
+                  {validActions.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <p className="text-[11px] font-semibold text-slate-700">
+                        Suggested Actions ({validActions.length})
+                      </p>
+                      {validActions.map((act) => (
+                        <div
+                          key={act.id}
+                          className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5"
+                        >
+                          <span className="font-semibold text-slate-900">{act.label}:</span>{' '}
+                          {act.detail}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {item.ai_draft_reply && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-700">
+                      <span className="truncate">Draft: {item.ai_draft_reply}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopy(`reply-${item.id}`, item.ai_draft_reply)
+                        }
+                        className="min-h-[32px] px-2.5 rounded-md bg-slate-100 text-slate-800 text-[11px] font-semibold hover:bg-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        {copiedKey === `reply-${item.id}` ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" aria-hidden="true" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleApplyInboxItem(item, validActions)}
+                    className="flex-1 min-h-[40px] rounded-xl bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-60 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {validActions.length > 0
+                        ? `Apply ${validActions.length} ${validActions.length === 1 ? 'Action' : 'Actions'}`
+                        : 'Mark Reviewed'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDismissItem(item.id)}
+                    aria-label="Dismiss notification"
+                    className="min-w-[40px] min-h-[40px] rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 inline-flex items-center justify-center cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Pending Queue */}
+      {useSupabase && pendingItems.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
+            Queued for Next Interval ({pendingItems.length})
+          </p>
+          <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
+            {pendingItems.map((item) => (
+              <div key={item.id} className="px-3.5 py-2.5 flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 truncate">
+                    {item.group_name || item.sender || 'WhatsApp Message'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                    {item.message_text}
+                  </p>
+                </div>
+                <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                  {formatRelativeTime(item.received_at)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {useSupabase && !loading && processedItems.length === 0 && pendingItems.length === 0 && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 text-center space-y-1">
+          <p className="text-sm font-semibold text-slate-800">Inbox is clear</p>
+          <p className="text-xs text-slate-500">
+            New filtered WhatsApp notifications from MacroDroid will queue here and batch
+            automatically every 15 minutes.
+          </p>
+        </div>
+      )}
+
+      {/* MacroDroid Setup Guide */}
+      <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setGuideOpen((o) => !o)}
+          aria-expanded={guideOpen}
+          className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-slate-900 hover:bg-slate-50 cursor-pointer"
+        >
+          <span>MacroDroid Setup Guide (Android)</span>
+          {guideOpen ? (
+            <ChevronUp className="w-4 h-4 text-slate-500" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-500" aria-hidden="true" />
+          )}
+        </button>
+
+        {guideOpen && (
+          <div className="px-4 pb-4 pt-1 border-t border-slate-100 space-y-3 text-xs text-slate-700 leading-relaxed">
+            <ol className="list-decimal list-inside space-y-1.5">
+              <li>
+                In MacroDroid, add trigger <strong>Notification Received → WhatsApp</strong>{' '}
+                and filter only your 4 engineers&apos; chats or site group titles so personal
+                chats never leave your phone.
+              </li>
+              <li>
+                Add action <strong>HTTP Request → POST</strong> to the URL below:
+              </li>
+            </ol>
+
+            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+              <code className="text-[11px] font-mono text-slate-900 truncate flex-1">
+                {ingestUrl}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopy('ingest-url', ingestUrl)}
+                className="min-h-[30px] px-2 rounded bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                {copiedKey === 'ingest-url' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <p className="font-semibold text-slate-900">Required Header</p>
+              <code className="block text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 text-slate-800">
+                x-ingest-secret: YOUR_WHATSAPP_INGEST_SECRET
+              </code>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <p className="font-semibold text-slate-900">JSON Body</p>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('macro-body', macroBodyTemplate)}
+                  className="text-[11px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                >
+                  {copiedKey === 'macro-body' ? 'Copied ✓' : 'Copy JSON'}
+                </button>
+              </div>
+              <pre className="text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg p-2.5 overflow-x-auto text-slate-800">
+                {macroBodyTemplate}
+              </pre>
+            </div>
+
+            <p className="text-[11px] text-slate-500">
+              Disable battery optimization for MacroDroid on Android and run the updated{' '}
+              <span className="font-mono">supabase/schema.sql</span> once so the{' '}
+              <span className="font-mono">whatsapp_inbox</span> table exists.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,497 @@
+import { GoogleGenAI } from '@google/genai';
+import { createClient } from '@supabase/supabase-js';
+import {
+  type AiWorkspaceSnapshot,
+} from './ai-actions.ts';
+import {
+  AI_SERVER_TIMEOUT_MS,
+  checkRateLimit,
+  getHeaderValue,
+  getSupabaseServerConfig,
+  timingSafeMatch,
+  verifyAiCaller,
+  withTimeout,
+  type AiHandlerResult,
+} from './ai-server.ts';
+import { ROUTINE_BLOCKS } from './jcg-standards.ts';
+import {
+  WA_BATCH_RESPONSE_SCHEMA,
+  WA_MAX_ATTEMPTS,
+  WA_MAX_BATCH_SIZE,
+  evaluateBatchCooldown,
+  resolveBatchIntervalMinutes,
+  resolveCostEfficientModel,
+  sanitizeWhatsappBatchResults,
+  validateWhatsappIngestPayload,
+  type PendingWhatsappRow,
+} from './whatsapp-batch.ts';
+
+const WA_INGEST_RATE_LIMIT_MAX = 30;
+const WA_INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
+
+const WA_BATCH_SYSTEM_INSTRUCTION = [
+  'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
+  'Return strictly JSON matching the provided schema: { "items": [ { id, siteName, priority, summary, watchOut, draftReply, actions } ] }.',
+  'Include exactly one output item per input message ID.',
+  'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, checkKey, and blockerId values from the snapshot.',
+  'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or client escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
+  'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep `summary` under 140 chars.',
+  'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Do not invent site IDs or blocker IDs.',
+  'For greetings or noise like "ok" or "good morning", return empty `actions` and Low priority.',
+].join('\n');
+
+function createServiceSupabaseClient() {
+  const supaCfg = getSupabaseServerConfig();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!supaCfg || !serviceKey) return null;
+  return createClient(supaCfg.url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function getLocalTodayISO(): string {
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * MacroDroid notification ingest endpoint.
+ * NEVER calls Gemini directly—only validates, deduplicates, and queues into
+ * Supabase `whatsapp_inbox` so rapid WhatsApp bursts consume ZERO AI quota.
+ */
+export async function handleWhatsappIngestRequest(params: {
+  headers: Record<string, string | string[] | undefined>;
+  body: unknown;
+  clientIp?: string;
+}): Promise<AiHandlerResult> {
+  const { headers, body, clientIp = 'unknown' } = params;
+  const expectedSecret = (process.env.WHATSAPP_INGEST_SECRET || '').trim();
+  if (!expectedSecret) {
+    return {
+      status: 503,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error:
+          'WhatsApp ingest is not configured. Set WHATSAPP_INGEST_SECRET on the server.',
+      },
+    };
+  }
+
+  const suppliedSecret = getHeaderValue(headers, 'x-ingest-secret');
+  if (!suppliedSecret || !timingSafeMatch(suppliedSecret, expectedSecret)) {
+    return {
+      status: 401,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: 'Invalid ingest secret.' },
+    };
+  }
+
+  const rate = checkRateLimit(
+    `wa-ingest:${clientIp}`,
+    Date.now(),
+    WA_INGEST_RATE_LIMIT_MAX,
+    WA_INGEST_RATE_LIMIT_WINDOW_MS
+  );
+  if (!rate.allowed) {
+    return {
+      status: 429,
+      headers: {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(rate.retryAfterSec),
+      },
+      body: {
+        error: `Ingest rate limit exceeded. Retry in ${rate.retryAfterSec}s.`,
+      },
+    };
+  }
+
+  const validation = validateWhatsappIngestPayload(body);
+  if (!validation.ok) {
+    if (validation.ignored) {
+      return {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { queued: false, ignored: true, reason: validation.error },
+      };
+    }
+    return {
+      status: 400,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: validation.error },
+    };
+  }
+
+  const sb = createServiceSupabaseClient();
+  if (!sb) {
+    return {
+      status: 503,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error:
+          'Database queue is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+      },
+    };
+  }
+
+  const { data, error } = await sb
+    .from('whatsapp_inbox')
+    .upsert(
+      {
+        dedupe_key: validation.data.dedupeKey,
+        sender: validation.data.sender,
+        group_name: validation.data.groupName,
+        message_text: validation.data.messageText,
+        received_at: validation.data.receivedAt,
+        status: 'Pending',
+      },
+      { onConflict: 'dedupe_key', ignoreDuplicates: true }
+    )
+    .select('id');
+
+  if (error) {
+    return {
+      status: 502,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: 'Failed to queue notification in database.' },
+    };
+  }
+
+  const inserted = Array.isArray(data) && data.length > 0;
+  return {
+    status: inserted ? 202 : 200,
+    headers: { 'Cache-Control': 'no-store' },
+    body: {
+      queued: inserted,
+      duplicate: !inserted,
+      id: inserted ? (data[0] as { id: string }).id : null,
+      note: 'Queued for scheduled cost-efficient batch analysis.',
+    },
+  };
+}
+
+/**
+ * Scheduled / manual batched WhatsApp inbox processor.
+ * Enforces a durable minimum cooldown interval across all callers and sends
+ * up to 15 pending notifications in ONE single Gemini Flash Lite call.
+ */
+export async function handleWhatsappProcessRequest(params: {
+  headers: Record<string, string | string[] | undefined>;
+  clientIp?: string;
+}): Promise<AiHandlerResult> {
+  const { headers, clientIp = 'unknown' } = params;
+  const intervalMinutes = resolveBatchIntervalMinutes(
+    process.env.WHATSAPP_BATCH_INTERVAL_MINUTES
+  );
+  const model = resolveCostEfficientModel(process.env.AI_MODEL);
+
+  // Authorize via Vercel Cron CRON_SECRET, ingest secret, or verified Supabase user session
+  const authHeader = getHeaderValue(headers, 'authorization');
+  const cronSecret = (process.env.CRON_SECRET || '').trim();
+  const ingestSecret = (process.env.WHATSAPP_INGEST_SECRET || '').trim();
+  const suppliedIngest = getHeaderValue(headers, 'x-ingest-secret');
+
+  let authorized = false;
+  if (cronSecret && authHeader.toLowerCase().startsWith('bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token && timingSafeMatch(token, cronSecret)) {
+      authorized = true;
+    }
+  }
+  if (!authorized && ingestSecret && suppliedIngest && timingSafeMatch(suppliedIngest, ingestSecret)) {
+    authorized = true;
+  }
+  if (!authorized) {
+    const caller = await verifyAiCaller(headers, clientIp);
+    if (!caller.ok) {
+      return {
+        status: caller.status ?? 401,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { error: caller.error ?? 'Authentication required.' },
+      };
+    }
+  }
+
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    return {
+      status: 503,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error: 'GEMINI_API_KEY is not configured on the server.',
+      },
+    };
+  }
+
+  const sb = createServiceSupabaseClient();
+  if (!sb) {
+    return {
+      status: 503,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error:
+          'Database queue is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+      },
+    };
+  }
+
+  // 1. Check durable cooldown interval using latest processed_at timestamp in Supabase
+  const latestRes = await sb
+    .from('whatsapp_inbox')
+    .select('processed_at')
+    .not('processed_at', 'is', null)
+    .order('processed_at', { ascending: false })
+    .limit(1);
+
+  if (latestRes.error) {
+    return {
+      status: 502,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: 'Unable to check batch cooldown status.' },
+    };
+  }
+
+  const lastProcessedAt =
+    Array.isArray(latestRes.data) && latestRes.data[0]
+      ? ((latestRes.data[0] as { processed_at?: string | null }).processed_at ?? null)
+      : null;
+
+  const cooldown = evaluateBatchCooldown(lastProcessedAt, intervalMinutes);
+  if (!cooldown.allowed) {
+    return {
+      status: 429,
+      headers: {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(cooldown.waitSeconds),
+      },
+      body: {
+        skipped: true,
+        reason: 'Cooldown active to preserve Gemini rate limits.',
+        processed: 0,
+        intervalMinutes,
+        waitSeconds: cooldown.waitSeconds,
+        nextEligibleAt: cooldown.nextEligibleAt,
+        model,
+      },
+    };
+  }
+
+  // 2. Fetch oldest pending messages (capped at 15 per single batched Gemini call)
+  const pendingRes = await sb
+    .from('whatsapp_inbox')
+    .select('id, sender, group_name, message_text, received_at, attempts')
+    .eq('status', 'Pending')
+    .lt('attempts', WA_MAX_ATTEMPTS)
+    .order('received_at', { ascending: true })
+    .limit(WA_MAX_BATCH_SIZE);
+
+  if (pendingRes.error) {
+    return {
+      status: 502,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: 'Unable to read pending WhatsApp messages.' },
+    };
+  }
+
+  const pendingRows = (pendingRes.data ?? []) as PendingWhatsappRow[];
+  if (pendingRows.length === 0) {
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        skipped: true,
+        reason: 'No pending WhatsApp messages to process.',
+        processed: 0,
+        intervalMinutes,
+        model,
+      },
+    };
+  }
+
+  // 3. Build compact context snapshot (sites + open blockers + routine keys)
+  const [sitesRes, blockersRes] = await Promise.all([
+    sb.from('sites').select('id, name, engineer_name').eq('is_active', true).limit(20),
+    sb
+      .from('blockers')
+      .select('id, site_id, category, title, assigned_to, due_date, status')
+      .in('status', ['Open', 'In Progress'])
+      .limit(25),
+  ]);
+
+  const sitesList = (sitesRes.data ?? []) as {
+    id: string;
+    name: string;
+    engineer_name: string;
+  }[];
+  const siteMap = new Map(sitesList.map((s) => [s.id, s]));
+
+  const snapshot: AiWorkspaceSnapshot = {
+    logDate: getLocalTodayISO(),
+    routineItems: ROUTINE_BLOCKS.flatMap((b) =>
+      b.items.map((item) => ({
+        key: item.key,
+        blockName: b.blockName,
+        time: b.time,
+        title: item.title.slice(0, 80),
+        completed: false,
+      }))
+    ),
+    sites: sitesList.map((s) => ({
+      id: s.id,
+      name: s.name,
+      engineer: s.engineer_name,
+      focusTag: 'Normal',
+      checks: {
+        morning_ok: false,
+        tech_drawing_ok: false,
+        client_updated: false,
+        erp_dsr_ok: false,
+        bill_stock_ok: false,
+        tomorrow_ordered: false,
+      },
+    })),
+    dailySummary: { generalLog: '', ceoSimonNotes: '', tomorrowPriorities: '' },
+    openBlockers: ((blockersRes.data ?? []) as {
+      id: string;
+      site_id: string;
+      category: string;
+      title: string;
+      assigned_to: string;
+      due_date: string | null;
+      status: string;
+    }[]).map((b) => ({
+      id: b.id,
+      siteId: b.site_id,
+      siteName: siteMap.get(b.site_id)?.name ?? 'Unknown Site',
+      category: b.category as AiWorkspaceSnapshot['openBlockers'][number]['category'],
+      title: b.title.slice(0, 100),
+      assignedTo: (b.assigned_to || '').slice(0, 40),
+      dueDate: b.due_date,
+      status: b.status,
+    })),
+    activeTimers: [],
+  };
+
+  const batchPayload = pendingRows.map((row) => ({
+    id: row.id,
+    sender: row.sender,
+    group: row.group_name,
+    receivedAt: row.received_at,
+    text: row.message_text,
+  }));
+
+  const promptInput = [
+    `ACTIVE_DATE: ${snapshot.logDate}`,
+    `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer })))}`,
+    `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title })))}`,
+    `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
+    `BATCHED_WHATSAPP_MESSAGES (${batchPayload.length}):\n${JSON.stringify(batchPayload)}`,
+  ].join('\n\n');
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      timeout: AI_SERVER_TIMEOUT_MS,
+    },
+  });
+
+  const nowISO = new Date().toISOString();
+  const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+
+  try {
+    const interaction = await withTimeout(
+      (signal) =>
+        ai.interactions.create(
+          {
+            model,
+            input: promptInput,
+            system_instruction: WA_BATCH_SYSTEM_INSTRUCTION,
+            generation_config: { thinking_level: thinkingLevel },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: WA_BATCH_RESPONSE_SCHEMA as unknown as Record<string, unknown>,
+            },
+            store: false,
+          },
+          { signal }
+        ),
+      AI_SERVER_TIMEOUT_MS
+    );
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      throw new Error('Empty batch response from Gemini.');
+    }
+    const parsed = JSON.parse(rawText);
+    const sanitized = sanitizeWhatsappBatchResults(parsed, pendingRows, snapshot);
+    const resultMap = new Map(sanitized.map((r) => [r.id, r]));
+
+    await Promise.all(
+      pendingRows.map((row) => {
+        const res = resultMap.get(row.id);
+        return sb
+          .from('whatsapp_inbox')
+          .update({
+            status: 'Processed',
+            ai_site_id: res?.siteId ?? null,
+            ai_site_name: res?.siteName ?? '',
+            ai_priority: res?.priority ?? 'Normal',
+            ai_summary: res?.summary ?? 'Reviewed (no specific action extracted).',
+            ai_watchout: res?.watchOut ?? '',
+            ai_draft_reply: res?.draftReply ?? '',
+            ai_actions_json: res?.actions ?? [],
+            attempts: row.attempts + 1,
+            last_error: '',
+            processed_at: nowISO,
+          })
+          .eq('id', row.id);
+      })
+    );
+
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        processed: pendingRows.length,
+        model,
+        intervalMinutes,
+        nextEligibleAt: new Date(Date.now() + intervalMinutes * 60_000).toISOString(),
+      },
+    };
+  } catch (err) {
+    const errMsg =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'Batch request timed out; will retry on next interval.'
+        : err instanceof Error
+          ? err.message.slice(0, 200)
+          : 'Batch AI request failed.';
+
+    await Promise.all(
+      pendingRows.map((row) => {
+        const nextAttempts = row.attempts + 1;
+        return sb
+          .from('whatsapp_inbox')
+          .update({
+            status: nextAttempts >= WA_MAX_ATTEMPTS ? 'Failed' : 'Pending',
+            attempts: nextAttempts,
+            last_error: errMsg,
+          })
+          .eq('id', row.id);
+      })
+    );
+
+    return {
+      status: err instanceof Error && err.name === 'AbortError' ? 504 : 502,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error: 'Batch processing failed; pending messages remain queued for the next interval.',
+        processed: 0,
+        model,
+      },
+    };
+  }
+}

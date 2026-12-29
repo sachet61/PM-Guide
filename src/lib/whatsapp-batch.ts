@@ -1,0 +1,277 @@
+import crypto from 'node:crypto';
+import {
+  AI_RESPONSE_JSON_SCHEMA,
+  sanitizeAiActions,
+  type AiChatAction,
+  type AiWorkspaceSnapshot,
+} from './ai-actions.ts';
+
+export const WA_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+export const WA_ALLOWED_MODELS = new Set<string>([
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
+]);
+
+export const WA_DEFAULT_INTERVAL_MINUTES = 10;
+export const WA_MIN_INTERVAL_MINUTES = 5;
+export const WA_MAX_INTERVAL_MINUTES = 120;
+export const WA_MAX_BATCH_SIZE = 15;
+export const WA_MAX_MESSAGE_TEXT_LEN = 1000;
+export const WA_MAX_SENDER_LEN = 120;
+export const WA_MAX_GROUP_LEN = 120;
+export const WA_DEDUPE_BUCKET_MS = 2 * 60 * 1000; // 2-minute dedupe window for Android notification retries
+export const WA_MAX_ATTEMPTS = 3;
+
+export type WhatsappPriority = 'High' | 'Normal' | 'Low';
+
+export interface ValidatedWhatsappIngest {
+  sender: string;
+  groupName: string;
+  messageText: string;
+  receivedAt: string;
+  dedupeKey: string;
+}
+
+export interface PendingWhatsappRow {
+  id: string;
+  sender: string;
+  group_name: string;
+  message_text: string;
+  received_at: string;
+  attempts: number;
+}
+
+export interface ProcessedWhatsappResult {
+  id: string;
+  siteId: string | null;
+  siteName: string;
+  priority: WhatsappPriority;
+  summary: string;
+  watchOut: string;
+  draftReply: string;
+  actions: AiChatAction[];
+}
+
+export function resolveCostEfficientModel(rawEnv?: string): string {
+  const candidate = (rawEnv ?? '').trim();
+  if (candidate && WA_ALLOWED_MODELS.has(candidate)) {
+    return candidate;
+  }
+  return WA_DEFAULT_MODEL;
+}
+
+export function resolveBatchIntervalMinutes(rawEnv?: string): number {
+  const parsed = Number((rawEnv ?? '').trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return WA_DEFAULT_INTERVAL_MINUTES;
+  }
+  return Math.min(
+    WA_MAX_INTERVAL_MINUTES,
+    Math.max(WA_MIN_INTERVAL_MINUTES, Math.round(parsed))
+  );
+}
+
+/**
+ * Checks whether enough time has elapsed since the previous Gemini batch run.
+ * Preserves API rate limits even when triggered repeatedly by MacroDroid or manual clicks.
+ */
+export function evaluateBatchCooldown(
+  lastProcessedAtISO: string | null | undefined,
+  intervalMinutes: number,
+  nowMs = Date.now()
+): { allowed: boolean; waitSeconds: number; nextEligibleAt: string | null } {
+  if (!lastProcessedAtISO) {
+    return { allowed: true, waitSeconds: 0, nextEligibleAt: null };
+  }
+  const lastMs = Date.parse(lastProcessedAtISO);
+  if (Number.isNaN(lastMs)) {
+    return { allowed: true, waitSeconds: 0, nextEligibleAt: null };
+  }
+  const intervalMs = Math.max(1, intervalMinutes) * 60_000;
+  const eligibleAtMs = lastMs + intervalMs;
+  if (nowMs >= eligibleAtMs) {
+    return { allowed: true, waitSeconds: 0, nextEligibleAt: null };
+  }
+  return {
+    allowed: false,
+    waitSeconds: Math.max(1, Math.ceil((eligibleAtMs - nowMs) / 1000)),
+    nextEligibleAt: new Date(eligibleAtMs).toISOString(),
+  };
+}
+
+/**
+ * Computes a deterministic deduplication key so Android notification retries
+ * or duplicate triggers inside a 2-minute window never queue duplicate items.
+ */
+export function computeWhatsappDedupeKey(
+  sender: string,
+  groupName: string,
+  messageText: string,
+  receivedAtMs: number
+): string {
+  const bucket = Math.floor(receivedAtMs / WA_DEDUPE_BUCKET_MS);
+  const normalized = [
+    sender.trim().toLowerCase(),
+    groupName.trim().toLowerCase(),
+    messageText.trim().replace(/\s+/g, ' ').toLowerCase(),
+    String(bucket),
+  ].join('|');
+  return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 40);
+}
+
+/**
+ * Rejects empty/collapsed Android summary notifications (e.g. "3 new messages")
+ * and enforces strict payload bounds before saving to the inbox queue.
+ */
+export function validateWhatsappIngestPayload(
+  raw: unknown,
+  nowMs = Date.now()
+): { ok: true; data: ValidatedWhatsappIngest } | { ok: false; error: string; ignored?: boolean } {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Invalid JSON notification payload.' };
+  }
+  const body = raw as Record<string, unknown>;
+  const sender =
+    typeof body.sender === 'string' ? body.sender.trim().slice(0, WA_MAX_SENDER_LEN) : '';
+  const groupName =
+    typeof body.groupName === 'string'
+      ? body.groupName.trim().slice(0, WA_MAX_GROUP_LEN)
+      : '';
+  const messageText =
+    typeof body.text === 'string'
+      ? body.text.trim().slice(0, WA_MAX_MESSAGE_TEXT_LEN)
+      : '';
+
+  if (!messageText) {
+    return { ok: false, error: 'Notification text is required.' };
+  }
+
+  // Skip Android grouped-notification placeholders that carry zero actionable content
+  if (/^\d+\s+new\s+messages?$/i.test(messageText) || /^checking for new messages/i.test(messageText)) {
+    return { ok: false, error: 'Ignored grouped notification summary.', ignored: true };
+  }
+
+  let receivedAtMs = nowMs;
+  if (typeof body.receivedAt === 'string' && body.receivedAt.trim()) {
+    const parsed = Date.parse(body.receivedAt);
+    if (!Number.isNaN(parsed)) {
+      receivedAtMs = parsed;
+    }
+  }
+
+  const dedupeKey = computeWhatsappDedupeKey(sender, groupName, messageText, receivedAtMs);
+
+  return {
+    ok: true,
+    data: {
+      sender,
+      groupName,
+      messageText,
+      receivedAt: new Date(receivedAtMs).toISOString(),
+      dedupeKey,
+    },
+  };
+}
+
+/**
+ * Compact JSON Schema for processing up to 15 queued WhatsApp messages in
+ * a SINGLE cost-efficient Gemini Flash Lite call.
+ */
+export const WA_BATCH_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    items: {
+      type: 'array',
+      description: 'One analysis entry per input message ID.',
+      items: {
+        type: 'object',
+        properties: {
+          id: {
+            type: 'string',
+            description: 'Exact input message id.',
+          },
+          siteName: {
+            type: 'string',
+            description: 'Matched JCG site name from snapshot, or empty string if unclear.',
+          },
+          priority: {
+            type: 'string',
+            enum: ['High', 'Normal', 'Low'],
+          },
+          summary: {
+            type: 'string',
+            description: 'Short 1-sentence summary of the job/update (under 140 chars).',
+          },
+          watchOut: {
+            type: 'string',
+            description: 'Risk, delay, safety issue, or missing item to watch out for, or empty string.',
+          },
+          draftReply: {
+            type: 'string',
+            description: 'Optional short reply the PM can copy back to WhatsApp, or empty string.',
+          },
+          actions: AI_RESPONSE_JSON_SCHEMA.properties.actions,
+        },
+        required: ['id', 'priority', 'summary', 'actions'],
+      },
+    },
+  },
+  required: ['items'],
+} as const;
+
+/**
+ * Sanitizes batched Gemini output against the real queued row IDs and known
+ * site/routine/blocker snapshot before persisting to Supabase.
+ */
+export function sanitizeWhatsappBatchResults(
+  rawParsed: unknown,
+  pendingRows: PendingWhatsappRow[],
+  snapshot: AiWorkspaceSnapshot
+): ProcessedWhatsappResult[] {
+  if (!rawParsed || typeof rawParsed !== 'object') return [];
+  const rawItems = (rawParsed as Record<string, unknown>).items;
+  if (!Array.isArray(rawItems)) return [];
+
+  const pendingIds = new Set(pendingRows.map((r) => r.id));
+  const results: ProcessedWhatsappResult[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Record<string, unknown>;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id || !pendingIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+
+    const rawSiteName =
+      typeof item.siteName === 'string' ? item.siteName.trim().slice(0, 60) : '';
+    const matchedSite = rawSiteName
+      ? snapshot.sites.find((s) => s.name.toLowerCase() === rawSiteName.toLowerCase()) ??
+        snapshot.sites.find((s) => s.name.toLowerCase().includes(rawSiteName.toLowerCase()))
+      : undefined;
+
+    const priority: WhatsappPriority =
+      item.priority === 'High' || item.priority === 'Low' ? item.priority : 'Normal';
+    const summary =
+      typeof item.summary === 'string' ? item.summary.trim().slice(0, 220) : '';
+    const watchOut =
+      typeof item.watchOut === 'string' ? item.watchOut.trim().slice(0, 220) : '';
+    const draftReply =
+      typeof item.draftReply === 'string' ? item.draftReply.trim().slice(0, 300) : '';
+
+    const actions = sanitizeAiActions(item.actions, snapshot).slice(0, 5);
+
+    results.push({
+      id,
+      siteId: matchedSite?.id ?? null,
+      siteName: matchedSite?.name ?? rawSiteName,
+      priority,
+      summary: summary || 'Update reviewed from WhatsApp notification.',
+      watchOut,
+      draftReply,
+      actions,
+    });
+  }
+
+  return results;
+}

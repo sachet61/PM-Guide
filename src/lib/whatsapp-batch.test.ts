@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { AiWorkspaceSnapshot } from './ai-actions.ts';
+import {
+  computeWhatsappDedupeKey,
+  evaluateBatchCooldown,
+  resolveBatchIntervalMinutes,
+  resolveCostEfficientModel,
+  sanitizeWhatsappBatchResults,
+  validateWhatsappIngestPayload,
+  WA_DEFAULT_INTERVAL_MINUTES,
+  WA_DEFAULT_MODEL,
+  WA_MAX_INTERVAL_MINUTES,
+  WA_MIN_INTERVAL_MINUTES,
+} from './whatsapp-batch.ts';
+
+function makeSnapshot(): AiWorkspaceSnapshot {
+  return {
+    logDate: '2026-12-29',
+    sites: [
+      {
+        id: 'site-kapan',
+        name: 'Kapan',
+        engineer: 'Prabin R.',
+        focusTag: 'Normal',
+        checks: {
+          morning_ok: false,
+          tech_drawing_ok: false,
+          client_updated: false,
+          erp_dsr_ok: false,
+          bill_stock_ok: false,
+          tomorrow_ordered: false,
+        },
+      },
+      {
+        id: 'site-thimi',
+        name: 'Thimi',
+        engineer: 'Rojal',
+        focusTag: 'Dhalan',
+        checks: {
+          morning_ok: true,
+          tech_drawing_ok: false,
+          client_updated: false,
+          erp_dsr_ok: false,
+          bill_stock_ok: false,
+          tomorrow_ordered: false,
+        },
+      },
+    ],
+    routineItems: [
+      {
+        key: 'm1',
+        blockName: 'Morning Launch',
+        time: '09:00',
+        title: 'Check PPE',
+        completed: false,
+      },
+    ],
+    dailySummary: {
+      generalLog: '',
+      ceoSimonNotes: '',
+      tomorrowPriorities: '',
+    },
+    openBlockers: [],
+    activeTimers: [],
+  };
+}
+
+test('resolveCostEfficientModel defaults to gemini-3.5-flash-lite and rejects deprecated models', () => {
+  assert.equal(resolveCostEfficientModel(undefined), WA_DEFAULT_MODEL);
+  assert.equal(resolveCostEfficientModel(''), 'gemini-3.5-flash-lite');
+  assert.equal(resolveCostEfficientModel('gemini-helium'), 'gemini-helium');
+  assert.equal(resolveCostEfficientModel('gemini-1.5-flash'), 'gemini-3.5-flash-lite');
+  assert.equal(resolveCostEfficientModel('gemini-2.0-flash'), 'gemini-3.5-flash-lite');
+  assert.equal(resolveCostEfficientModel('unknown-model'), 'gemini-3.5-flash-lite');
+});
+
+test('resolveBatchIntervalMinutes clamps between 5 and 120 with default 10', () => {
+  assert.equal(resolveBatchIntervalMinutes(undefined), WA_DEFAULT_INTERVAL_MINUTES);
+  assert.equal(resolveBatchIntervalMinutes('abc'), WA_DEFAULT_INTERVAL_MINUTES);
+  assert.equal(resolveBatchIntervalMinutes('-5'), WA_DEFAULT_INTERVAL_MINUTES);
+  assert.equal(resolveBatchIntervalMinutes('1'), WA_MIN_INTERVAL_MINUTES);
+  assert.equal(resolveBatchIntervalMinutes('15'), 15);
+  assert.equal(resolveBatchIntervalMinutes('240'), WA_MAX_INTERVAL_MINUTES);
+});
+
+test('evaluateBatchCooldown allows first/expired run and blocks during cooldown window', () => {
+  const now = Date.parse('2026-12-29T10:00:00.000Z');
+  assert.deepEqual(evaluateBatchCooldown(null, 10, now), {
+    allowed: true,
+    waitSeconds: 0,
+    nextEligibleAt: null,
+  });
+
+  const expired = evaluateBatchCooldown('2026-12-29T09:49:00.000Z', 10, now);
+  assert.equal(expired.allowed, true);
+  assert.equal(expired.waitSeconds, 0);
+
+  const active = evaluateBatchCooldown('2026-12-29T09:56:00.000Z', 10, now);
+  assert.equal(active.allowed, false);
+  assert.equal(active.waitSeconds, 360);
+  assert.equal(active.nextEligibleAt, '2026-12-29T10:06:00.000Z');
+});
+
+test('computeWhatsappDedupeKey deduplicates normalized messages inside 2-min bucket only', () => {
+  const base = Date.parse('2026-12-29T10:00:00.000Z');
+  const k1 = computeWhatsappDedupeKey('Prabin R.', 'JCG Sites', 'Cement   shortage', base);
+  const k2 = computeWhatsappDedupeKey('prabin r.', 'jcg sites', 'cement shortage', base + 30_000);
+  const kNextBucket = computeWhatsappDedupeKey(
+    'Prabin R.',
+    'JCG Sites',
+    'Cement shortage',
+    base + 3 * 60_000
+  );
+  const kDiffText = computeWhatsappDedupeKey('Prabin R.', 'JCG Sites', 'Sand delivered', base);
+
+  assert.equal(k1, k2);
+  assert.notEqual(k1, kNextBucket);
+  assert.notEqual(k1, kDiffText);
+});
+
+test('validateWhatsappIngestPayload rejects empty/collapsed Android summaries and clamps bounds', () => {
+  const now = Date.parse('2026-12-29T10:00:00.000Z');
+
+  assert.equal(validateWhatsappIngestPayload(null, now).ok, false);
+  assert.equal(validateWhatsappIngestPayload({ sender: 'Prabin', text: '   ' }, now).ok, false);
+
+  const collapsed = validateWhatsappIngestPayload(
+    { sender: 'WhatsApp', text: '3 new messages' },
+    now
+  );
+  assert.equal(collapsed.ok, false);
+  if (!collapsed.ok) assert.equal(collapsed.ignored, true);
+
+  const checking = validateWhatsappIngestPayload(
+    { sender: 'WhatsApp', text: 'Checking for new messages...' },
+    now
+  );
+  assert.equal(checking.ok, false);
+  if (!checking.ok) assert.equal(checking.ignored, true);
+
+  const valid = validateWhatsappIngestPayload(
+    {
+      sender: 'A'.repeat(200),
+      groupName: 'B'.repeat(200),
+      text: 'C'.repeat(1200),
+    },
+    now
+  );
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.data.sender.length, 120);
+    assert.equal(valid.data.groupName.length, 120);
+    assert.equal(valid.data.messageText.length, 1000);
+    assert.equal(valid.data.dedupeKey.length, 40);
+  }
+});
+
+test('sanitizeWhatsappBatchResults filters unknown/duplicate IDs and sanitizes nested actions', () => {
+  const snapshot = makeSnapshot();
+  const pendingRows = [
+    {
+      id: 'row-1',
+      sender: 'Prabin R.',
+      group_name: 'Kapan',
+      message_text: 'Need 30 bags OPC cement urgently',
+      received_at: '2026-12-29T09:50:00.000Z',
+      attempts: 0,
+    },
+  ];
+
+  const results = sanitizeWhatsappBatchResults(
+    {
+      items: [
+        {
+          id: 'row-1',
+          siteName: 'kapan',
+          priority: 'High',
+          summary: 'Need 30 bags OPC cement at Kapan.',
+          watchOut: 'Slab casting could pause without Shivam OPC.',
+          draftReply: 'Noted, dispatching cement today.',
+          actions: [
+            {
+              type: 'create_blocker',
+              siteName: 'Kapan',
+              category: 'Material',
+              title: 'Deliver 30 bags OPC cement',
+              assignedTo: 'Prabin R.',
+              dueDate: '2026-12-29',
+            },
+            {
+              type: 'delete_all_sites',
+              siteName: 'Kapan',
+            },
+          ],
+        },
+        // Duplicate row-1 should be dropped
+        {
+          id: 'row-1',
+          siteName: 'Thimi',
+          priority: 'Low',
+          summary: 'Duplicate entry.',
+          actions: [],
+        },
+        // Unknown ID should be dropped
+        {
+          id: 'row-evil',
+          siteName: 'Thimi',
+          priority: 'Urgent',
+          summary: 'Should not appear.',
+          actions: [],
+        },
+      ],
+    },
+    pendingRows,
+    snapshot
+  );
+
+  assert.equal(results.length, 1);
+  assert.equal(results[0].id, 'row-1');
+  assert.equal(results[0].siteId, 'site-kapan');
+  assert.equal(results[0].siteName, 'Kapan');
+  assert.equal(results[0].priority, 'High');
+  assert.equal(results[0].actions.length, 1);
+  assert.equal(results[0].actions[0].type, 'create_blocker');
+
+  const invalidPriority = sanitizeWhatsappBatchResults(
+    {
+      items: [
+        {
+          id: 'row-1',
+          siteName: '',
+          priority: 'CRITICAL_OVERRIDE',
+          summary: '',
+          actions: [],
+        },
+      ],
+    },
+    pendingRows,
+    snapshot
+  );
+  assert.equal(invalidPriority[0].priority, 'Normal');
+  assert.equal(invalidPriority[0].summary, 'Update reviewed from WhatsApp notification.');
+});

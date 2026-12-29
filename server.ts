@@ -8,6 +8,10 @@ import {
   handleAiChatRequest,
   handleAiStatusRequest,
 } from './src/lib/ai-server.ts';
+import {
+  handleWhatsappIngestRequest,
+  handleWhatsappProcessRequest,
+} from './src/lib/whatsapp-server.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,6 +48,37 @@ async function startServer() {
     }
     res.status(result.status).json(result.body);
   });
+
+  app.post('/api/ai/whatsapp-ingest', async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleWhatsappIngestRequest({
+      headers: req.headers,
+      body: req.body,
+      clientIp,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  const processHandler = async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleWhatsappProcessRequest({
+      headers: req.headers,
+      clientIp,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  };
+  app.get('/api/ai/whatsapp-process', processHandler);
+  app.post('/api/ai/whatsapp-process', processHandler);
 
   if (!isProduction) {
     // Dynamically import Vite only in local development; production uses static dist/ or Vercel CDN + /api/* functions

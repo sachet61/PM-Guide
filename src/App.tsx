@@ -1035,6 +1035,7 @@ export default function App() {
       {!loading && !loadError && (
         <AiHelperDrawer
           logDate={logDate}
+          useSupabase={useSupabase}
           workspace={workspace}
           onApplyActions={handleApplyAiActions}
         />

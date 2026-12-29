@@ -123,6 +123,30 @@ create table if not exists public.site_milestones (
 );
 
 -- -----------------------------------------------------------------------------
+-- 9. WhatsApp Notification Inbox (MacroDroid batched ingestion queue)
+-- -----------------------------------------------------------------------------
+create table if not exists public.whatsapp_inbox (
+  id uuid primary key default gen_random_uuid(),
+  dedupe_key text unique not null,
+  sender text not null default '',
+  group_name text not null default '',
+  message_text text not null,
+  received_at timestamptz not null default now(),
+  status text not null default 'Pending' check (status in ('Pending', 'Processed', 'Applied', 'Dismissed', 'Failed')),
+  ai_site_id uuid references public.sites(id) on delete set null,
+  ai_site_name text not null default '',
+  ai_priority text not null default 'Normal' check (ai_priority in ('High', 'Normal', 'Low')),
+  ai_summary text not null default '',
+  ai_watchout text not null default '',
+  ai_draft_reply text not null default '',
+  ai_actions_json jsonb not null default '[]'::jsonb,
+  attempts int not null default 0,
+  last_error text not null default '',
+  processed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+-- -----------------------------------------------------------------------------
 -- Indexes for fast day / site queries
 -- -----------------------------------------------------------------------------
 create index if not exists idx_daily_routine_date on public.daily_routine_checks (log_date);
@@ -132,6 +156,8 @@ create index if not exists idx_blockers_status on public.blockers (status, site_
 create index if not exists idx_site_hold_points_site on public.site_hold_points (site_id, hp_code);
 create index if not exists idx_site_curing_timers_active on public.site_curing_timers (completed, site_id);
 create index if not exists idx_site_milestones_site on public.site_milestones (site_id, milestone_order);
+create index if not exists idx_whatsapp_inbox_status on public.whatsapp_inbox (status, received_at asc);
+create index if not exists idx_whatsapp_inbox_processed on public.whatsapp_inbox (processed_at desc);
 
 -- -----------------------------------------------------------------------------
 -- Row-Level Security (Personal authenticated PM access only)
@@ -145,6 +171,7 @@ alter table public.blockers enable row level security;
 alter table public.site_hold_points enable row level security;
 alter table public.site_curing_timers enable row level security;
 alter table public.site_milestones enable row level security;
+alter table public.whatsapp_inbox enable row level security;
 
 do $$
 declare
@@ -158,7 +185,8 @@ begin
     'blockers',
     'site_hold_points',
     'site_curing_timers',
-    'site_milestones'
+    'site_milestones',
+    'whatsapp_inbox'
   ] loop
     execute format('drop policy if exists "Authenticated full access on %I" on public.%I;', tbl, tbl);
     execute format(

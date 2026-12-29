@@ -1,6 +1,8 @@
 import {
   CheckCircle2,
+  Inbox,
   Loader2,
+  MessageSquare,
   RotateCcw,
   Send,
   Sparkles,
@@ -23,6 +25,7 @@ import {
 import { formatDateShort } from '../lib/domain-utils';
 import { supabase } from '../lib/supabase';
 import type { WorkspaceData } from '../types/database';
+import { WhatsappInboxPanel } from './WhatsappInboxPanel';
 
 const CLIENT_FETCH_TIMEOUT_MS = 25_000;
 
@@ -39,6 +42,7 @@ interface ChatMessage {
 
 interface AiHelperDrawerProps {
   logDate: string;
+  useSupabase: boolean;
   workspace: WorkspaceData;
   onApplyActions: (actions: AiChatAction[]) => Promise<void>;
 }
@@ -73,11 +77,14 @@ function getActionCategoryLabel(type: AiChatAction['type']): string {
 
 export function AiHelperDrawer({
   logDate,
+  useSupabase,
   workspace,
   onApplyActions,
 }: AiHelperDrawerProps) {
   const isOnline = useOnlineStatus();
   const [open, setOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'chat' | 'inbox'>('chat');
+  const [inboxCount, setInboxCount] = useState(0);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
@@ -104,10 +111,10 @@ export function AiHelperDrawer({
   }, [open]);
 
   useEffect(() => {
-    if (open) {
+    if (open && drawerTab === 'chat') {
       listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages, sending, open]);
+  }, [messages, sending, open, drawerTab]);
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim().slice(0, AI_MAX_MESSAGE_LEN);
@@ -306,6 +313,11 @@ export function AiHelperDrawer({
         >
           <Sparkles className="w-4 h-4 text-[#FB923C]" aria-hidden="true" />
           <span>AI Helper</span>
+          {inboxCount > 0 && (
+            <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-[#EA580C] text-white text-[11px] font-bold leading-none tabular-nums">
+              {inboxCount}
+            </span>
+          )}
         </button>
       )}
 
@@ -347,7 +359,7 @@ export function AiHelperDrawer({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
-                {messages.length > 0 && (
+                {drawerTab === 'chat' && messages.length > 0 && (
                   <button
                     type="button"
                     onClick={handleClear}
@@ -369,6 +381,59 @@ export function AiHelperDrawer({
               </div>
             </div>
 
+            {/* Mode Tabs */}
+            <div
+              role="tablist"
+              aria-label="AI Helper mode"
+              className="grid grid-cols-2 border-b border-slate-200 bg-white shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === 'chat'}
+                onClick={() => setDrawerTab('chat')}
+                className={`min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+                  drawerTab === 'chat'
+                    ? 'border-[#EA580C] text-slate-900'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === 'inbox'}
+                onClick={() => setDrawerTab('inbox')}
+                className={`min-h-[44px] px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+                  drawerTab === 'inbox'
+                    ? 'border-[#EA580C] text-slate-900'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Inbox className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>WA Inbox</span>
+                {inboxCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#EA580C] text-white text-[10px] font-bold leading-none tabular-nums">
+                    {inboxCount}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {drawerTab === 'inbox' ? (
+              <div className="flex-1 overflow-y-auto px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] bg-[#F4F6F8]">
+                <WhatsappInboxPanel
+                  logDate={logDate}
+                  useSupabase={useSupabase}
+                  workspace={workspace}
+                  onApplyActions={onApplyActions}
+                  onPendingCountChange={setInboxCount}
+                />
+              </div>
+            ) : (
+              <>
             {/* Conversation Stream */}
             <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 bg-[#F4F6F8]">
               {messages.length === 0 ? (
@@ -587,6 +652,8 @@ export function AiHelperDrawer({
                 </button>
               </div>
             </form>
+              </>
+            )}
           </div>
         </div>
       )}
