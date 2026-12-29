@@ -8,8 +8,16 @@
  * excluded from inbox queues, cooldown checks, and context history.
  */
 
+import {
+  DEFAULT_WA_CONTACTS,
+  WA_CONTACT_ROLES,
+  type WhatsappContactRole,
+  type WhatsappContactRule,
+} from './whatsapp-context.ts';
+
 export const SETTINGS_DEDUPE_KEY = '__jcg_pm_settings__';
 export const SETTINGS_LOCAL_KEY = 'jcg-pm-command:settings:v1';
+export const MAX_WA_CONTACTS = 40;
 
 export type AllowedAiModel = 'gemini-3.5-flash-lite' | 'gemini-helium';
 
@@ -32,8 +40,12 @@ export interface AppSettings {
   autoDailySummaryEnabled: boolean;
   /** Maximum pending WhatsApp messages sent in a single Gemini batch call (5–50). */
   maxBatchSize: number;
-  /** Include messages from the PM's second WhatsApp ("what I did & said"). */
+  /** Include messages from the PM's own WhatsApp ("what I did & said"). */
   includeSelfMessages: boolean;
+  /** When true, ignore incoming WhatsApp messages that do not match whatsappContacts. */
+  onlyAllowedContacts: boolean;
+  /** User-configured name/role mappings used strictly for WhatsApp messages. */
+  whatsappContacts: WhatsappContactRule[];
   /** Cost-efficient Gemini model used for both AI Chat and WhatsApp batch runs. */
   model: AllowedAiModel;
 }
@@ -49,8 +61,12 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   autoDailySummaryEnabled: true,
   maxBatchSize: 30,
   includeSelfMessages: true,
+  onlyAllowedContacts: false,
+  whatsappContacts: DEFAULT_WA_CONTACTS.map((c) => ({ ...c })),
   model: 'gemini-3.5-flash-lite',
 };
+
+const VALID_ROLES = new Set<string>(WA_CONTACT_ROLES);
 
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
   const num = typeof raw === 'number' ? raw : Number(raw);
@@ -62,12 +78,53 @@ function asBool(raw: unknown, fallback: boolean): boolean {
   return typeof raw === 'boolean' ? raw : fallback;
 }
 
+export function sanitizeWhatsappContacts(
+  raw: unknown,
+  fallback: WhatsappContactRule[] = DEFAULT_WA_CONTACTS
+): WhatsappContactRule[] {
+  if (!Array.isArray(raw)) {
+    return fallback.map((c) => ({ ...c }));
+  }
+  const seen = new Set<string>();
+  const result: WhatsappContactRule[] = [];
+  for (let i = 0; i < raw.length && result.length < MAX_WA_CONTACTS; i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const matchName =
+      typeof obj.matchName === 'string' ? obj.matchName.trim().slice(0, 60) : '';
+    if (!matchName) continue;
+    const key = matchName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const displayName =
+      typeof obj.displayName === 'string' && obj.displayName.trim()
+        ? obj.displayName.trim().slice(0, 60)
+        : matchName;
+    const role: WhatsappContactRole =
+      typeof obj.role === 'string' && VALID_ROLES.has(obj.role)
+        ? (obj.role as WhatsappContactRole)
+        : 'Other';
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 64)
+        : `wa-${key.replace(/[^a-z0-9]+/g, '-')}`;
+
+    result.push({ id, matchName, displayName, role });
+  }
+  return result;
+}
+
 export function sanitizeAppSettings(
   raw: unknown,
   base: AppSettings = DEFAULT_APP_SETTINGS
 ): AppSettings {
   if (!raw || typeof raw !== 'object') {
-    return { ...base };
+    return {
+      ...base,
+      whatsappContacts: base.whatsappContacts.map((c) => ({ ...c })),
+    };
   }
   const obj = raw as Record<string, unknown>;
   const model: AllowedAiModel =
@@ -94,6 +151,11 @@ export function sanitizeAppSettings(
     ),
     maxBatchSize: clampInt(obj.maxBatchSize, 5, 50, base.maxBatchSize),
     includeSelfMessages: asBool(obj.includeSelfMessages, base.includeSelfMessages),
+    onlyAllowedContacts: asBool(obj.onlyAllowedContacts, base.onlyAllowedContacts),
+    whatsappContacts: sanitizeWhatsappContacts(
+      obj.whatsappContacts,
+      base.whatsappContacts
+    ),
     model,
   };
 }

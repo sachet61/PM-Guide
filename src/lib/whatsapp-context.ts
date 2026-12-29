@@ -55,3 +55,91 @@ export function formatSelfWhatsappSender(sender: string): string {
   const clean = stripSelfWhatsappPrefix(sender);
   return clean ? `${SELF_SENDER_PREFIX}${clean}` : `${SELF_SENDER_PREFIX}My WhatsApp`;
 }
+
+export const WA_CONTACT_ROLES = [
+  'Me (PM)',
+  'CEO / Director',
+  'Engineer',
+  'Office / ERP',
+  'Vendor / Supplier',
+  'Client',
+  'Other',
+] as const;
+
+export type WhatsappContactRole = (typeof WA_CONTACT_ROLES)[number];
+
+export interface WhatsappContactRule {
+  id: string;
+  matchName: string;
+  displayName: string;
+  role: WhatsappContactRole;
+}
+
+export const DEFAULT_WA_CONTACTS: WhatsappContactRule[] = [
+  { id: 'me-sachet', matchName: 'sachet', displayName: 'Sachet', role: 'Me (PM)' },
+  { id: 'eng-prabin', matchName: 'prabin', displayName: 'Prabin R.', role: 'Engineer' },
+  { id: 'eng-rojal', matchName: 'rojal', displayName: 'Rojal', role: 'Engineer' },
+  { id: 'eng-basu', matchName: 'basu', displayName: 'Basu', role: 'Engineer' },
+  { id: 'eng-milan', matchName: 'milan', displayName: 'Milan', role: 'Engineer' },
+  { id: 'ceo-simon', matchName: 'simon', displayName: 'Simon', role: 'CEO / Director' },
+];
+
+function findRuleInText(
+  text: string,
+  contacts: WhatsappContactRule[]
+): WhatsappContactRule | null {
+  const haystack = text.trim().toLowerCase();
+  if (!haystack) return null;
+  let firstMatch: WhatsappContactRule | null = null;
+  for (const rule of contacts) {
+    const needle = rule.matchName.trim().toLowerCase();
+    if (!needle || !haystack.includes(needle)) continue;
+    if (rule.role === 'Me (PM)') return rule;
+    if (!firstMatch) firstMatch = rule;
+  }
+  return firstMatch;
+}
+
+/**
+ * Matches a WhatsApp notification against user-configured contact/role rules.
+ * Prioritizes the actual speaker segment (after the last colon in Android
+ * group titles like "JCG-Internal – Milan (3 messages): Sachet", then the
+ * leading "Name:" prefix in message text) so mentioning another person in a
+ * sentence does not misattribute who sent the message.
+ */
+export function matchWhatsappContact(
+  input: {
+    sender?: string | null;
+    groupName?: string | null;
+    messageText?: string | null;
+  },
+  contacts: WhatsappContactRule[]
+): WhatsappContactRule | null {
+  if (!Array.isArray(contacts) || contacts.length === 0) return null;
+  const cleanSender = stripSelfWhatsappPrefix(input.sender);
+  const cleanGroup = (input.groupName ?? '').trim();
+  const cleanText = (input.messageText ?? '').trim();
+
+  // 1. If Android packed "Group Title: Speaker Name" into sender, test Speaker Name first
+  const lastColonIdx = cleanSender.lastIndexOf(':');
+  if (lastColonIdx !== -1 && lastColonIdx < cleanSender.length - 1) {
+    const trailingSpeaker = cleanSender.slice(lastColonIdx + 1).trim();
+    const speakerMatch = findRuleInText(trailingSpeaker, contacts);
+    if (speakerMatch) return speakerMatch;
+  }
+
+  // 2. Leading "Name: message" speaker line inside Android WhatsApp text
+  const leadingMatch = /^([^\n:]{1,60}):\s/.exec(cleanText);
+  if (leadingMatch?.[1]) {
+    const msgSpeakerMatch = findRuleInText(leadingMatch[1], contacts);
+    if (msgSpeakerMatch) return msgSpeakerMatch;
+  }
+
+  // 3. Full sender field (single chats or group title containing engineer name)
+  const senderMatch = findRuleInText(cleanSender, contacts);
+  if (senderMatch) return senderMatch;
+
+  // 4. Group name fallback
+  return findRuleInText(cleanGroup, contacts);
+}
+

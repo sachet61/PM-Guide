@@ -1,19 +1,26 @@
 import {
   CheckCircle2,
   Loader2,
+  Plus,
   RotateCcw,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import {
   DEFAULT_APP_SETTINGS,
+  MAX_WA_CONTACTS,
   SETTINGS_LOCAL_KEY,
   sanitizeAppSettings,
   type AllowedAiModel,
   type AppSettings,
 } from '../lib/app-settings';
 import { supabase } from '../lib/supabase';
+import {
+  WA_CONTACT_ROLES,
+  type WhatsappContactRole,
+} from '../lib/whatsapp-context';
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -89,6 +96,8 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [syncedToServer, setSyncedToServer] = useState(false);
+  const [newContactName, setNewContactName] = useState('');
+  const [newContactRole, setNewContactRole] = useState<WhatsappContactRole>('Engineer');
 
   const loadSettings = useCallback(async () => {
     setStatusMessage(null);
@@ -200,9 +209,59 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
   };
 
   const handleReset = () => {
-    setSettings({ ...DEFAULT_APP_SETTINGS });
+    setSettings({
+      ...DEFAULT_APP_SETTINGS,
+      whatsappContacts: DEFAULT_APP_SETTINGS.whatsappContacts.map((c) => ({ ...c })),
+    });
     setStatusMessage('Reset to defaults — tap Save Settings to apply.');
     setErrorMessage(null);
+  };
+
+  const handleAddContact = () => {
+    const clean = newContactName.trim().slice(0, 60);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (settings.whatsappContacts.length >= MAX_WA_CONTACTS) {
+      setErrorMessage(`Maximum ${MAX_WA_CONTACTS} contact rules reached.`);
+      return;
+    }
+    if (settings.whatsappContacts.some((c) => c.matchName.toLowerCase() === key)) {
+      setErrorMessage(`"${clean}" is already in your WhatsApp Contacts & Roles list.`);
+      return;
+    }
+    setSettings((prev) => ({
+      ...prev,
+      whatsappContacts: [
+        ...prev.whatsappContacts,
+        {
+          id: `wa-${key.replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36).slice(-4)}`,
+          matchName: clean,
+          displayName: clean,
+          role: newContactRole,
+        },
+      ],
+    }));
+    setNewContactName('');
+    setStatusMessage('Added — tap Save Settings to apply to server.');
+    setErrorMessage(null);
+  };
+
+  const handleUpdateContactRole = (id: string, role: WhatsappContactRole) => {
+    setStatusMessage(null);
+    setSettings((prev) => ({
+      ...prev,
+      whatsappContacts: prev.whatsappContacts.map((c) =>
+        c.id === id ? { ...c, role } : c
+      ),
+    }));
+  };
+
+  const handleRemoveContact = (id: string) => {
+    setStatusMessage(null);
+    setSettings((prev) => ({
+      ...prev,
+      whatsappContacts: prev.whatsappContacts.filter((c) => c.id !== id),
+    }));
   };
 
   return (
@@ -429,6 +488,122 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                     }
                     className="w-20 min-h-[40px] rounded-lg border border-slate-300 px-2.5 text-sm font-mono text-right text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#EA580C]/30 focus:border-[#EA580C]"
                   />
+                </div>
+              </section>
+
+              {/* Section 3: WhatsApp Contacts & Roles */}
+              <section className="bg-white border border-slate-200 rounded-2xl px-4 py-3 space-y-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    WhatsApp Contacts &amp; Roles
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-1 leading-snug">
+                    Applies to WhatsApp messages only. Names set to{' '}
+                    <strong className="text-[#C2410C]">Me (PM)</strong> (such as{' '}
+                    <span className="font-mono text-slate-700">sachet</span>) are treated as
+                    you automatically.
+                  </p>
+                </div>
+
+                <div className="border-t border-slate-100">
+                  <ToggleRow
+                    id="toggle-only-allowed"
+                    label="Only Allow Listed Names"
+                    description="Ignore all other WhatsApp chats so personal messages are never stored or read by AI."
+                    checked={settings.onlyAllowedContacts}
+                    onChange={(v) => update('onlyAllowedContacts', v)}
+                  />
+                </div>
+
+                <div className="space-y-2 border-t border-slate-100 pt-2">
+                  {settings.whatsappContacts.map((contact) => (
+                    <div
+                      key={contact.id}
+                      className="flex items-center gap-2 min-w-0"
+                    >
+                      <span className="flex-1 min-w-0 truncate text-xs font-medium text-slate-900">
+                        {contact.matchName}
+                        {contact.role === 'Me (PM)' && (
+                          <span className="ml-1.5 text-[11px] font-semibold text-[#C2410C]">
+                            (You)
+                          </span>
+                        )}
+                      </span>
+                      <select
+                        aria-label={`Role for ${contact.matchName}`}
+                        value={contact.role}
+                        onChange={(e) =>
+                          handleUpdateContactRole(
+                            contact.id,
+                            e.target.value as WhatsappContactRole
+                          )
+                        }
+                        className="w-[142px] shrink-0 min-h-[38px] rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#EA580C]/30 focus:border-[#EA580C]"
+                      >
+                        {WA_CONTACT_ROLES.map((role) => (
+                          <option key={role} value={role}>
+                            {role}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveContact(contact.id)}
+                        aria-label={`Remove ${contact.matchName}`}
+                        className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 text-slate-500 hover:bg-red-50 hover:text-red-700 hover:border-red-200 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+
+                  {settings.whatsappContacts.length === 0 && (
+                    <p className="text-xs text-slate-500 py-1">
+                      No WhatsApp contact rules yet. Add a name like &ldquo;sachet&rdquo; below.
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100">
+                  <input
+                    type="text"
+                    value={newContactName}
+                    onChange={(e) => setNewContactName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddContact();
+                      }
+                    }}
+                    placeholder="Name or group (e.g. Sushil)"
+                    aria-label="WhatsApp contact name to match"
+                    className="flex-1 min-w-0 min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#EA580C]/30 focus:border-[#EA580C]"
+                  />
+                  <div className="flex gap-2">
+                    <select
+                      aria-label="Role for new WhatsApp contact"
+                      value={newContactRole}
+                      onChange={(e) =>
+                        setNewContactRole(e.target.value as WhatsappContactRole)
+                      }
+                      className="flex-1 sm:w-[136px] min-h-[40px] rounded-lg border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#EA580C]/30 focus:border-[#EA580C]"
+                    >
+                      {WA_CONTACT_ROLES.map((role) => (
+                        <option key={role} value={role}>
+                          {role}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleAddContact}
+                      disabled={!newContactName.trim()}
+                      className="min-h-[40px] px-3 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Add</span>
+                    </button>
+                  </div>
                 </div>
               </section>
 

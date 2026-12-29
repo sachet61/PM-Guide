@@ -26,6 +26,7 @@ import { supabase } from '../lib/supabase';
 import {
   extractManagedContextBlock,
   isSelfWhatsappSender,
+  matchWhatsappContact,
   stripSelfWhatsappPrefix,
 } from '../lib/whatsapp-context';
 import type { WhatsappInboxItem, WorkspaceData } from '../types/database';
@@ -529,6 +530,17 @@ export function WhatsappInboxPanel({
                   ? 'text-slate-400'
                   : 'text-slate-600';
 
+            const matchedContact = matchWhatsappContact(
+              {
+                sender: item.sender,
+                groupName: item.group_name,
+                messageText: item.message_text,
+              },
+              appSettings.whatsappContacts
+            );
+            const isSelfItem =
+              isSelfWhatsappSender(item.sender) || matchedContact?.role === 'Me (PM)';
+
             return (
               <div
                 key={item.id}
@@ -538,17 +550,19 @@ export function WhatsappInboxPanel({
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-slate-900 truncate">
-                        {isSelfWhatsappSender(item.sender) && (
+                        {isSelfItem && (
                           <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
                         )}
                         {item.group_name ||
+                          matchedContact?.displayName ||
                           stripSelfWhatsappPrefix(item.sender) ||
                           'WhatsApp Update'}
                       </p>
                       <p className="text-[11px] text-slate-500 tabular-nums">
                         {item.sender && item.group_name
-                          ? `${stripSelfWhatsappPrefix(item.sender)} · `
+                          ? `${matchedContact?.displayName || stripSelfWhatsappPrefix(item.sender)} · `
                           : ''}
+                        {matchedContact ? `${matchedContact.role} · ` : ''}
                         {formatRelativeTime(item.received_at)}
                         {item.ai_site_name ? ` · ${item.ai_site_name}` : ''}
                       </p>
@@ -656,21 +670,44 @@ export function WhatsappInboxPanel({
             Queued for Next Interval ({pendingItems.length})
           </p>
           <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
-            {pendingItems.map((item) => (
-              <div key={item.id} className="px-3.5 py-2.5 flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-800 truncate">
-                    {item.group_name || item.sender || 'WhatsApp Message'}
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                    {item.message_text}
-                  </p>
+            {pendingItems.map((item) => {
+              const matched = matchWhatsappContact(
+                {
+                  sender: item.sender,
+                  groupName: item.group_name,
+                  messageText: item.message_text,
+                },
+                appSettings.whatsappContacts
+              );
+              const isSelfRow =
+                isSelfWhatsappSender(item.sender) || matched?.role === 'Me (PM)';
+              return (
+                <div key={item.id} className="px-3.5 py-2.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-800 truncate">
+                      {isSelfRow && (
+                        <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
+                      )}
+                      {item.group_name ||
+                        matched?.displayName ||
+                        stripSelfWhatsappPrefix(item.sender) ||
+                        'WhatsApp Message'}
+                      {matched && (
+                        <span className="ml-1.5 font-normal text-[11px] text-slate-500">
+                          {matched.role}
+                        </span>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                      {item.message_text}
+                    </p>
+                  </div>
+                  <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                    {formatRelativeTime(item.received_at)}
+                  </span>
                 </div>
-                <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                  {formatRelativeTime(item.received_at)}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -791,7 +828,14 @@ export function WhatsappInboxPanel({
 
             <div className="pt-2 border-t border-slate-100 space-y-2">
               <p className="font-semibold text-slate-900">
-                Macro 3 — My Second WhatsApp (What I Did &amp; Said)
+                Macro 3 — My Second WhatsApp (Optional)
+              </p>
+              <p className="text-[11px] text-slate-600">
+                Any WhatsApp message whose name matches{' '}
+                <strong className="text-[#C2410C]">Me (PM)</strong> (already set to{' '}
+                <span className="font-mono">sachet</span> in <strong>Settings → WhatsApp Contacts &amp; Roles</strong>) is
+                automatically treated as you. Only use Macro 3 if you want to tag messages
+                from a separate account without your name in it.
               </p>
               <ol className="list-decimal list-inside space-y-1">
                 <li>

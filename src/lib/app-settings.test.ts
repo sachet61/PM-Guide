@@ -6,8 +6,10 @@ import {
 } from './app-settings.ts';
 import { validateWhatsappIngestPayload } from './whatsapp-batch.ts';
 import {
+  DEFAULT_WA_CONTACTS,
   formatSelfWhatsappSender,
   isSelfWhatsappSender,
+  matchWhatsappContact,
   stripSelfWhatsappPrefix,
 } from './whatsapp-context.ts';
 
@@ -26,6 +28,13 @@ test('sanitizeAppSettings returns defaults for invalid input and preserves valid
     autoDailySummaryEnabled: false,
     maxBatchSize: 15,
     includeSelfMessages: false,
+    onlyAllowedContacts: true,
+    whatsappContacts: [
+      { id: 'me', matchName: '  sachet  ', displayName: 'Sachet', role: 'Me (PM)' },
+      { id: 'dup', matchName: 'SACHET', displayName: 'Duplicate', role: 'Client' },
+      { id: 'bad-role', matchName: 'Sushil', displayName: '', role: 'InvalidRole' },
+      { id: 'empty', matchName: '   ', displayName: 'Ignored', role: 'Engineer' },
+    ],
     model: 'gemini-helium',
   });
 
@@ -40,6 +49,11 @@ test('sanitizeAppSettings returns defaults for invalid input and preserves valid
     autoDailySummaryEnabled: false,
     maxBatchSize: 15,
     includeSelfMessages: false,
+    onlyAllowedContacts: true,
+    whatsappContacts: [
+      { id: 'me', matchName: 'sachet', displayName: 'Sachet', role: 'Me (PM)' },
+      { id: 'bad-role', matchName: 'Sushil', displayName: 'Sushil', role: 'Other' },
+    ],
     model: 'gemini-helium',
   });
 });
@@ -111,4 +125,39 @@ test('validateWhatsappIngestPayload tags second WhatsApp self/sent messages clea
   if (incoming.ok) {
     assert.equal(incoming.data.isSelf, false);
   }
+});
+
+test('matchWhatsappContact recognizes sachet as Me (PM) and assigns roles accurately', () => {
+  const selfDirect = matchWhatsappContact(
+    { sender: 'Sachet', messageText: 'Sent cement order.' },
+    DEFAULT_WA_CONTACTS
+  );
+  assert.equal(selfDirect?.role, 'Me (PM)');
+  assert.equal(selfDirect?.displayName, 'Sachet');
+
+  const selfInGroupTitle = matchWhatsappContact(
+    { sender: 'JCG-Internal – Milan (3 messages): Sachet', messageText: 'Approved.' },
+    DEFAULT_WA_CONTACTS
+  );
+  assert.equal(selfInGroupTitle?.role, 'Me (PM)');
+  assert.equal(selfInGroupTitle?.displayName, 'Sachet');
+
+  const selfLeadingLine = matchWhatsappContact(
+    { sender: 'JCG-Internal – Milan', messageText: 'Sachet: Ok send 40 bags OPC.' },
+    DEFAULT_WA_CONTACTS
+  );
+  assert.equal(selfLeadingLine?.role, 'Me (PM)');
+
+  const otherMentionsSelf = matchWhatsappContact(
+    { sender: 'JCG-Internal – Site', messageText: 'Rojal: please confirm with Sachet.' },
+    DEFAULT_WA_CONTACTS
+  );
+  assert.equal(otherMentionsSelf?.role, 'Engineer');
+  assert.equal(otherMentionsSelf?.displayName, 'Rojal');
+
+  const personalChat = matchWhatsappContact(
+    { sender: 'Mom', messageText: 'Come home for dinner.' },
+    DEFAULT_WA_CONTACTS
+  );
+  assert.equal(personalChat, null);
 });
