@@ -14,14 +14,12 @@ import {
   type AiHandlerResult,
 } from './ai-server.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
+import { loadServerAppSettings } from './settings-server.ts';
 import {
   WA_BATCH_RESPONSE_SCHEMA,
   WA_MAX_ATTEMPTS,
-  WA_MAX_BATCH_SIZE,
   WA_MAX_CONTEXT_HISTORY,
   evaluateBatchCooldown,
-  resolveBatchIntervalMinutes,
-  resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
   validateWhatsappIngestPayload,
@@ -125,7 +123,22 @@ export async function handleWhatsappIngestRequest(params: {
     };
   }
 
-  const validation = validateWhatsappIngestPayload(body);
+  const { settings: appSettings } = await loadServerAppSettings();
+  if (!appSettings.ingestEnabled) {
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        queued: false,
+        paused: true,
+        reason: 'WhatsApp ingest is paused in Settings.',
+      },
+    };
+  }
+
+  const validation = validateWhatsappIngestPayload(body, Date.now(), {
+    filterNoise: appSettings.filterNoiseEnabled,
+  });
   if (!validation.ok) {
     if (validation.ignored) {
       return {
@@ -199,10 +212,9 @@ export async function handleWhatsappProcessRequest(params: {
   clientIp?: string;
 }): Promise<AiHandlerResult> {
   const { headers, clientIp = 'unknown' } = params;
-  const intervalMinutes = resolveBatchIntervalMinutes(
-    process.env.WHATSAPP_BATCH_INTERVAL_MINUTES
-  );
-  const model = resolveCostEfficientModel(process.env.AI_MODEL);
+  const { settings: appSettings } = await loadServerAppSettings();
+  const intervalMinutes = appSettings.batchIntervalMinutes;
+  const model = appSettings.model;
 
   // Authorize via Vercel Cron CRON_SECRET, ingest secret, or verified Supabase user session
   const authHeader = getHeaderValue(headers, 'authorization');
@@ -254,55 +266,14 @@ export async function handleWhatsappProcessRequest(params: {
     };
   }
 
-  // 1. Check durable cooldown interval using latest processed_at timestamp in Supabase
-  const latestRes = await sb
-    .from('whatsapp_inbox')
-    .select('processed_at')
-    .not('processed_at', 'is', null)
-    .order('processed_at', { ascending: false })
-    .limit(1);
-
-  if (latestRes.error) {
-    return {
-      status: 502,
-      headers: { 'Cache-Control': 'no-store' },
-      body: { error: 'Unable to check batch cooldown status.' },
-    };
-  }
-
-  const lastProcessedAt =
-    Array.isArray(latestRes.data) && latestRes.data[0]
-      ? ((latestRes.data[0] as { processed_at?: string | null }).processed_at ?? null)
-      : null;
-
-  const cooldown = evaluateBatchCooldown(lastProcessedAt, intervalMinutes);
-  if (!cooldown.allowed) {
-    return {
-      status: 429,
-      headers: {
-        'Cache-Control': 'no-store',
-        'Retry-After': String(cooldown.waitSeconds),
-      },
-      body: {
-        skipped: true,
-        reason: 'Cooldown active to preserve Gemini rate limits.',
-        processed: 0,
-        intervalMinutes,
-        waitSeconds: cooldown.waitSeconds,
-        nextEligibleAt: cooldown.nextEligibleAt,
-        model,
-      },
-    };
-  }
-
-  // 2. Fetch oldest pending messages (capped at 15 per single batched Gemini call)
+  // 1. Check oldest pending messages first — empty queues return 200 immediately without hitting cooldown errors
   const pendingRes = await sb
     .from('whatsapp_inbox')
     .select('id, sender, group_name, message_text, received_at, attempts')
     .eq('status', 'Pending')
     .lt('attempts', WA_MAX_ATTEMPTS)
     .order('received_at', { ascending: true })
-    .limit(WA_MAX_BATCH_SIZE);
+    .limit(appSettings.maxBatchSize);
 
   if (pendingRes.error) {
     return {
@@ -327,6 +298,52 @@ export async function handleWhatsappProcessRequest(params: {
     };
   }
 
+  // 2. Check durable cooldown interval (when enabled in Settings).
+  // Return 200 (not 429) with `cooldownActive: true` so external schedulers like
+  // cron-job.org don't treat normal cooldown protection as a failed cron job.
+  if (appSettings.cooldownEnabled) {
+    const latestRes = await sb
+      .from('whatsapp_inbox')
+      .select('processed_at')
+      .not('processed_at', 'is', null)
+      .order('processed_at', { ascending: false })
+      .limit(1);
+
+    if (latestRes.error) {
+      return {
+        status: 502,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { error: 'Unable to check batch cooldown status.' },
+      };
+    }
+
+    const lastProcessedAt =
+      Array.isArray(latestRes.data) && latestRes.data[0]
+        ? ((latestRes.data[0] as { processed_at?: string | null }).processed_at ?? null)
+        : null;
+
+    const cooldown = evaluateBatchCooldown(lastProcessedAt, intervalMinutes);
+    if (!cooldown.allowed) {
+      return {
+        status: 200,
+        headers: {
+          'Cache-Control': 'no-store',
+          'Retry-After': String(cooldown.waitSeconds),
+        },
+        body: {
+          skipped: true,
+          cooldownActive: true,
+          reason: 'Cooldown active to preserve Gemini rate limits.',
+          processed: 0,
+          intervalMinutes,
+          waitSeconds: cooldown.waitSeconds,
+          nextEligibleAt: cooldown.nextEligibleAt,
+          model,
+        },
+      };
+    }
+  }
+
   // 3. Build FULL stored day context (sites + open blockers + curing timers +
   // today/yesterday daily summaries + ALL stored messages from last 36h)
   const todayISO = getLocalTodayISO();
@@ -349,13 +366,15 @@ export async function handleWhatsappProcessRequest(params: {
       .from('pm_daily_summaries')
       .select('log_date, general_log, ceo_simon_sync_notes, tomorrow_priorities')
       .in('log_date', [yesterdayISO, todayISO]),
-    sb
-      .from('whatsapp_inbox')
-      .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary')
-      .gte('received_at', historySinceISO)
-      .in('status', ['Processed', 'Applied', 'Pending'])
-      .order('received_at', { ascending: true })
-      .limit(WA_MAX_CONTEXT_HISTORY),
+    appSettings.useFullContextEnabled
+      ? sb
+          .from('whatsapp_inbox')
+          .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary')
+          .gte('received_at', historySinceISO)
+          .in('status', ['Processed', 'Applied', 'Pending'])
+          .order('received_at', { ascending: true })
+          .limit(WA_MAX_CONTEXT_HISTORY)
+      : Promise.resolve({ data: [], error: null }),
   ]);
 
   const sitesList = (sitesRes.data ?? []) as {
@@ -554,7 +573,7 @@ export async function handleWhatsappProcessRequest(params: {
 
     // Non-destructively save the rolling daily context summary & next-day priorities
     // inside pm_daily_summaries so hand-typed PM notes are always preserved.
-    if (dailyContext) {
+    if (dailyContext && appSettings.autoDailySummaryEnabled) {
       const generalBlockParts = [
         dailyContext.daySummary ? `Today Recap:\n${dailyContext.daySummary}` : '',
         dailyContext.watchOuts ? `Watch Outs:\n${dailyContext.watchOuts}` : '',

@@ -143,17 +143,26 @@ function cleanMagicTextField(value: unknown, maxLen: number): string {
  */
 export function validateWhatsappIngestPayload(
   raw: unknown,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  options: { filterNoise?: boolean } = {}
 ): { ok: true; data: ValidatedWhatsappIngest } | { ok: false; error: string; ignored?: boolean } {
+  const filterNoise = options.filterNoise !== false;
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Invalid JSON notification payload.' };
   }
   const body = raw as Record<string, unknown>;
-  const sender = cleanMagicTextField(body.sender, WA_MAX_SENDER_LEN);
-  const groupName = cleanMagicTextField(body.groupName, WA_MAX_GROUP_LEN);
+  const cleanField = (val: unknown, maxLen: number) =>
+    filterNoise
+      ? cleanMagicTextField(val, maxLen)
+      : typeof val === 'string'
+        ? val.trim().slice(0, maxLen)
+        : '';
 
-  const primaryText = cleanMagicTextField(body.text, WA_MAX_MESSAGE_TEXT_LEN);
-  const bigText = cleanMagicTextField(body.bigText, WA_MAX_MESSAGE_TEXT_LEN);
+  const sender = cleanField(body.sender, WA_MAX_SENDER_LEN);
+  const groupName = cleanField(body.groupName, WA_MAX_GROUP_LEN);
+
+  const primaryText = cleanField(body.text, WA_MAX_MESSAGE_TEXT_LEN);
+  const bigText = cleanField(body.bigText, WA_MAX_MESSAGE_TEXT_LEN);
   // Prefer bigText when available and richer than the collapsed single-line text
   const messageText =
     bigText && bigText.length >= primaryText.length ? bigText : primaryText;
@@ -164,7 +173,7 @@ export function validateWhatsappIngestPayload(
     '';
 
   if (!messageText) {
-    if (rawTextAttempt && UNEXPANDED_TOKEN_RE.test(rawTextAttempt)) {
+    if (filterNoise && rawTextAttempt && UNEXPANDED_TOKEN_RE.test(rawTextAttempt)) {
       return {
         ok: false,
         error:
@@ -177,8 +186,9 @@ export function validateWhatsappIngestPayload(
 
   // Skip Android grouped-notification placeholders that carry zero actionable content
   if (
-    /^\d+\s+new\s+messages?$/i.test(messageText) ||
-    /^checking for new messages/i.test(messageText)
+    filterNoise &&
+    (/^\d+\s+new\s+messages?$/i.test(messageText) ||
+      /^checking for new messages/i.test(messageText))
   ) {
     return { ok: false, error: 'Ignored grouped notification summary.', ignored: true };
   }

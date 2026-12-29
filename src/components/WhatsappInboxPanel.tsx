@@ -166,13 +166,14 @@ export function WhatsappInboxPanel({
         processed?: number;
         contextMessagesRead?: number;
         dailyContextUpdated?: boolean;
+        cooldownActive?: boolean;
         waitSeconds?: number;
         reason?: string;
         error?: string;
         model?: string;
       };
 
-      if (res.status === 429) {
+      if (res.status === 429 || data.cooldownActive) {
         const secs = data.waitSeconds ?? 60;
         const mins = Math.floor(secs / 60);
         const rem = secs % 60;

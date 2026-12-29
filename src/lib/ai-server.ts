@@ -452,8 +452,13 @@ export async function handleAiChatRequest(params: {
   headers: Record<string, string | string[] | undefined>;
   body: unknown;
   clientIp?: string;
+  settings?: {
+    chatRateLimitEnabled?: boolean;
+    chatRateLimitMax?: number;
+    model?: string;
+  };
 }): Promise<AiHandlerResult> {
-  const { headers, body, clientIp = 'unknown' } = params;
+  const { headers, body, clientIp = 'unknown', settings } = params;
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -477,8 +482,20 @@ export async function handleAiChatRequest(params: {
     };
   }
 
-  // 2. Rate limit per authenticated user ID or IP
-  const limit = checkRateLimit(auth.rateKey ?? `ip:${clientIp}`);
+  // 2. Rate limit per authenticated user ID or IP (configurable via Settings)
+  const rateLimitEnabled = settings?.chatRateLimitEnabled !== false;
+  const maxChatRequests =
+    typeof settings?.chatRateLimitMax === 'number' && Number.isFinite(settings.chatRateLimitMax)
+      ? Math.min(60, Math.max(5, Math.round(settings.chatRateLimitMax)))
+      : AI_RATE_LIMIT_MAX_REQUESTS;
+  const limit = rateLimitEnabled
+    ? checkRateLimit(
+        auth.rateKey ?? `ip:${clientIp}`,
+        Date.now(),
+        maxChatRequests,
+        AI_RATE_LIMIT_WINDOW_MS
+      )
+    : { allowed: true, remaining: maxChatRequests, retryAfterSec: 0 };
   const baseHeaders: Record<string, string> = {
     'Cache-Control': 'no-store',
     'X-Auth-Mode': auth.mode ?? 'unknown',
@@ -549,7 +566,7 @@ export async function handleAiChatRequest(params: {
     },
   });
 
-  const model = resolveCostEfficientModel(process.env.AI_MODEL);
+  const model = resolveCostEfficientModel(settings?.model || process.env.AI_MODEL);
   const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
 
   try {

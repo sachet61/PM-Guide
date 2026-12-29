@@ -3,6 +3,8 @@ import {
   handleAiChatRequest,
 } from '../../src/lib/ai-server.ts';
 
+import { loadServerAppSettings } from '../../src/lib/settings-server.ts';
+
 interface VercelLikeRequest {
   method?: string;
   headers: Record<string, string | string[] | undefined>;
@@ -39,10 +41,12 @@ export default async function handler(
   }
 
   const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+  const { settings } = await loadServerAppSettings();
   const result = await handleAiChatRequest({
     headers: req.headers,
     body: parsedBody,
     clientIp,
+    settings,
   });
 
   if (result.headers) {

@@ -7,6 +7,7 @@ import {
   ListChecks,
   LogOut,
   RefreshCw,
+  Settings,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AiHelperDrawer } from './components/AiHelperDrawer';
@@ -18,6 +19,7 @@ import { JcgSpecsDrawer } from './components/JcgSpecsDrawer';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RoutineTab } from './components/RoutineTab';
+import { SettingsDrawer } from './components/SettingsDrawer';
 import { SitesTab } from './components/SitesTab';
 import { SopTimersTab } from './components/SopTimersTab';
 import {
@@ -85,6 +87,7 @@ export default function App() {
   const [selectedSiteId, setSelectedSiteId] = useState<string>('site-kaushaltar');
   const [sopSubView, setSopSubView] = useState<'hold-points' | 'timers' | 'milestones'>('hold-points');
   const [specsOpen, setSpecsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [blockerModalOpen, setBlockerModalOpen] = useState(false);
   const [blockerDefaultSiteId, setBlockerDefaultSiteId] = useState<string | undefined>(
     undefined
@@ -831,6 +834,15 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="w-full min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Settings</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleSignOut}
             className="w-full min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
@@ -858,10 +870,19 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSpecsOpen(true)}
-              className="min-h-[40px] px-3.5 rounded-lg bg-[#0F172A] text-white text-xs sm:text-sm font-semibold hover:bg-slate-800 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#EA580C]"
+              className="min-h-[40px] px-3 sm:px-3.5 rounded-lg bg-[#0F172A] text-white text-xs sm:text-sm font-semibold hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#EA580C]"
             >
               <BookOpen className="w-4 h-4 text-[#FB923C]" aria-hidden="true" />
               <span>JCG Specs</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Open Settings"
+              title="Settings"
+              className="lg:hidden min-w-[40px] min-h-[40px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 inline-flex items-center justify-center shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#EA580C]"
+            >
+              <Settings className="w-4 h-4" aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -1021,6 +1042,13 @@ export default function App() {
 
       {/* Global JCG Specs Drawer */}
       <JcgSpecsDrawer open={specsOpen} onClose={() => setSpecsOpen(false)} />
+
+      {/* Global Settings Drawer */}
+      <SettingsDrawer
+        open={settingsOpen}
+        useSupabase={useSupabase}
+        onClose={() => setSettingsOpen(false)}
+      />
 
       {/* Reusable New Blocker Modal */}
       <BlockerModal

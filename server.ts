@@ -9,6 +9,10 @@ import {
   handleAiStatusRequest,
 } from './src/lib/ai-server.ts';
 import {
+  handleSettingsRequest,
+  loadServerAppSettings,
+} from './src/lib/settings-server.ts';
+import {
   handleWhatsappIngestRequest,
   handleWhatsappProcessRequest,
 } from './src/lib/whatsapp-server.ts';
@@ -36,7 +40,25 @@ async function startServer() {
 
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
     const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const { settings } = await loadServerAppSettings();
     const result = await handleAiChatRequest({
+      headers: req.headers,
+      body: req.body,
+      clientIp,
+      settings,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  const settingsHandler = async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleSettingsRequest({
+      method: req.method,
       headers: req.headers,
       body: req.body,
       clientIp,
@@ -47,7 +69,10 @@ async function startServer() {
       }
     }
     res.status(result.status).json(result.body);
-  });
+  };
+  app.get('/api/ai/settings', settingsHandler);
+  app.put('/api/ai/settings', settingsHandler);
+  app.post('/api/ai/settings', settingsHandler);
 
   app.post('/api/ai/whatsapp-ingest', async (req: Request, res: Response) => {
     const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
