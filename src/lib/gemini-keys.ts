@@ -14,8 +14,6 @@ const DEFAULT_TRANSIENT_COOLDOWN_MS = 15_000;
 const MIN_RETRY_BUDGET_MS = 2_500;
 const MAX_KEY_SLOTS_TRACKED = 128;
 
-// Randomize starting cursor on cold start so stateless serverless instances
-// distribute traffic across keys instead of always hitting slot #1 first.
 let rotationCursor = Math.floor(Math.random() * 10_000);
 const keyCooldownUntil = new Map<string, number>();
 
@@ -51,7 +49,6 @@ function extractTokensFromRaw(raw: string | undefined): string[] {
           .filter(Boolean);
       }
     } catch {
-      // Fall through to bracket-stripped delimiter parsing if user omitted strict JSON quotes
       const inner = trimmed.replace(/^\[|\]$/g, '');
       return inner
         .split(/[\s,;\n\r]+/)
@@ -66,13 +63,6 @@ function extractTokensFromRaw(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
-/**
- * Parses one or many Gemini API keys from GEMINI_API_KEY and optional GEMINI_API_KEYS.
- * Supports:
- * - Single key: "AIza..."
- * - Comma / newline separated: "AIzaKey1,AIzaKey2"
- * - JSON array: '["AIzaKey1","AIzaKey2"]'
- */
 export function parseGeminiApiKeys(
   primaryRaw = process.env.GEMINI_API_KEY,
   extraRaw = process.env.GEMINI_API_KEYS
@@ -135,7 +125,6 @@ export function getRotatedGeminiKeys(keys: string[], now = Date.now()): string[]
     }
   }
 
-  // If all keys are temporarily in cooldown, try the ones whose cooldown expires soonest.
   cooling.sort((a, b) => a.until - b.until);
   return [...healthy, ...cooling.map((item) => item.key)];
 }
@@ -236,7 +225,8 @@ async function runWithAbortTimeout<T>(
 
 export async function executeWithGeminiKeyFailover<T>(params: {
   keys: string[];
-  preorderedKeys?: string[];
+  dbActiveIndex?: number;
+  onWorkingIndexChange?: (newIndex: number) => Promise<void> | void;
   totalTimeoutMs: number;
   maxAttempts?: number;
   perAttemptTimeoutMs?: number;
@@ -254,7 +244,8 @@ export async function executeWithGeminiKeyFailover<T>(params: {
 }> {
   const {
     keys,
-    preorderedKeys,
+    dbActiveIndex,
+    onWorkingIndexChange,
     totalTimeoutMs,
     maxAttempts = keys.length,
     perAttemptTimeoutMs = Math.max(4_000, Math.floor(totalTimeoutMs / Math.max(1, keys.length))),
@@ -266,9 +257,13 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const ordered = preorderedKeys && preorderedKeys.length > 0
-    ? preorderedKeys
-    : getRotatedGeminiKeys(keys);
+  let baseOrdered = getRotatedGeminiKeys(keys);
+  if (typeof dbActiveIndex === 'number' && dbActiveIndex >= 0 && dbActiveIndex < keys.length) {
+    const workingKey = keys[dbActiveIndex];
+    baseOrdered = [workingKey, ...keys.filter((_, idx) => idx !== dbActiveIndex)];
+  }
+
+  const ordered = baseOrdered;
   const attempts = Math.max(1, Math.min(ordered.length, maxAttempts));
   const deadline = Date.now() + Math.max(3_000, totalTimeoutMs);
 
@@ -298,6 +293,15 @@ export async function executeWithGeminiKeyFailover<T>(params: {
           }),
         attemptTimeoutMs
       );
+
+      if (onWorkingIndexChange) {
+        try {
+          await onWorkingIndexChange(slot - 1);
+        } catch {
+          // ignore
+        }
+      }
+
       return {
         result,
         ai,

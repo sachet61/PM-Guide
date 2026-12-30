@@ -24,6 +24,10 @@ import {
   parseGeminiApiKeys,
   redactPotentialApiKeys,
 } from './gemini-keys.ts';
+import {
+  getWorkingAiKeyIndexFromDb,
+  saveWorkingAiKeyIndexToDb,
+} from './gemini-keys-db.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
 import {
@@ -790,7 +794,14 @@ export async function handleWhatsappProcessRequest(params: {
   );
 
   const batchTimeoutMs = Math.min(AI_SERVER_TIMEOUT_MS, WA_BATCH_TIMEOUT_MS);
+  const dbIndex = await getWorkingAiKeyIndexFromDb(sb, apiKeys.length);
   const orderedKeys = getRotatedGeminiKeys(apiKeys);
+  if (dbIndex > 0 && dbIndex < apiKeys.length) {
+    const working = apiKeys[dbIndex];
+    const filtered = orderedKeys.filter((k) => k !== working);
+    orderedKeys.length = 0;
+    orderedKeys.push(working, ...filtered);
+  }
   const ragAi: GoogleGenAI = createGeminiClient(orderedKeys[0], batchTimeoutMs);
 
   // Phase 3 Hybrid RAG: pull relevant multi-week matches not already in 36h stored history
@@ -839,7 +850,8 @@ export async function handleWhatsappProcessRequest(params: {
   try {
     const { result: interaction, ai: winningAi } = await executeWithGeminiKeyFailover({
       keys: apiKeys,
-      preorderedKeys: orderedKeys,
+      dbActiveIndex: dbIndex,
+      onWorkingIndexChange: (newIdx) => saveWorkingAiKeyIndexToDb(sb, newIdx, apiKeys.length),
       totalTimeoutMs: batchTimeoutMs,
       maxAttempts: apiKeys.length,
       run: (ai, signal) =>

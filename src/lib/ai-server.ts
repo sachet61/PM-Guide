@@ -16,11 +16,25 @@ import {
   getRotatedGeminiKeys,
   parseGeminiApiKeys,
 } from './gemini-keys.ts';
+import {
+  getWorkingAiKeyIndexFromDb,
+  saveWorkingAiKeyIndexToDb,
+} from './gemini-keys-db.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   formatRagHitsForPrompt,
   retrieveRelevantPmContext,
 } from './rag-server.ts';
+
+function createServiceSupabaseClient(): SupabaseClient | null {
+  const supaCfg = getSupabaseServerConfig();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!supaCfg || !serviceKey) return null;
+  return createClient(supaCfg.url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
 import {
   getGenerationConfigForModel,
   resolveCostEfficientModel,
@@ -570,8 +584,17 @@ export async function handleAiChatRequest(params: {
     3
   );
 
-  // Pick rotated key order for this request so RAG embedding + AI interaction rotate evenly
+  // Load database-tracked working AI key index for zero-latency routing to known working key
+  const sbChat = createServiceSupabaseClient?.() ?? null;
+  const dbIndex = await getWorkingAiKeyIndexFromDb(sbChat, apiKeys.length);
   const orderedKeys = getRotatedGeminiKeys(apiKeys);
+  if (dbIndex > 0 && dbIndex < apiKeys.length) {
+    const working = apiKeys[dbIndex];
+    const filtered = orderedKeys.filter((k) => k !== working);
+    orderedKeys.length = 0;
+    orderedKeys.push(working, ...filtered);
+  }
+
   const ragAi: GoogleGenAI = createGeminiClient(orderedKeys[0], AI_SERVER_TIMEOUT_MS);
 
   // Phase 3 Hybrid RAG: retrieve relevant past WhatsApp/summary/blocker/SOP chunks
@@ -602,7 +625,8 @@ export async function handleAiChatRequest(params: {
   try {
     const { result: interaction } = await executeWithGeminiKeyFailover({
       keys: apiKeys,
-      preorderedKeys: orderedKeys,
+      dbActiveIndex: dbIndex,
+      onWorkingIndexChange: (newIdx) => saveWorkingAiKeyIndexToDb(sbChat, newIdx, apiKeys.length),
       totalTimeoutMs: AI_SERVER_TIMEOUT_MS,
       maxAttempts: apiKeys.length,
       run: (ai, signal) =>
