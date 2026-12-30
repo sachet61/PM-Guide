@@ -1,4 +1,4 @@
-import { CheckCircle2, FileText, Search } from 'lucide-react';
+import { CheckCircle2, FileText, Loader2, Search, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { countSiteChecks, formatDateShort } from '../lib/domain-utils';
 import type {
@@ -13,6 +13,9 @@ interface HistoryTabProps {
   dailySummaries: PmDailySummary[];
   siteLogs: PmSiteLog[];
   holdPoints: SiteHoldPoint[];
+  onDeleteDailySummary?: (logDate: string) => Promise<void>;
+  onDeleteSiteLog?: (logDate: string, siteId: string) => Promise<void>;
+  onDeleteHoldPoint?: (id: string) => Promise<void>;
 }
 
 interface TimelineEntry {
@@ -24,6 +27,7 @@ interface TimelineEntry {
   body: string;
   extra?: string;
   siteId?: string;
+  holdPointId?: string;
 }
 
 export function HistoryTab({
@@ -31,10 +35,15 @@ export function HistoryTab({
   dailySummaries,
   siteLogs,
   holdPoints,
+  onDeleteDailySummary,
+  onDeleteSiteLog,
+  onDeleteHoldPoint,
 }: HistoryTabProps) {
   const [search, setSearch] = useState('');
   const [siteFilter, setSiteFilter] = useState('All');
   const [dateFilter, setDateFilter] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const siteMap = useMemo(() => new Map(sites.map((s) => [s.id, s])), [sites]);
 
@@ -97,6 +106,7 @@ export function HistoryTab({
         date: dateISO,
         kind: 'hold-point',
         siteId: hp.site_id,
+        holdPointId: hp.id,
         title: `${site?.name ?? 'Site'} — ${hp.hp_code} (${hp.floor_or_stage})`,
         subtitle: `${hp.status}${hp.photos_verified ? ' · Photos verified' : ''}`,
         body: hp.pm_notes.trim() || 'Approved without additional notes.',
@@ -132,6 +142,29 @@ export function HistoryTab({
     }
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [filtered]);
+
+  const canDeleteEntry = (item: TimelineEntry) => {
+    if (item.kind === 'summary') return Boolean(onDeleteDailySummary);
+    if (item.kind === 'site-log') return Boolean(onDeleteSiteLog && item.siteId);
+    return Boolean(onDeleteHoldPoint && item.holdPointId);
+  };
+
+  const handleConfirmDelete = async (item: TimelineEntry) => {
+    if (deletingId) return;
+    setDeletingId(item.id);
+    try {
+      if (item.kind === 'summary' && onDeleteDailySummary) {
+        await onDeleteDailySummary(item.date);
+      } else if (item.kind === 'site-log' && onDeleteSiteLog && item.siteId) {
+        await onDeleteSiteLog(item.date, item.siteId);
+      } else if (item.kind === 'hold-point' && onDeleteHoldPoint && item.holdPointId) {
+        await onDeleteHoldPoint(item.holdPointId);
+      }
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -226,37 +259,81 @@ export function HistoryTab({
                 {formatDateShort(dateISO)}
               </h3>
               <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100 overflow-hidden">
-                {items.map((item) => (
-                  <article key={item.id} className="p-4 sm:p-5 space-y-1.5">
-                    <div className="flex items-start gap-2.5">
-                      {item.kind === 'hold-point' ? (
-                        <CheckCircle2
-                          className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <FileText
-                          className="w-4 h-4 text-[#C2410C] shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <h4 className="text-sm font-bold text-slate-900">{item.title}</h4>
-                        <p className="text-xs text-slate-500">{item.subtitle}</p>
-                        {item.body && (
-                          <p className="mt-2 text-sm text-slate-800 whitespace-pre-line leading-relaxed">
-                            {item.body}
-                          </p>
-                        )}
-                        {item.extra && (
-                          <p className="mt-1.5 text-xs text-slate-700 font-medium">
-                            {item.extra}
-                          </p>
+                {items.map((item) => {
+                  const isConfirming = confirmDeleteId === item.id;
+                  const isDeleting = deletingId === item.id;
+                  return (
+                    <article key={item.id} className="p-4 sm:p-5 space-y-1.5">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          {item.kind === 'hold-point' ? (
+                            <CheckCircle2
+                              className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <FileText
+                              className="w-4 h-4 text-[#C2410C] shrink-0 mt-0.5"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <h4 className="text-sm font-bold text-slate-900">{item.title}</h4>
+                            <p className="text-xs text-slate-500">{item.subtitle}</p>
+                            {item.body && (
+                              <p className="mt-2 text-sm text-slate-800 whitespace-pre-line leading-relaxed break-words">
+                                {item.body}
+                              </p>
+                            )}
+                            {item.extra && (
+                              <p className="mt-1.5 text-xs text-slate-700 font-medium break-words">
+                                {item.extra}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {canDeleteEntry(item) && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isConfirming ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => void handleConfirmDelete(item)}
+                                  className="min-h-[34px] px-2.5 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  {isDeleting && (
+                                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                  )}
+                                  <span>Delete</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(item.id)}
+                                aria-label={`Delete ${item.title} on ${formatDateShort(item.date)}`}
+                                title="Delete entry"
+                                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
-                    </div>
-                  </article>
-                ))}
+                    </article>
+                  );
+                })}
               </div>
             </section>
           ))}

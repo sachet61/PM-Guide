@@ -6,6 +6,35 @@
 export const WA_CONTEXT_START = '--- WhatsApp Daily Context ---';
 export const WA_CONTEXT_END = '--- End WhatsApp Context ---';
 
+/**
+ * Formats an ISO timestamp or Date as YYYY-MM-DD in the given IANA timezone
+ * (defaults to Nepal Time Asia/Kathmandu). Returns '' if input cannot be parsed.
+ */
+export function formatDateInTimeZone(
+  isoOrDate: string | Date,
+  timeZone = 'Asia/Kathmandu'
+): string {
+  const dt = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(dt);
+  } catch {
+    return dt.toISOString().slice(0, 10);
+  }
+}
+
+export function shiftIsoDate(dateISO: string, deltaDays: number): string {
+  const parts = dateISO.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return dateISO;
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
 export function extractManagedContextBlock(rawText: string | null | undefined): string {
   if (!rawText) return '';
   const startIdx = rawText.indexOf(WA_CONTEXT_START);

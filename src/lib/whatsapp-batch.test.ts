@@ -5,8 +5,11 @@ import { selectRelevantSkills } from './jcg-skills.ts';
 import {
   computeWhatsappDedupeKey,
   evaluateBatchCooldown,
+  extractNewWhatsappLines,
+  formatDateInTimeZone,
   getGenerationConfigForModel,
   isRecentDuplicateWhatsappMessage,
+  isWhatsappPlaceholderNoise,
   resolveBatchIntervalMinutes,
   resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
@@ -516,4 +519,60 @@ test('all 5 free Gemini models resolve safely with model-appropriate thinking_le
   assert.equal(selectNextBatchRows(rows, 30, 'gemini-flash-lite-latest').length, WA_MAX_FAST_CHUNK_LITE);
   assert.equal(selectNextBatchRows(rows, 30, 'gemini-flash-latest').length, WA_MAX_FAST_CHUNK_HELIUM);
   assert.equal(selectNextBatchRows(rows, 30, 'gemini-4-hydrogen').length, WA_MAX_FAST_CHUNK_HELIUM);
+});
+
+test('extractNewWhatsappLines strips stacked seen lines + WhatsApp media noise and anchors Nepal date', () => {
+  const now = Date.parse('2026-12-30T01:00:00.000Z');
+  const recent = [
+    {
+      sender: 'Prabin R.',
+      group_name: 'Makalbari',
+      message_text: [
+        '@Prabin Raut Jadan makalbariko flex aako cha lera gayera haal hai voli dekhiney thauma',
+        'Brick ko lagi slab bata rebar nikaleko xa sir yesmai support dinu parxa',
+        'Nilopulko groupma , sabai pillar jute sacks ley chopera , bora ni bijeko pillar ni bijeko pathau hai groupma .',
+        'Likewise in kapan group, very deep curing for columns and foundations',
+      ].join('\n'),
+      received_at: '2026-12-29T13:00:00.000Z',
+    },
+  ];
+
+  const stackedWithNoise = [
+    '@Prabin Raut Jadan makalbariko flex aako cha lera gayera haal hai voli dekhiney thauma',
+    '📷 Sent a photo',
+    'Sample',
+    'Brick ko lagi slab bata rebar nikaleko xa sir yesmai support dinu parxa',
+    'Nilopulko groupma , sabai pillar jute sacks ley chopera , bora ni bijeko pillar ni bijeko pathau hai groupma .',
+    'Likewise in kapan group, very deep curing for columns and foundations',
+    'Okay sir',
+  ].join('\n');
+
+  const res = extractNewWhatsappLines(
+    stackedWithNoise,
+    recent,
+    'Prabin R.',
+    'Makalbari',
+    36 * 60 * 60_000,
+    now
+  );
+  assert.equal(res.keptText, 'Okay sir');
+  assert.equal(res.strippedCount, 6);
+
+  const onlyNoiseAndOld = extractNewWhatsappLines(
+    '📷 Sent a photo\nSample\nBrick ko lagi slab bata rebar nikaleko xa sir yesmai support dinu parxa',
+    recent,
+    'Prabin R.',
+    'Makalbari',
+    36 * 60 * 60_000,
+    now
+  );
+  assert.equal(onlyNoiseAndOld.keptText, '');
+
+  assert.equal(isWhatsappPlaceholderNoise('📷 Sent a photo'), true);
+  assert.equal(isWhatsappPlaceholderNoise('Sample'), true);
+  assert.equal(isWhatsappPlaceholderNoise('Slab dhalan ready at 8 AM'), false);
+
+  // UTC 20:15 on Dec 29 = 02:00 AM on Dec 30 in Nepal Time (UTC+5:45)
+  assert.equal(formatDateInTimeZone('2026-12-29T20:15:00.000Z', 'Asia/Kathmandu'), '2026-12-30');
+  assert.equal(formatDateInTimeZone('2026-12-29T12:00:00.000Z', 'Asia/Kathmandu'), '2026-12-29');
 });

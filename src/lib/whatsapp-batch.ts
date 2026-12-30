@@ -5,7 +5,8 @@ import {
   type AiChatAction,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
-import { formatSelfWhatsappSender } from './whatsapp-context.ts';
+import { formatDateInTimeZone, formatSelfWhatsappSender } from './whatsapp-context.ts';
+export { formatDateInTimeZone };
 
 export const WA_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 export const WA_ALLOWED_MODELS = new Set<string>([
@@ -611,17 +612,103 @@ export function normalizeWhatsappChatKey(
     .toLowerCase();
 }
 
+function normalizeSingleWhatsappLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^[^:\n]{1,40}:\s+/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
 function normalizeWhatsappLines(text: string): string[] {
   return text
     .split(/\r?\n/)
-    .map((line) =>
-      line
-        .trim()
-        .replace(/^[^:\n]{1,40}:\s+/, '')
-        .replace(/\s+/g, ' ')
-        .toLowerCase()
-    )
+    .map(normalizeSingleWhatsappLine)
     .filter(Boolean);
+}
+
+const WA_PLACEHOLDER_NOISE_RE =
+  /^(?:(?:[\p{Emoji_Presentation}\p{Extended_Pictographic}\uFE0F\u200D]+\s*)+)?(?:sent\s+a\s+(?:photo|image|video|gif|sticker|document|audio|voice\s+message|contact|location)\.?|(?:photo|image|video|gif|sticker|document|audio|voice\s+message|sample)\.?|\d+\s+new\s+messages?|checking for new messages.*)$/iu;
+
+export function isWhatsappPlaceholderNoise(line: string): boolean {
+  const cleaned = line
+    .trim()
+    .replace(/^[^:\n]{1,40}:\s+/, '')
+    .replace(/\s+/g, ' ');
+  if (!cleaned) return true;
+  return WA_PLACEHOLDER_NOISE_RE.test(cleaned);
+}
+
+/**
+ * Strips lines already seen in recent (24-36h) notifications plus Android WhatsApp
+ * placeholder noise ("Sent a photo", "Sample", etc.) from stacked `[not_text_lines]`
+ * banners so yesterday's conversations never re-enter today's AI queue alongside a
+ * new "Okay sir" reply.
+ */
+export function extractNewWhatsappLines(
+  messageText: string,
+  recentRows: {
+    sender: string;
+    group_name: string;
+    message_text: string;
+    received_at: string;
+  }[],
+  sender: string,
+  groupName: string,
+  windowMs = 36 * 60 * 60_000,
+  nowMs = Date.now()
+): { keptText: string; strippedCount: number } {
+  const rawLines = messageText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (rawLines.length === 0) {
+    return { keptText: '', strippedCount: 0 };
+  }
+
+  const targetChat = normalizeWhatsappChatKey(sender, groupName);
+  const sameChatSeen = new Set<string>();
+  const crossChatLongSeen = new Set<string>();
+
+  for (const row of recentRows) {
+    const rowMs = Date.parse(row.received_at);
+    if (!Number.isNaN(rowMs) && nowMs - rowMs > windowMs) continue;
+    const rowChat = normalizeWhatsappChatKey(row.sender, row.group_name);
+    const sameChat = !targetChat || !rowChat || rowChat === targetChat;
+
+    for (const norm of normalizeWhatsappLines(row.message_text)) {
+      if (sameChat) {
+        sameChatSeen.add(norm);
+      } else if (norm.length >= 25) {
+        crossChatLongSeen.add(norm);
+      }
+    }
+  }
+
+  const kept: string[] = [];
+  let strippedCount = 0;
+
+  for (const rawLine of rawLines) {
+    if (isWhatsappPlaceholderNoise(rawLine)) {
+      strippedCount++;
+      continue;
+    }
+    const norm = normalizeSingleWhatsappLine(rawLine);
+    if (!norm) {
+      strippedCount++;
+      continue;
+    }
+    if (sameChatSeen.has(norm) || (norm.length >= 25 && crossChatLongSeen.has(norm))) {
+      strippedCount++;
+      continue;
+    }
+    kept.push(rawLine);
+  }
+
+  return {
+    keptText: kept.join('\n').slice(0, WA_MAX_MESSAGE_TEXT_LEN),
+    strippedCount,
+  };
 }
 
 /**

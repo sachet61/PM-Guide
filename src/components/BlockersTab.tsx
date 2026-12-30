@@ -1,4 +1,4 @@
-import { Plus, Trash2 } from 'lucide-react';
+import { Loader2, Plus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { formatDateShort } from '../lib/domain-utils';
 import { BLOCKER_CATEGORIES } from '../lib/jcg-standards';
@@ -15,6 +15,7 @@ interface BlockersTabProps {
   onOpenNewBlocker: () => void;
   onUpdateStatus: (id: string, status: BlockerStatus) => Promise<void>;
   onDeleteBlocker: (id: string) => Promise<void>;
+  onClearResolved?: () => Promise<void>;
 }
 
 export function BlockersTab({
@@ -23,10 +24,15 @@ export function BlockersTab({
   onOpenNewBlocker,
   onUpdateStatus,
   onDeleteBlocker,
+  onClearResolved,
 }: BlockersTabProps) {
   const [siteFilter, setSiteFilter] = useState<string>('All');
   const [categoryFilter, setCategoryFilter] = useState<'All' | BlockerCategory>('All');
   const [statusFilter, setStatusFilter] = useState<'All' | BlockerStatus>('Open');
+  const [confirmClearResolved, setConfirmClearResolved] = useState(false);
+  const [clearingResolved, setClearingResolved] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const siteMap = useMemo(() => new Map(sites.map((s) => [s.id, s])), [sites]);
 
@@ -47,6 +53,28 @@ export function BlockersTab({
   const inProgressCount = blockers.filter((b) => b.status === 'In Progress').length;
   const resolvedCount = blockers.filter((b) => b.status === 'Resolved').length;
 
+  const handleClearResolvedClick = async () => {
+    if (!onClearResolved || clearingResolved) return;
+    setClearingResolved(true);
+    try {
+      await onClearResolved();
+      setConfirmClearResolved(false);
+    } finally {
+      setClearingResolved(false);
+    }
+  };
+
+  const handleDeleteClick = async (id: string) => {
+    if (deletingId) return;
+    setDeletingId(id);
+    try {
+      await onDeleteBlocker(id);
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header & Filters */}
@@ -58,14 +86,50 @@ export function BlockersTab({
               {openCount} Open · {inProgressCount} In Progress · {resolvedCount} Resolved — carries forward until closed
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenNewBlocker}
-            className="min-h-[44px] px-4 rounded-lg bg-[#EA580C] text-white text-sm font-semibold hover:bg-[#C2410C] transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>New Blocker</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onClearResolved && resolvedCount > 0 && (
+              confirmClearResolved ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={clearingResolved}
+                    onClick={() => void handleClearResolvedClick()}
+                    className="min-h-[40px] px-3 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {clearingResolved && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    )}
+                    <span>Confirm Clear ({resolvedCount})</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingResolved}
+                    onClick={() => setConfirmClearResolved(false)}
+                    className="min-h-[40px] px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearResolved(true)}
+                  className="min-h-[44px] px-3.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-red-50 hover:text-red-700 hover:border-red-200 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Clear Resolved ({resolvedCount})</span>
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              onClick={onOpenNewBlocker}
+              className="min-h-[44px] px-4 rounded-lg bg-[#EA580C] text-white text-sm font-semibold hover:bg-[#C2410C] transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>New Blocker</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -140,6 +204,9 @@ export function BlockersTab({
         <div className="space-y-3">
           {filtered.map((blk) => {
             const site = siteMap.get(blk.site_id);
+            const loggedDate = blk.created_at ? blk.created_at.slice(0, 10) : '';
+            const isConfirming = confirmDeleteId === blk.id;
+            const isDeleting = deletingId === blk.id;
             return (
               <article
                 key={blk.id}
@@ -180,7 +247,7 @@ export function BlockersTab({
                   >
                     {blk.title}
                   </h3>
-                  <p className="text-xs font-medium text-slate-500">
+                  <p className="text-xs font-medium text-slate-500 tabular-nums">
                     Status:{' '}
                     <span
                       className={
@@ -193,8 +260,13 @@ export function BlockersTab({
                     >
                       {blk.status}
                     </span>
+                    {loggedDate && (
+                      <span className="ml-2">
+                        · Logged {formatDateShort(loggedDate)}
+                      </span>
+                    )}
                     {blk.resolved_at && (
-                      <span className="ml-2 tabular-nums">
+                      <span className="ml-2">
                         · Closed {formatDateShort(blk.resolved_at.slice(0, 10))}
                       </span>
                     )}
@@ -228,14 +300,38 @@ export function BlockersTab({
                       Reopen
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => onDeleteBlocker(blk.id)}
-                    aria-label={`Delete blocker ${blk.title}`}
-                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" aria-hidden="true" />
-                  </button>
+                  {isConfirming ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => void handleDeleteClick(blk.id)}
+                        className="min-h-[40px] px-3 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {isDeleting && (
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        )}
+                        <span>Delete</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="min-h-[40px] px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(blk.id)}
+                      aria-label={`Delete blocker ${blk.title}`}
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
               </article>
             );

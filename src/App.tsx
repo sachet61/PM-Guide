@@ -25,7 +25,12 @@ import { SopTimersTab } from './components/SopTimersTab';
 import {
   createSeedWorkspace,
   deleteBlocker,
+  deleteCompletedCuringTimers,
   deleteCuringTimer,
+  deleteDailySummary,
+  deleteHoldPoint,
+  deleteResolvedBlockers,
+  deleteSiteLog,
   fetchWorkspace,
   insertBlocker,
   insertCuringTimer,
@@ -184,11 +189,12 @@ export default function App() {
   const handleToggleRoutine = async (
     blockName: string,
     itemKey: string,
-    completed: boolean
+    completed: boolean,
+    targetDate = logDate
   ) => {
     const optimistic = {
-      id: `${logDate}-${itemKey}`,
-      log_date: logDate,
+      id: `${targetDate}-${itemKey}`,
+      log_date: targetDate,
       block_name: blockName,
       item_key: itemKey,
       completed,
@@ -213,7 +219,7 @@ export default function App() {
 
     // Sync any existing site-scoped records for this date + itemKey so Routine and Sites stay aligned
     const matchingScoped = prevChecks.filter(
-      (c) => c.log_date === logDate && isSiteRoutineKeyForItem(c.item_key, itemKey)
+      (c) => c.log_date === targetDate && isSiteRoutineKeyForItem(c.item_key, itemKey)
     );
     const optimisticEntries = [
       optimistic,
@@ -232,14 +238,14 @@ export default function App() {
       try {
         const savedList = await Promise.all([
           upsertRoutineCheck(true, {
-            log_date: logDate,
+            log_date: targetDate,
             block_name: blockName,
             item_key: itemKey,
             completed,
           }),
           ...matchingScoped.map((c) =>
             upsertRoutineCheck(true, {
-              log_date: logDate,
+              log_date: targetDate,
               block_name: c.block_name,
               item_key: c.item_key,
               completed,
@@ -257,14 +263,14 @@ export default function App() {
     } else {
       const savedList = await Promise.all([
         upsertRoutineCheck(false, {
-          log_date: logDate,
+          log_date: targetDate,
           block_name: blockName,
           item_key: itemKey,
           completed,
         }),
         ...matchingScoped.map((c) =>
           upsertRoutineCheck(false, {
-            log_date: logDate,
+            log_date: targetDate,
             block_name: c.block_name,
             item_key: c.item_key,
             completed,
@@ -512,6 +518,48 @@ export default function App() {
     else commitLocal(updater);
   };
 
+  const handleClearResolvedBlockers = async () => {
+    await deleteResolvedBlockers(useSupabase);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      blockers: prev.blockers.filter((b) => b.status !== 'Resolved'),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleDeleteDailySummary = async (targetDate: string) => {
+    await deleteDailySummary(useSupabase, targetDate);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      dailySummaries: prev.dailySummaries.filter((s) => s.log_date !== targetDate),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleDeleteSiteLog = async (targetDate: string, siteId: string) => {
+    await deleteSiteLog(useSupabase, targetDate, siteId);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      siteLogs: prev.siteLogs.filter(
+        (l) => !(l.log_date === targetDate && l.site_id === siteId)
+      ),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleDeleteHoldPoint = async (id: string) => {
+    await deleteHoldPoint(useSupabase, id);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      holdPoints: prev.holdPoints.filter((h) => h.id !== id),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
   const handleSaveHoldPoint = async (
     record: Omit<SiteHoldPoint, 'id' | 'updated_at'>
   ) => {
@@ -566,6 +614,18 @@ export default function App() {
     else commitLocal(updater);
   };
 
+  const handleClearCompletedCuringTimers = async (siteId?: string) => {
+    await deleteCompletedCuringTimers(useSupabase, siteId);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      curingTimers: prev.curingTimers.filter(
+        (t) => !(t.completed && (!siteId || t.site_id === siteId))
+      ),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
   const handleSaveMilestone = async (record: Omit<SiteMilestone, 'id'>) => {
     const saved = await upsertMilestone(useSupabase, record);
     const updater = (prev: WorkspaceData) => {
@@ -583,8 +643,14 @@ export default function App() {
     else commitLocal(updater);
   };
 
-  const handleApplyAiActions = async (actions: AiChatAction[]) => {
-    const existingSummary = workspace.dailySummaries.find((s) => s.log_date === logDate);
+  const handleApplyAiActions = async (
+    actions: AiChatAction[],
+    options?: { targetDate?: string }
+  ) => {
+    const effectiveDate = options?.targetDate || logDate;
+    const existingSummary = workspace.dailySummaries.find(
+      (s) => s.log_date === effectiveDate
+    );
     let summaryChanged = false;
     const summaryDraft = {
       general_log: existingSummary?.general_log ?? '',
@@ -601,10 +667,10 @@ export default function App() {
       const existingDraft = sitePatchMap.get(siteId);
       if (existingDraft) return existingDraft;
       const existingLog = workspace.siteLogs.find(
-        (l) => l.log_date === logDate && l.site_id === siteId
+        (l) => l.log_date === effectiveDate && l.site_id === siteId
       );
       const draft: Omit<PmSiteLog, 'id' | 'updated_at'> = {
-        log_date: logDate,
+        log_date: effectiveDate,
         site_id: siteId,
         focus_tag: existingLog?.focus_tag ?? 'Normal',
         morning_ok: existingLog?.morning_ok ?? false,
@@ -691,7 +757,7 @@ export default function App() {
         action.elementType &&
         action.elementLabel
       ) {
-        const castDate = action.castDate || logDate;
+        const castDate = action.castDate || effectiveDate;
         if (
           !isDuplicateCuringTimerAction(
             {
@@ -728,7 +794,7 @@ export default function App() {
 
     // Apply all routine check updates in sequence through the shared sync handler
     for (const rc of routineChanges) {
-      await handleToggleRoutine(rc.blockName, rc.itemKey, rc.completed);
+      await handleToggleRoutine(rc.blockName, rc.itemKey, rc.completed, effectiveDate);
     }
 
     // Persist merged site logs cleanly
@@ -754,7 +820,7 @@ export default function App() {
     }
 
     if (summaryChanged) {
-      await handleSaveSummary(logDate, summaryDraft);
+      await handleSaveSummary(effectiveDate, summaryDraft);
     }
 
     for (const b of newBlockers) {
@@ -1016,6 +1082,9 @@ export default function App() {
                   onAddCuringTimer={handleAddCuringTimer}
                   onToggleCuringTimerCompleted={handleToggleCuringTimerCompleted}
                   onDeleteCuringTimer={handleDeleteCuringTimer}
+                  onClearCompletedTimers={() =>
+                    handleClearCompletedCuringTimers(selectedSiteId)
+                  }
                   onSaveMilestone={handleSaveMilestone}
                 />
               )}
@@ -1030,6 +1099,7 @@ export default function App() {
                   }}
                   onUpdateStatus={handleUpdateBlockerStatus}
                   onDeleteBlocker={handleDeleteBlocker}
+                  onClearResolved={handleClearResolvedBlockers}
                 />
               )}
 
@@ -1039,6 +1109,9 @@ export default function App() {
                   dailySummaries={workspace.dailySummaries}
                   siteLogs={workspace.siteLogs}
                   holdPoints={workspace.holdPoints}
+                  onDeleteDailySummary={handleDeleteDailySummary}
+                  onDeleteSiteLog={handleDeleteSiteLog}
+                  onDeleteHoldPoint={handleDeleteHoldPoint}
                 />
               )}
             </>

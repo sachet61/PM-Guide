@@ -199,6 +199,12 @@ export function isDuplicateBlockerAction(
   });
 }
 
+function parseIsoDayMs(dateISO: string): number | null {
+  if (!ISO_DATE_RE.test(dateISO)) return null;
+  const [y, m, d] = dateISO.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
 export function isDuplicateCuringTimerAction(
   candidate: { siteId: string; elementType: string; elementLabel: string; castDate: string },
   existingTimers: {
@@ -207,15 +213,55 @@ export function isDuplicateCuringTimerAction(
     element_label: string;
     cast_or_start_date: string;
     completed: boolean;
-  }[]
+  }[],
+  dayTolerance = 3
 ): boolean {
   const normLabel = normalizeComparableText(candidate.elementLabel);
+  const candidateMs = parseIsoDayMs(candidate.castDate);
+
   return existingTimers.some((t) => {
     if (t.completed || t.site_id !== candidate.siteId) return false;
     if (t.element_type !== candidate.elementType) return false;
-    if (t.cast_or_start_date !== candidate.castDate) return false;
+
+    const existingMs = parseIsoDayMs(t.cast_or_start_date);
+    if (candidateMs !== null && existingMs !== null) {
+      const diffDays = Math.abs(Math.round((candidateMs - existingMs) / 86_400_000));
+      if (diffDays > dayTolerance) return false;
+    } else if (t.cast_or_start_date !== candidate.castDate) {
+      return false;
+    }
+
     return normalizeComparableText(t.element_label) === normLabel || !normLabel;
   });
+}
+
+/**
+ * Checks whether a candidate site note already exists in recent (today or yesterday)
+ * pm_site_logs for that site so AI/WA batching does not repeat yesterday's update.
+ */
+export function isNoteAlreadyInLogs(
+  siteId: string,
+  candidateText: string,
+  recentLogs: {
+    site_id: string;
+    pm_log_note?: string | null;
+    audit_or_transfer_note?: string | null;
+  }[]
+): boolean {
+  const cleanAdd = candidateText.trim();
+  if (!cleanAdd) return true;
+  for (const log of recentLogs) {
+    if (log.site_id !== siteId) continue;
+    const combined = `${log.pm_log_note ?? ''}\n${log.audit_or_transfer_note ?? ''}`;
+    const lines = combined
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.some((line) => isNearDuplicateLine(line, cleanAdd))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

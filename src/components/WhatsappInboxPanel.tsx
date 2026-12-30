@@ -20,15 +20,19 @@ import {
 } from '../lib/ai-actions';
 import {
   DEFAULT_APP_SETTINGS,
+  SETTINGS_DEDUPE_KEY,
   SETTINGS_LOCAL_KEY,
   sanitizeAppSettings,
   type AppSettings,
 } from '../lib/app-settings';
+import { formatDateShort } from '../lib/domain-utils';
 import { supabase } from '../lib/supabase';
 import {
   extractManagedContextBlock,
+  formatDateInTimeZone,
   isSelfWhatsappSender,
   matchWhatsappContact,
+  shiftIsoDate,
   stripSelfWhatsappPrefix,
 } from '../lib/whatsapp-context';
 import type { WhatsappInboxItem, WorkspaceData } from '../types/database';
@@ -37,7 +41,10 @@ interface WhatsappInboxPanelProps {
   logDate: string;
   useSupabase: boolean;
   workspace: WorkspaceData;
-  onApplyActions: (actions: AiChatAction[]) => Promise<void>;
+  onApplyActions: (
+    actions: AiChatAction[],
+    options?: { targetDate?: string }
+  ) => Promise<void>;
   onPendingCountChange?: (count: number) => void;
 }
 
@@ -91,6 +98,9 @@ export function WhatsappInboxPanel({
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [loadingArchived, setLoadingArchived] = useState(false);
   const [archivedItems, setArchivedItems] = useState<WhatsappInboxItem[]>([]);
+  const [confirmClearArchived, setConfirmClearArchived] = useState(false);
+  const [clearingArchived, setClearingArchived] = useState(false);
+  const [targetDateOverrides, setTargetDateOverrides] = useState<Record<string, string>>({});
   const [ragStatus, setRagStatus] = useState<{
     checked: boolean;
     schemaReady: boolean;
@@ -217,8 +227,9 @@ export function WhatsappInboxPanel({
         .from('whatsapp_inbox')
         .select('*')
         .eq('status', 'Applied')
+        .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
         .order('processed_at', { ascending: false })
-        .limit(20);
+        .limit(30);
       if (error) throw new Error(error.message);
       setArchivedItems((data ?? []) as WhatsappInboxItem[]);
     } catch (err) {
@@ -467,14 +478,15 @@ export function WhatsappInboxPanel({
 
   const handleApplyInboxItem = async (
     item: WhatsappInboxItem,
-    actions: AiChatAction[]
+    actions: AiChatAction[],
+    targetDate: string
   ) => {
     if (!supabase || busyId) return;
     setBusyId(item.id);
     setErrorMessage(null);
     try {
       if (actions.length > 0) {
-        await onApplyActions(actions);
+        await onApplyActions(actions, { targetDate });
       }
       const { error } = await supabase
         .from('whatsapp_inbox')
@@ -516,6 +528,50 @@ export function WhatsappInboxPanel({
       );
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleDeleteArchivedItem = async (itemId: string) => {
+    if (!supabase || busyId) return;
+    setBusyId(itemId);
+    setErrorMessage(null);
+    try {
+      const { error } = await supabase
+        .from('whatsapp_inbox')
+        .delete()
+        .eq('id', itemId)
+        .neq('dedupe_key', SETTINGS_DEDUPE_KEY);
+      if (error) throw new Error(error.message);
+      setArchivedItems((prev) => prev.filter((r) => r.id !== itemId));
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not delete archived item.'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearArchivedHistory = async () => {
+    if (!supabase || clearingArchived) return;
+    setClearingArchived(true);
+    setErrorMessage(null);
+    try {
+      const { error } = await supabase
+        .from('whatsapp_inbox')
+        .delete()
+        .eq('status', 'Applied')
+        .neq('dedupe_key', SETTINGS_DEDUPE_KEY);
+      if (error) throw new Error(error.message);
+      setArchivedItems([]);
+      setConfirmClearArchived(false);
+      setStatusMessage('Cleared reviewed & archived WhatsApp history.');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not clear archived history.'
+      );
+    } finally {
+      setClearingArchived(false);
     }
   };
 
@@ -911,6 +967,14 @@ export function WhatsappInboxPanel({
             );
             const isSelfItem =
               isSelfWhatsappSender(item.sender) || matchedContact?.role === 'Me (PM)';
+            const msgDate = formatDateInTimeZone(item.received_at) || logDate;
+            const yesterdayISO = shiftIsoDate(logDate, -1);
+            const isOlderDate = msgDate !== logDate;
+            const chosenTargetDate = targetDateOverrides[item.id] ?? msgDate;
+            const dateBadgeLabel =
+              msgDate === yesterdayISO
+                ? `From Yesterday · ${formatDateShort(msgDate)}`
+                : `From ${formatDateShort(msgDate)}`;
 
             return (
               <div
@@ -920,15 +984,22 @@ export function WhatsappInboxPanel({
                 <div className="p-3.5 space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900 truncate">
-                        {isSelfItem && (
-                          <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-xs font-semibold text-slate-900 truncate">
+                          {isSelfItem && (
+                            <span className="text-[#C2410C] font-bold mr-1.5">You ·</span>
+                          )}
+                          {item.group_name ||
+                            matchedContact?.displayName ||
+                            stripSelfWhatsappPrefix(item.sender) ||
+                            'WhatsApp Update'}
+                        </p>
+                        {isOlderDate && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-900 tabular-nums shrink-0">
+                            {dateBadgeLabel}
+                          </span>
                         )}
-                        {item.group_name ||
-                          matchedContact?.displayName ||
-                          stripSelfWhatsappPrefix(item.sender) ||
-                          'WhatsApp Update'}
-                      </p>
+                      </div>
                       <p className="text-[11px] text-slate-500 tabular-nums">
                         {item.sender && item.group_name
                           ? `${matchedContact?.displayName || stripSelfWhatsappPrefix(item.sender)} · `
@@ -963,9 +1034,51 @@ export function WhatsappInboxPanel({
 
                   {validActions.length > 0 && (
                     <div className="space-y-1.5 pt-1">
-                      <p className="text-[11px] font-semibold text-slate-700">
-                        Suggested Actions ({validActions.length})
-                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-slate-700">
+                          Suggested Actions ({validActions.length})
+                        </p>
+                        {isOlderDate && (
+                          <div
+                            role="group"
+                            aria-label="Target log date"
+                            className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[10px] font-semibold"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTargetDateOverrides((prev) => ({
+                                  ...prev,
+                                  [item.id]: msgDate,
+                                }))
+                              }
+                              className={`px-2 py-1 rounded-md cursor-pointer transition-colors ${
+                                chosenTargetDate === msgDate
+                                  ? 'bg-[#0F172A] text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Log to {formatDateShort(msgDate)}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTargetDateOverrides((prev) => ({
+                                  ...prev,
+                                  [item.id]: logDate,
+                                }))
+                              }
+                              className={`px-2 py-1 rounded-md cursor-pointer transition-colors ${
+                                chosenTargetDate === logDate
+                                  ? 'bg-[#0F172A] text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Log to Today
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       {validActions.map((act) => (
                         <div
                           key={act.id}
@@ -973,6 +1086,11 @@ export function WhatsappInboxPanel({
                         >
                           <span className="font-semibold text-slate-900">{act.label}:</span>{' '}
                           {act.detail}
+                          {act.type === 'create_curing_timer' && (
+                            <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-orange-50 border border-orange-200 text-[10px] font-semibold text-[#C2410C] tabular-nums">
+                              Cast: {formatDateShort(act.castDate || chosenTargetDate)}
+                            </span>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -1010,7 +1128,9 @@ export function WhatsappInboxPanel({
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void handleApplyInboxItem(item, validActions)}
+                    onClick={() =>
+                      void handleApplyInboxItem(item, validActions, chosenTargetDate)
+                    }
                     className="flex-1 min-h-[40px] rounded-xl bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-60 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1075,6 +1195,42 @@ export function WhatsappInboxPanel({
 
           {archivedOpen && (
             <div className="border-t border-slate-100 divide-y divide-slate-100">
+              {archivedItems.length > 0 && (
+                <div className="px-3.5 py-2 bg-slate-50 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    Showing last {archivedItems.length} archived
+                  </span>
+                  {confirmClearArchived ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={clearingArchived}
+                        onClick={() => void handleClearArchivedHistory()}
+                        className="min-h-[30px] px-2.5 rounded-lg bg-red-700 text-white text-[11px] font-semibold hover:bg-red-800 disabled:opacity-60 cursor-pointer"
+                      >
+                        {clearingArchived ? 'Clearing…' : 'Confirm Clear All'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearingArchived}
+                        onClick={() => setConfirmClearArchived(false)}
+                        className="min-h-[30px] px-2 rounded-lg border border-slate-200 bg-white text-slate-600 text-[11px] font-semibold hover:bg-slate-100 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearArchived(true)}
+                      className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 text-[11px] font-semibold hover:text-red-700 hover:bg-red-50 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      <span>Clear Archived</span>
+                    </button>
+                  )}
+                </div>
+              )}
               {loadingArchived ? (
                 <div className="px-4 py-3 text-xs text-slate-500 flex items-center gap-2">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -1085,22 +1241,42 @@ export function WhatsappInboxPanel({
                   No archived or reviewed items yet.
                 </p>
               ) : (
-                archivedItems.map((arch) => (
-                  <div key={arch.id} className="px-3.5 py-2.5 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] font-semibold text-slate-800 truncate">
-                        {arch.group_name || stripSelfWhatsappPrefix(arch.sender) || 'WhatsApp'}
-                        {arch.ai_site_name ? ` · ${arch.ai_site_name}` : ''}
-                      </p>
-                      <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
-                        {formatRelativeTime(arch.processed_at || arch.received_at)}
-                      </span>
+                archivedItems.map((arch) => {
+                  const archDate = formatDateInTimeZone(arch.received_at);
+                  return (
+                    <div
+                      key={arch.id}
+                      className="px-3.5 py-2.5 flex items-start justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[11px] font-semibold text-slate-800 truncate">
+                            {arch.group_name ||
+                              stripSelfWhatsappPrefix(arch.sender) ||
+                              'WhatsApp'}
+                            {arch.ai_site_name ? ` · ${arch.ai_site_name}` : ''}
+                          </p>
+                          <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                            {archDate ? `${formatDateShort(archDate)} · ` : ''}
+                            {formatRelativeTime(arch.processed_at || arch.received_at)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-snug break-words">
+                          {arch.ai_summary || arch.message_text}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyId === arch.id}
+                        onClick={() => void handleDeleteArchivedItem(arch.id)}
+                        aria-label="Delete archived WhatsApp item"
+                        className="min-w-[32px] min-h-[32px] rounded-lg border border-slate-200 text-slate-400 hover:text-red-700 hover:bg-red-50 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
                     </div>
-                    <p className="text-xs text-slate-700 leading-snug">
-                      {arch.ai_summary || arch.message_text}
-                    </p>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}

@@ -176,6 +176,19 @@ export async function upsertDailySummary(
   return data as PmDailySummary;
 }
 
+export async function deleteDailySummary(
+  useSupabase: boolean,
+  logDate: string
+): Promise<void> {
+  if (useSupabase && supabase) {
+    const { error } = await supabase
+      .from('pm_daily_summaries')
+      .delete()
+      .eq('log_date', logDate);
+    if (error) throw new Error(error.message);
+  }
+}
+
 export async function upsertSiteLog(
   useSupabase: boolean,
   record: Omit<PmSiteLog, 'id' | 'updated_at'>
@@ -191,6 +204,21 @@ export async function upsertSiteLog(
     .single();
   if (error) throw new Error(error.message);
   return data as PmSiteLog;
+}
+
+export async function deleteSiteLog(
+  useSupabase: boolean,
+  logDate: string,
+  siteId: string
+): Promise<void> {
+  if (useSupabase && supabase) {
+    const { error } = await supabase
+      .from('pm_site_logs')
+      .delete()
+      .eq('log_date', logDate)
+      .eq('site_id', siteId);
+    if (error) throw new Error(error.message);
+  }
 }
 
 export async function insertBlocker(
@@ -242,6 +270,13 @@ export async function deleteBlocker(useSupabase: boolean, id: string): Promise<v
   }
 }
 
+export async function deleteResolvedBlockers(useSupabase: boolean): Promise<void> {
+  if (useSupabase && supabase) {
+    const { error } = await supabase.from('blockers').delete().eq('status', 'Resolved');
+    if (error) throw new Error(error.message);
+  }
+}
+
 export async function upsertHoldPoint(
   useSupabase: boolean,
   record: Omit<SiteHoldPoint, 'id' | 'updated_at'>
@@ -261,6 +296,13 @@ export async function upsertHoldPoint(
     .single();
   if (error) throw new Error(error.message);
   return data as SiteHoldPoint;
+}
+
+export async function deleteHoldPoint(useSupabase: boolean, id: string): Promise<void> {
+  if (useSupabase && supabase) {
+    const { error } = await supabase.from('site_hold_points').delete().eq('id', id);
+    if (error) throw new Error(error.message);
+  }
 }
 
 export async function insertCuringTimer(
@@ -297,6 +339,20 @@ export async function updateCuringTimerCompleted(
 export async function deleteCuringTimer(useSupabase: boolean, id: string): Promise<void> {
   if (useSupabase && supabase) {
     const { error } = await supabase.from('site_curing_timers').delete().eq('id', id);
+    if (error) throw new Error(error.message);
+  }
+}
+
+export async function deleteCompletedCuringTimers(
+  useSupabase: boolean,
+  siteId?: string
+): Promise<void> {
+  if (useSupabase && supabase) {
+    let query = supabase.from('site_curing_timers').delete().eq('completed', true);
+    if (siteId) {
+      query = query.eq('site_id', siteId);
+    }
+    const { error } = await query;
     if (error) throw new Error(error.message);
   }
 }

@@ -46,6 +46,7 @@ interface SopTimersTabProps {
   ) => Promise<void>;
   onToggleCuringTimerCompleted: (id: string, completed: boolean) => Promise<void>;
   onDeleteCuringTimer: (id: string) => Promise<void>;
+  onClearCompletedTimers?: () => Promise<void>;
   onSaveMilestone: (record: Omit<SiteMilestone, 'id'>) => Promise<void>;
 }
 
@@ -278,6 +279,7 @@ export function SopTimersTab({
   onAddCuringTimer,
   onToggleCuringTimerCompleted,
   onDeleteCuringTimer,
+  onClearCompletedTimers,
   onSaveMilestone,
 }: SopTimersTabProps) {
   const [internalSubView, setInternalSubView] = useState<SopSubView>('hold-points');
@@ -291,6 +293,8 @@ export function SopTimersTab({
   const [castDate, setCastDate] = useState(getTodayISO());
   const [timerError, setTimerError] = useState<string | null>(null);
   const [addingTimer, setAddingTimer] = useState(false);
+  const [confirmClearCompleted, setConfirmClearCompleted] = useState(false);
+  const [clearingCompleted, setClearingCompleted] = useState(false);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) ?? sites[0];
   const todayISO = getTodayISO();
@@ -579,6 +583,51 @@ export function SopTimersTab({
             </div>
           ) : (
             <div className="space-y-3">
+              {onClearCompletedTimers && siteTimers.some((t) => t.completed) && (
+                <div className="flex items-center justify-end gap-2">
+                  {confirmClearCompleted ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={clearingCompleted}
+                        onClick={async () => {
+                          setClearingCompleted(true);
+                          try {
+                            await onClearCompletedTimers();
+                            setConfirmClearCompleted(false);
+                          } finally {
+                            setClearingCompleted(false);
+                          }
+                        }}
+                        className="min-h-[36px] px-3 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 cursor-pointer"
+                      >
+                        {clearingCompleted
+                          ? 'Clearing…'
+                          : `Confirm Clear (${siteTimers.filter((t) => t.completed).length})`}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearingCompleted}
+                        onClick={() => setConfirmClearCompleted(false)}
+                        className="min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearCompleted(true)}
+                      className="min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs font-semibold hover:bg-red-50 hover:text-red-700 hover:border-red-200 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        Clear Completed ({siteTimers.filter((t) => t.completed).length})
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
               {siteTimers.map((timer) => {
                 const st = computeCuringStatus(timer, todayISO);
                 return (

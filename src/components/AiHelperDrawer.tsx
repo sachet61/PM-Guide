@@ -45,7 +45,10 @@ interface AiHelperDrawerProps {
   logDate: string;
   useSupabase: boolean;
   workspace: WorkspaceData;
-  onApplyActions: (actions: AiChatAction[]) => Promise<void>;
+  onApplyActions: (
+    actions: AiChatAction[],
+    options?: { targetDate?: string }
+  ) => Promise<void>;
 }
 
 const QUICK_PROMPTS = [

@@ -5,6 +5,7 @@ import {
   buildAiWorkspaceSnapshot,
   isDuplicateBlockerAction,
   isDuplicateCuringTimerAction,
+  isNoteAlreadyInLogs,
   sanitizeAiActions,
 } from './ai-actions';
 import type { WorkspaceData } from '../types/database';
@@ -252,4 +253,78 @@ test('normalized note, blocker, and curing timer dedupe prevents duplicate entri
 
   const snapWithWa = buildAiWorkspaceSnapshot(ws, '2026-12-29', 'Today Recap: Halchowk pour done.');
   assert.equal(snapWithWa.recentWhatsappContext, 'Today Recap: Halchowk pour done.');
+});
+
+test('curing timer dedupe enforces ±3 day proximity window and isNoteAlreadyInLogs checks yesterday logs', () => {
+  const ws = makeWorkspace();
+
+  // Existing active timer at Kapan: Slab '1st Slab' on 2026-12-15
+  assert.equal(
+    isDuplicateCuringTimerAction(
+      {
+        siteId: 'site-kapan',
+        elementType: 'Slab',
+        elementLabel: '1st Slab',
+        castDate: '2026-12-17', // +2 days -> duplicate caught
+      },
+      ws.curingTimers
+    ),
+    true
+  );
+
+  assert.equal(
+    isDuplicateCuringTimerAction(
+      {
+        siteId: 'site-kapan',
+        elementType: 'Slab',
+        elementLabel: '1st Slab',
+        castDate: '2026-12-22', // +7 days -> outside ±3 days
+      },
+      ws.curingTimers
+    ),
+    false
+  );
+
+  assert.equal(
+    isDuplicateCuringTimerAction(
+      {
+        siteId: 'site-kapan',
+        elementType: 'Slab',
+        elementLabel: '2nd Slab',
+        castDate: '2026-12-16', // different slab
+      },
+      ws.curingTimers
+    ),
+    false
+  );
+
+  assert.equal(
+    isNoteAlreadyInLogs(
+      'site-kapan',
+      'Makalbari flex banner arrived; provide support for slab rebar',
+      [
+        {
+          site_id: 'site-kapan',
+          pm_log_note: 'Makalbari flex banner arrived; provide support for slab rebar.',
+          audit_or_transfer_note: '',
+        },
+      ]
+    ),
+    true
+  );
+
+  assert.equal(
+    isNoteAlreadyInLogs(
+      'site-kapan',
+      'Completely new plumbing inspection scheduled',
+      [
+        {
+          site_id: 'site-kapan',
+          pm_log_note: 'Makalbari flex banner arrived; provide support for slab rebar.',
+          audit_or_transfer_note: '',
+        },
+      ]
+    ),
+    false
+  );
 });

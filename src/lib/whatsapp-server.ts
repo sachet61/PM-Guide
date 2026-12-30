@@ -1,6 +1,10 @@
 import { GoogleGenAI } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import {
+  isDuplicateBlockerAction,
+  isDuplicateCuringTimerAction,
+  isNoteAlreadyInLogs,
+  type AiChatAction,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
 import {
@@ -13,6 +17,7 @@ import {
   withTimeout,
   type AiHandlerResult,
 } from './ai-server.ts';
+import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
 import {
@@ -28,7 +33,10 @@ import {
   WA_BATCH_RESPONSE_SCHEMA,
   WA_FAST_CONTEXT_HISTORY,
   WA_MAX_ATTEMPTS,
+  computeWhatsappDedupeKey,
   evaluateBatchCooldown,
+  extractNewWhatsappLines,
+  formatDateInTimeZone,
   getGenerationConfigForModel,
   isRecentDuplicateWhatsappMessage,
   sanitizeWhatsappBatchResults,
@@ -52,16 +60,17 @@ const WA_BATCH_TIMEOUT_MS = 20_000;
 
 const WA_BATCH_SYSTEM_INSTRUCTION = [
   'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
-  'Each message carries `from` ("PM_SELF" for the PM — e.g. Sachet — vs "EXTERNAL"), `role` ("Me (PM)", "CEO / Director", "Engineer", "Office / ERP", "Vendor / Supplier", "Client", "Other", or "Unassigned"), and `name`. Use these WhatsApp role/name tags when attributing actions and priority.',
-  'You are given: (1) all pending messages to classify now, (2) stored earlier messages from today/yesterday for FULL conversation context, (3) yesterday and today daily summaries, (4) active sites, open blockers, and active curing timers.',
+  'Each message carries `msgDate` (YYYY-MM-DD in Nepal Time), `from` ("PM_SELF" vs "EXTERNAL"), `role` ("Me (PM)", "CEO / Director", "Engineer", "Office / ERP", "Vendor / Supplier", "Client", "Other", or "Unassigned"), and `name`.',
+  'You are given: (1) all pending messages to classify now, (2) stored earlier messages from today/yesterday for conversation context, (3) ALREADY_APPLIED_ACTIONS (last 48h), (4) YESTERDAY_SITE_LOGS, TODAY_SITE_LOGS, yesterday/today summaries, active sites, open blockers, and active curing timers.',
   'Return strictly JSON matching the provided schema: { "items": [ { id, siteName, priority, summary, watchOut, draftReply, actions } ], "dailyContext": { daySummary, watchOuts, nextDayPriorities } }.',
   'Include exactly one output item per PENDING input message ID (do NOT emit items for historical context rows).',
+  'DATE ANCHORING CRITICAL RULE: Always anchor `castDate`, `dueDate`, and event dates to that specific message\'s `msgDate` unless the message text explicitly names a different calendar date (e.g. "tomorrow", "29 Dec"). NEVER assign yesterday\'s pour, delivery, or completed work to `ACTIVE_DATE`.',
   'For `PM_SELF` / `Me (PM)` messages: treat them as actions/decisions the PM ALREADY took — do NOT create duplicate to-dos for things already completed/approved; instead record what the PM did in `daySummary`, suggest marking related blockers/checks done if clear, and track any promise or pending reply in `watchOuts` and `nextDayPriorities`. Leave `draftReply` empty for `PM_SELF` messages.',
   'Use the FULL stored message history and prior day summary to resolve shorthand references (like "same site", "still waiting", "done now", "approved").',
   'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, checkKey, and blockerId values from the snapshot.',
   'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or `CEO / Director` / `Client` escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
   'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` concise (under 100 chars) and omit `draftReply` for Low/routine messages.',
-  'Only emit `actions` when a message clearly implies a task, blocker, site check, note, or tomorrow priority. Check `STORED_CONTEXT_MESSAGES` (`status: "Applied"` / `summary`), `OPEN_BLOCKERS`, `ROUTINE_KEYS`, and `SITES.checks` — do NOT emit duplicate blockers, notes, or checks already marked `true` or already `Applied`.',
+  'STRICT NO-DUPLICATION RULE: Check `ALREADY_APPLIED_ACTIONS`, `YESTERDAY_SITE_LOGS`, `STORED_CONTEXT_MESSAGES` (`status: "Applied"`), `OPEN_BLOCKERS`, `ACTIVE_TIMERS`, and `SITES.checks` — do NOT emit duplicate curing timers (same site & element within ±3 days), duplicate blockers, duplicate site notes, or checks already logged yesterday or already `Applied`.',
   'In `dailyContext`: synthesize stored messages from today (history + new batch, including what the PM said/did) plus yesterday carryover into concise bullets: `daySummary` (under 400 chars), `watchOuts` (under 300 chars), and `nextDayPriorities` (under 400 chars).',
 ].join('\n');
 
@@ -226,30 +235,36 @@ export async function handleWhatsappIngestRequest(params: {
     };
   }
 
-  const fifteenMinAgoISO = new Date(Date.now() - 15 * 60_000).toISOString();
+  const thirtySixHoursAgoISO = new Date(Date.now() - 36 * 60 * 60_000).toISOString();
   const recentRes = await sb
     .from('whatsapp_inbox')
     .select('sender, group_name, message_text, received_at')
-    .gte('received_at', fifteenMinAgoISO)
+    .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+    .gte('received_at', thirtySixHoursAgoISO)
     .in('status', ['Pending', 'Processed', 'Applied'])
     .order('received_at', { ascending: false })
-    .limit(15);
+    .limit(60);
+
+  const recentRows =
+    !recentRes.error && Array.isArray(recentRes.data)
+      ? (recentRes.data as {
+          sender: string;
+          group_name: string;
+          message_text: string;
+          received_at: string;
+        }[])
+      : [];
 
   if (
-    !recentRes.error &&
-    Array.isArray(recentRes.data) &&
+    recentRows.length > 0 &&
     isRecentDuplicateWhatsappMessage(
       {
         sender: storedSender,
         groupName: validation.data.groupName,
         messageText: validation.data.messageText,
       },
-      recentRes.data as {
-        sender: string;
-        group_name: string;
-        message_text: string;
-        received_at: string;
-      }[]
+      recentRows,
+      15 * 60_000
     )
   ) {
     return {
@@ -264,14 +279,46 @@ export async function handleWhatsappIngestRequest(params: {
     };
   }
 
+  const { keptText, strippedCount } = extractNewWhatsappLines(
+    validation.data.messageText,
+    recentRows,
+    storedSender,
+    validation.data.groupName,
+    36 * 60 * 60_000
+  );
+
+  if (!keptText) {
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        queued: false,
+        duplicate: true,
+        id: null,
+        note: 'All lines were already received recently or WhatsApp placeholder noise.',
+      },
+    };
+  }
+
+  const receivedAtMs = Date.parse(validation.data.receivedAt) || Date.now();
+  const finalDedupeKey =
+    keptText === validation.data.messageText
+      ? validation.data.dedupeKey
+      : computeWhatsappDedupeKey(
+          validation.data.sender,
+          validation.data.groupName,
+          keptText,
+          receivedAtMs
+        );
+
   const { data, error } = await sb
     .from('whatsapp_inbox')
     .upsert(
       {
-        dedupe_key: validation.data.dedupeKey,
+        dedupe_key: finalDedupeKey,
         sender: storedSender,
         group_name: validation.data.groupName,
-        message_text: validation.data.messageText,
+        message_text: keptText,
         received_at: validation.data.receivedAt,
         status: 'Pending',
       },
@@ -294,6 +341,7 @@ export async function handleWhatsappIngestRequest(params: {
     body: {
       queued: inserted,
       duplicate: !inserted,
+      strippedLines: strippedCount,
       id: inserted ? (data[0] as { id: string }).id : null,
       note: 'Queued for scheduled cost-efficient batch analysis.',
     },
@@ -461,10 +509,11 @@ export async function handleWhatsappProcessRequest(params: {
   }
 
   // 3. Build FULL stored day context (sites + open blockers + curing timers +
-  // today/yesterday daily summaries + ALL stored messages from last 36h)
+  // today/yesterday daily summaries + site logs + 48h applied actions + stored messages)
+  const tz = (process.env.APP_TIMEZONE || 'Asia/Kathmandu').trim();
   const todayISO = getLocalTodayISO();
   const yesterdayISO = shiftDateISO(todayISO, -1);
-  const historySinceISO = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString();
+  const historySinceISO = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
 
   const [
     sitesRes,
@@ -473,7 +522,7 @@ export async function handleWhatsappProcessRequest(params: {
     summariesRes,
     historyRes,
     routineTodayRes,
-    siteLogsTodayRes,
+    siteLogsRecentRes,
   ] = await Promise.all([
     sb.from('sites').select('id, name, engineer_name').eq('is_active', true).limit(20),
     sb
@@ -485,7 +534,7 @@ export async function handleWhatsappProcessRequest(params: {
       .from('site_curing_timers')
       .select('id, site_id, element_type, element_label, cast_or_start_date, deshutter_days, curing_days')
       .eq('completed', false)
-      .limit(20),
+      .limit(30),
     sb
       .from('pm_daily_summaries')
       .select('log_date, general_log, ceo_simon_sync_notes, tomorrow_priorities')
@@ -493,11 +542,12 @@ export async function handleWhatsappProcessRequest(params: {
     appSettings.useFullContextEnabled
       ? sb
           .from('whatsapp_inbox')
-          .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary')
+          .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary, ai_actions_json')
+          .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
           .gte('received_at', historySinceISO)
           .in('status', ['Processed', 'Applied', 'Pending'])
           .order('received_at', { ascending: false })
-          .limit(WA_FAST_CONTEXT_HISTORY)
+          .limit(50)
       : Promise.resolve({ data: [], error: null }),
     sb
       .from('daily_routine_checks')
@@ -506,9 +556,9 @@ export async function handleWhatsappProcessRequest(params: {
       .limit(25),
     sb
       .from('pm_site_logs')
-      .select('site_id, focus_tag, morning_ok, tech_drawing_ok, client_updated, erp_dsr_ok, bill_stock_ok, tomorrow_ordered')
-      .eq('log_date', todayISO)
-      .limit(20),
+      .select('log_date, site_id, focus_tag, morning_ok, tech_drawing_ok, client_updated, erp_dsr_ok, bill_stock_ok, tomorrow_ordered, pm_log_note, audit_or_transfer_note')
+      .in('log_date', [todayISO, yesterdayISO])
+      .limit(40),
   ]);
 
   const sitesList = (sitesRes.data ?? []) as {
@@ -523,20 +573,37 @@ export async function handleWhatsappProcessRequest(params: {
       (r) => [r.item_key, Boolean(r.completed)]
     )
   );
+  type SiteLogContextRow = {
+    log_date: string;
+    site_id: string;
+    focus_tag: AiWorkspaceSnapshot['sites'][number]['focusTag'];
+    morning_ok: boolean;
+    tech_drawing_ok: boolean;
+    client_updated: boolean;
+    erp_dsr_ok: boolean;
+    bill_stock_ok: boolean;
+    tomorrow_ordered: boolean;
+    pm_log_note: string | null;
+    audit_or_transfer_note: string | null;
+  };
+  const recentSiteLogs = (siteLogsRecentRes.data ?? []) as SiteLogContextRow[];
   const siteLogTodayMap = new Map(
-    (
-      (siteLogsTodayRes.data ?? []) as {
-        site_id: string;
-        focus_tag: AiWorkspaceSnapshot['sites'][number]['focusTag'];
-        morning_ok: boolean;
-        tech_drawing_ok: boolean;
-        client_updated: boolean;
-        erp_dsr_ok: boolean;
-        bill_stock_ok: boolean;
-        tomorrow_ordered: boolean;
-      }[]
-    ).map((l) => [l.site_id, l])
+    recentSiteLogs.filter((l) => l.log_date === todayISO).map((l) => [l.site_id, l])
   );
+  const yesterdaySiteLogsCompact = recentSiteLogs
+    .filter(
+      (l) =>
+        l.log_date === yesterdayISO &&
+        (Boolean(l.pm_log_note?.trim()) ||
+          Boolean(l.audit_or_transfer_note?.trim()) ||
+          l.focus_tag !== 'Normal')
+    )
+    .map((l) => ({
+      site: siteMap.get(l.site_id)?.name ?? l.site_id,
+      focus: l.focus_tag,
+      pmNote: (l.pm_log_note ?? '').slice(0, 180),
+      auditNote: (l.audit_or_transfer_note ?? '').slice(0, 140),
+    }));
 
   const summaryRows = (summariesRes.data ?? []) as {
     log_date: string;
@@ -558,6 +625,7 @@ export async function handleWhatsappProcessRequest(params: {
       status: string;
       ai_site_name: string;
       ai_summary: string;
+      ai_actions_json?: unknown;
     }[]
   )
     .filter((r) => {
@@ -571,7 +639,49 @@ export async function handleWhatsappProcessRequest(params: {
       if (isSelfRow && !appSettings.includeSelfMessages) return false;
       return true;
     })
+    .slice(0, WA_FAST_CONTEXT_HISTORY)
     .reverse();
+
+  const appliedActionsMemory = priorHistoryRows
+    .filter(
+      (r) =>
+        r.status === 'Applied' &&
+        Array.isArray(r.ai_actions_json) &&
+        r.ai_actions_json.length > 0
+    )
+    .slice(-20)
+    .map((r) => ({
+      date: formatDateInTimeZone(r.received_at, tz) || todayISO,
+      site: r.ai_site_name,
+      summary: (r.ai_summary || '').slice(0, 100),
+      actions: (r.ai_actions_json as Record<string, unknown>[]).slice(0, 4).map((a) => ({
+        type: a.type,
+        site: a.siteName,
+        label: a.label,
+        detail: typeof a.detail === 'string' ? a.detail.slice(0, 90) : '',
+        ...(typeof a.castDate === 'string' ? { castDate: a.castDate } : {}),
+      })),
+    }));
+
+  const blockerRecords = (blockersRes.data ?? []) as {
+    id: string;
+    site_id: string;
+    category: string;
+    title: string;
+    assigned_to: string;
+    due_date: string | null;
+    status: string;
+  }[];
+
+  const activeTimerRecords = (timersRes.data ?? []) as {
+    id: string;
+    site_id: string;
+    element_type: string;
+    element_label: string;
+    cast_or_start_date: string;
+    deshutter_days: number;
+    curing_days: number;
+  }[];
 
   const snapshot: AiWorkspaceSnapshot = {
     logDate: todayISO,
@@ -606,17 +716,7 @@ export async function handleWhatsappProcessRequest(params: {
       ceoSimonNotes: (todaySummaryRow?.ceo_simon_sync_notes ?? '').slice(0, 400),
       tomorrowPriorities: (todaySummaryRow?.tomorrow_priorities ?? '').slice(0, 800),
     },
-    openBlockers: (
-      (blockersRes.data ?? []) as {
-        id: string;
-        site_id: string;
-        category: string;
-        title: string;
-        assigned_to: string;
-        due_date: string | null;
-        status: string;
-      }[]
-    ).map((b) => ({
+    openBlockers: blockerRecords.map((b) => ({
       id: b.id,
       siteId: b.site_id,
       siteName: siteMap.get(b.site_id)?.name ?? 'Unknown Site',
@@ -626,17 +726,7 @@ export async function handleWhatsappProcessRequest(params: {
       dueDate: b.due_date,
       status: b.status,
     })),
-    activeTimers: (
-      (timersRes.data ?? []) as {
-        id: string;
-        site_id: string;
-        element_type: string;
-        element_label: string;
-        cast_or_start_date: string;
-        deshutter_days: number;
-        curing_days: number;
-      }[]
-    ).map((t) => ({
+    activeTimers: activeTimerRecords.map((t) => ({
       id: t.id,
       siteName: siteMap.get(t.site_id)?.name ?? 'Unknown Site',
       elementType: t.element_type as AiWorkspaceSnapshot['activeTimers'][number]['elementType'],
@@ -647,14 +737,18 @@ export async function handleWhatsappProcessRequest(params: {
     })),
   };
 
+  const pendingMsgDateMap = new Map<string, string>();
   const batchPayload = pendingRows.map((row) => {
     const contact = matchWhatsappContact(
       { sender: row.sender, groupName: row.group_name, messageText: row.message_text },
       appSettings.whatsappContacts
     );
     const isSelfRow = isSelfWhatsappSender(row.sender) || contact?.role === 'Me (PM)';
+    const msgDate = formatDateInTimeZone(row.received_at, tz) || todayISO;
+    pendingMsgDateMap.set(row.id, msgDate);
     return {
       id: row.id,
+      msgDate,
       from: isSelfRow ? 'PM_SELF' : 'EXTERNAL',
       role: contact?.role ?? (isSelfRow ? 'Me (PM)' : 'Unassigned'),
       name: contact?.displayName || stripSelfWhatsappPrefix(row.sender),
@@ -671,6 +765,7 @@ export async function handleWhatsappProcessRequest(params: {
     );
     const isSelfRow = isSelfWhatsappSender(r.sender) || contact?.role === 'Me (PM)';
     return {
+      msgDate: formatDateInTimeZone(r.received_at, tz) || todayISO,
       time: r.received_at,
       from: isSelfRow ? 'PM_SELF' : 'EXTERNAL',
       role: contact?.role ?? (isSelfRow ? 'Me (PM)' : 'Unassigned'),
@@ -716,13 +811,19 @@ export async function handleWhatsappProcessRequest(params: {
   const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1200);
 
   const promptInput = [
-    `ACTIVE_DATE: ${todayISO} (Timezone: ${process.env.APP_TIMEZONE || 'Asia/Kathmandu'})`,
+    `ACTIVE_DATE: ${todayISO} (Timezone: ${tz})`,
     `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer, focus: s.focusTag, checks: s.checks })))}`,
     `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title, done: r.completed })))}`,
     `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
     `ACTIVE_TIMERS: ${JSON.stringify(snapshot.activeTimers.map((t) => ({ site: t.siteName, label: t.elementLabel, castDate: t.castDate })))}`,
     ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
     ...(ragBlock ? [`HISTORICAL_RAG_CONTEXT:\n${ragBlock}`] : []),
+    ...(yesterdaySiteLogsCompact.length > 0
+      ? [`YESTERDAY_SITE_LOGS (${yesterdayISO}): ${JSON.stringify(yesterdaySiteLogsCompact)}`]
+      : []),
+    ...(appliedActionsMemory.length > 0
+      ? [`ALREADY_APPLIED_ACTIONS (last 48h): ${JSON.stringify(appliedActionsMemory)}`]
+      : []),
     `YESTERDAY_CARRYOVER (${yesterdayISO}): ${JSON.stringify({
       generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 500),
       tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 500),
@@ -761,6 +862,90 @@ export async function handleWhatsappProcessRequest(params: {
     }
     const parsed = JSON.parse(rawText);
     const sanitized = sanitizeWhatsappBatchResults(parsed, pendingRows, snapshot);
+
+    // Post-Gemini cross-day dedupe: strip duplicate curing timers (±3 days),
+    // duplicate blockers, and notes already logged in today/yesterday pm_site_logs.
+    const seenTimers = activeTimerRecords.map((t) => ({
+      site_id: t.site_id,
+      element_type: t.element_type,
+      element_label: t.element_label,
+      cast_or_start_date: t.cast_or_start_date,
+      completed: false,
+    }));
+    const seenBlockers = blockerRecords.map((b) => ({
+      site_id: b.site_id,
+      title: b.title,
+      status: b.status,
+    }));
+
+    for (const res of sanitized) {
+      const msgDate = pendingMsgDateMap.get(res.id) || todayISO;
+      const filteredActions: AiChatAction[] = [];
+
+      for (const act of res.actions) {
+        if (
+          act.type === 'create_curing_timer' &&
+          act.siteId &&
+          act.elementType &&
+          act.elementLabel
+        ) {
+          const castDate = act.castDate || msgDate;
+          if (
+            isDuplicateCuringTimerAction(
+              {
+                siteId: act.siteId,
+                elementType: act.elementType,
+                elementLabel: act.elementLabel,
+                castDate,
+              },
+              seenTimers
+            )
+          ) {
+            continue;
+          }
+          seenTimers.push({
+            site_id: act.siteId,
+            element_type: act.elementType,
+            element_label: act.elementLabel,
+            cast_or_start_date: castDate,
+            completed: false,
+          });
+          filteredActions.push(act);
+          continue;
+        }
+
+        if (act.type === 'create_blocker' && act.siteId && act.title) {
+          if (
+            isDuplicateBlockerAction(
+              { siteId: act.siteId, title: act.title },
+              seenBlockers
+            )
+          ) {
+            continue;
+          }
+          seenBlockers.push({
+            site_id: act.siteId,
+            title: act.title,
+            status: 'Open',
+          });
+          filteredActions.push(act);
+          continue;
+        }
+
+        if (act.type === 'append_site_note' && act.siteId && act.text) {
+          if (isNoteAlreadyInLogs(act.siteId, act.text, recentSiteLogs)) {
+            continue;
+          }
+          filteredActions.push(act);
+          continue;
+        }
+
+        filteredActions.push(act);
+      }
+
+      res.actions = filteredActions;
+    }
+
     const dailyContext = sanitizeWhatsappDailyContext(parsed);
     const resultMap = new Map(sanitized.map((r) => [r.id, r]));
 
@@ -844,7 +1029,7 @@ export async function handleWhatsappProcessRequest(params: {
           sourceType: 'whatsapp',
           sourceId: row.id,
           siteId: res?.siteId ?? null,
-          logDate: (row.received_at || '').slice(0, 10) || todayISO,
+          logDate: formatDateInTimeZone(row.received_at, tz) || todayISO,
           content: buildWhatsappChunkContent({
             receivedAt: row.received_at,
             siteName: res?.siteName,
