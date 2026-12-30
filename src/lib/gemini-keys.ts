@@ -21,9 +21,9 @@ const PLACEHOLDER_KEYS = new Set([
 
 export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 export const DEFAULT_TRANSIENT_COOLDOWN_MS = 15_000;
-export const DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS = 14_000;
-export const DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS = 15_000;
-export const DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS = 3_500;
+export const DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS = 10_000;
+export const DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS = 12_000;
+export const DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS = 2_500;
 export const MIN_RETRY_BUDGET_MS = 2_000;
 const MAX_KEY_SLOTS_TRACKED = 128;
 
@@ -41,22 +41,32 @@ export interface GeminiSlotFailure {
 
 export class GeminiKeyPoolExhaustedError extends Error {
   readonly slotErrors: GeminiSlotFailure[];
+  readonly totalKeys: number;
   readonly status: number;
   readonly allTimedOut: boolean;
 
-  constructor(slotErrors: GeminiSlotFailure[]) {
+  constructor(slotErrors: GeminiSlotFailure[], totalKeys?: number) {
+    const total =
+      typeof totalKeys === 'number' && totalKeys > 0
+        ? totalKeys
+        : slotErrors.length;
     const summary = slotErrors
       .map((e) => `slot ${e.slotIndex}: ${e.reason}`)
       .join(', ');
+    const prefix =
+      total > slotErrors.length && slotErrors.length > 0
+        ? `${slotErrors.length} of ${total} tried: `
+        : '';
     super(
       redactPotentialApiKeys(
         summary
-          ? `All Gemini keys failed (${summary}).`
+          ? `All Gemini keys failed (${prefix}${summary}).`
           : 'All Gemini keys failed.'
       )
     );
     this.name = 'GeminiKeyPoolExhaustedError';
     this.slotErrors = slotErrors;
+    this.totalKeys = total;
     this.allTimedOut =
       slotErrors.length > 0 && slotErrors.every((e) => e.reason.startsWith('timeout'));
 
@@ -363,11 +373,19 @@ export function extractErrorStatus(err: unknown): number | null {
 }
 
 function isAbortOrTimeoutError(err: unknown): boolean {
-  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+  if (
+    err instanceof Error &&
+    (err.name === 'AbortError' ||
+      err.name === 'TimeoutError' ||
+      err.name === 'RequestTimeoutError' ||
+      err.name === 'APIConnectionTimeoutError' ||
+      err.name === 'APIUserAbortError' ||
+      err.name === 'RequestAbortedError')
+  ) {
     return true;
   }
   const msg = getCombinedErrorText(err);
-  return /AbortError|TimeoutError|timed out|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(
+  return /AbortError|TimeoutError|RequestTimeoutError|APIConnectionTimeoutError|APIUserAbortError|RequestAbortedError|timed out|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(
     msg
   );
 }
@@ -412,7 +430,7 @@ export function isRetryableGeminiError(err: unknown): boolean {
     return false;
   }
 
-  return /RESOURCE_EXHAUSTED|RATE_LIMIT|TOO_MANY_REQUESTS|QUOTA|quota exceeded|limit:\s*0|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAVAILABLE|OVERLOADED|fetch failed|FETCH_ERROR|FAILED_TO_FETCH|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang ?up|UND_ERR_|NETWORK|TIMEOUT|EXCEEDED|\b429\b|\b503\b|\b500\b|\b403\b/i.test(
+  return /RESOURCE_EXHAUSTED|RATE_LIMIT|TOO_MANY_REQUESTS|QUOTA|quota exceeded|limit:\s*0|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAVAILABLE|OVERLOADED|APIConnectionError|ConnectionError|fetch failed|FETCH_ERROR|FAILED_TO_FETCH|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang ?up|UND_ERR_|NETWORK|TIMEOUT|EXCEEDED|\b429\b|\b503\b|\b500\b|\b403\b/i.test(
     msg
   );
 }
@@ -479,12 +497,35 @@ export function summarizeGeminiSlotError(
   return cleanMsg || 'unknown error';
 }
 
+/**
+ * Shared request options for `ai.interactions.create()`.
+ * Disables the SDK's hidden internal retry loop (`maxRetries: 4` with
+ * non-abortable backoff on 408/409/429/5XX) so our key-pool failover rotates
+ * immediately on the real HTTP status instead of hanging until timeout.
+ */
+export function buildGeminiInteractionRequestOptions(
+  signal: AbortSignal,
+  timeoutMs: number
+): {
+  signal: AbortSignal;
+  timeout_ms: number;
+  retries: { strategy: 'none' };
+} {
+  return {
+    signal,
+    timeout_ms: timeoutMs,
+    retries: { strategy: 'none' },
+  };
+}
+
 export function createGeminiClient(apiKey: string, timeoutMs: number): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: { 'User-Agent': 'aistudio-build' },
       timeout: timeoutMs,
+      // Disable @google/genai's default 5-attempt exponential backoff on models.* calls
+      retryOptions: { attempts: 1 },
     },
   });
 }
@@ -546,12 +587,19 @@ export async function executeWithGeminiKeyFailover<T>(params: {
   totalTimeoutMs: number;
   maxAttempts?: number;
   perAttemptTimeoutMs?: number;
+  trackCooldowns?: boolean;
   label?: string;
   createClient?: (apiKey: string, attemptTimeoutMs: number) => GoogleGenAI;
   run: (
     ai: GoogleGenAI,
     signal: AbortSignal,
-    meta: { slot: number; slotIndex: number; totalKeys: number; attempt: number }
+    meta: {
+      slot: number;
+      slotIndex: number;
+      totalKeys: number;
+      attempt: number;
+      attemptTimeoutMs: number;
+    }
   ) => Promise<T>;
 }): Promise<{
   result: T;
@@ -569,6 +617,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     totalTimeoutMs,
     maxAttempts = keys.length,
     perAttemptTimeoutMs = Math.min(DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS, totalTimeoutMs),
+    trackCooldowns = true,
     label = 'ai',
     createClient = createGeminiClient,
     run,
@@ -641,6 +690,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
             slotIndex,
             totalKeys: keys.length,
             attempt: i + 1,
+            attemptTimeoutMs,
           }),
         attemptTimeoutMs
       );
@@ -680,15 +730,21 @@ export async function executeWithGeminiKeyFailover<T>(params: {
       slotErrors.push({ slotIndex, reason, status, retryable });
 
       if (retryable) {
-        const cooldownMs = isRateLimitOrAuthKeyError(err)
-          ? DEFAULT_RATE_LIMIT_COOLDOWN_MS
-          : DEFAULT_TRANSIENT_COOLDOWN_MS;
-        markGeminiSlotCooldown(slotIndex, cooldownMs, Date.now(), key);
-        console.warn(
-          `[gemini-keys][${label}] Slot ${slotIndex} failed (retryable): ${reason} — cooling ${Math.round(
-            cooldownMs / 1000
-          )}s`
-        );
+        if (trackCooldowns) {
+          const cooldownMs = isRateLimitOrAuthKeyError(err)
+            ? DEFAULT_RATE_LIMIT_COOLDOWN_MS
+            : DEFAULT_TRANSIENT_COOLDOWN_MS;
+          markGeminiSlotCooldown(slotIndex, cooldownMs, Date.now(), key);
+          console.warn(
+            `[gemini-keys][${label}] Slot ${slotIndex} failed (retryable): ${reason} — cooling ${Math.round(
+              cooldownMs / 1000
+            )}s`
+          );
+        } else {
+          console.warn(
+            `[gemini-keys][${label}] Slot ${slotIndex} failed (retryable): ${reason} — cooldown skipped`
+          );
+        }
       } else {
         console.warn(
           `[gemini-keys][${label}] Slot ${slotIndex} failed (non-retryable): ${reason}`
@@ -698,7 +754,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     }
   }
 
-  if (onCooldownChange && slotErrors.some((e) => e.retryable)) {
+  if (trackCooldowns && onCooldownChange && slotErrors.some((e) => e.retryable)) {
     const snapshotCooldowns = exportGeminiSlotCooldowns();
     invokeNonBlocking(
       () => onCooldownChange(snapshotCooldowns, startIndex),
@@ -706,7 +762,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     );
   }
 
-  throw new GeminiKeyPoolExhaustedError(slotErrors);
+  throw new GeminiKeyPoolExhaustedError(slotErrors, keys.length);
 }
 
 export function resetGeminiKeyStateForTests(seedCursor = 0) {

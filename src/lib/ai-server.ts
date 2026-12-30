@@ -14,6 +14,7 @@ import {
   DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
   GeminiKeyPoolExhaustedError,
   MIN_RETRY_BUDGET_MS,
+  buildGeminiInteractionRequestOptions,
   executeWithGeminiKeyFailover,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
@@ -601,7 +602,7 @@ export async function handleAiChatRequest(params: {
   const keyState = await getWorkingAiKeyStateFromDb(sbChat, apiKeys.length);
 
   // Phase 3 Hybrid RAG: retrieve relevant past WhatsApp/summary/blocker/SOP chunks
-  // Uses key failover with a tight 6s budget; non-fatal if Phase 3 SQL migration isn't applied yet.
+  // Tightly capped (4s, max 2 keys, trackCooldowns: false) so embedding latency/quotas never burn or cool down chat keys.
   const ragRes = await retrieveRelevantPmContext({
     sb: sbChat,
     queryText: message,
@@ -610,11 +611,9 @@ export async function handleAiChatRequest(params: {
       keys: apiKeys,
       dbActiveIndex: keyState.activeIndex,
       dbCooldowns: keyState.cooldowns,
-      deadlineMs: Math.min(requestDeadline - 12_000, Date.now() + 6_000),
-      onWorkingIndexChange: (newIdx, cooldowns) =>
-        persistWorkingAiKeyIndexNonBlocking(sbChat, newIdx, apiKeys.length, cooldowns),
-      onCooldownChange: (cooldowns, curIdx) =>
-        persistWorkingAiKeyIndexNonBlocking(sbChat, curIdx, apiKeys.length, cooldowns),
+      deadlineMs: Math.min(requestDeadline - 14_000, Date.now() + 4_000),
+      maxAttempts: Math.min(2, apiKeys.length),
+      trackCooldowns: false,
     },
   }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
   const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1400);
@@ -652,7 +651,7 @@ export async function handleAiChatRequest(params: {
       perAttemptTimeoutMs: DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
       maxAttempts: apiKeys.length,
       label: 'chat',
-      run: (ai, signal) =>
+      run: (ai, signal, meta) =>
         ai.interactions.create(
           {
             model,
@@ -666,7 +665,7 @@ export async function handleAiChatRequest(params: {
             },
             store: false,
           },
-          { signal }
+          buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
         ),
     });
 

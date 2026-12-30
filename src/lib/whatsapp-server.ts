@@ -21,6 +21,7 @@ import {
   DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS,
   GeminiKeyPoolExhaustedError,
   MIN_RETRY_BUDGET_MS,
+  buildGeminiInteractionRequestOptions,
   executeWithGeminiKeyFailover,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
@@ -816,11 +817,9 @@ export async function handleWhatsappProcessRequest(params: {
       keys: apiKeys,
       dbActiveIndex: keyState.activeIndex,
       dbCooldowns: keyState.cooldowns,
-      deadlineMs: Math.min(batchDeadline - 12_000, Date.now() + 6_000),
-      onWorkingIndexChange: (newIdx, cooldowns) =>
-        persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
-      onCooldownChange: (cooldowns, curIdx) =>
-        persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+      deadlineMs: Math.min(batchDeadline - 14_000, Date.now() + 4_000),
+      maxAttempts: Math.min(2, apiKeys.length),
+      trackCooldowns: false,
     },
   }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
   const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1200);
@@ -869,7 +868,7 @@ export async function handleWhatsappProcessRequest(params: {
         perAttemptTimeoutMs: DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS,
         maxAttempts: apiKeys.length,
         label: 'whatsapp-batch',
-        run: (ai, signal) =>
+        run: (ai, signal, meta) =>
           ai.interactions.create(
             {
               model,
@@ -883,7 +882,7 @@ export async function handleWhatsappProcessRequest(params: {
               },
               store: false,
             },
-            { signal }
+            buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
           ),
       });
 

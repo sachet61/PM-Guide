@@ -4,7 +4,10 @@ import type { GoogleGenAI } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   GeminiKeyPoolExhaustedError,
+  buildGeminiInteractionRequestOptions,
+  createGeminiClient,
   executeWithGeminiKeyFailover,
+  getOrderedKeySlotIndices,
   getRotatedGeminiKeys,
   isRetryableGeminiError,
   markGeminiKeyCooldown,
@@ -319,3 +322,77 @@ test('redactPotentialApiKeys masks AIza tokens in error strings', () => {
     'Error using key [REDACTED_KEY] failed'
   );
 });
+
+test('parseGeminiApiKeys parses 7 total keys (1 in GEMINI_API_KEY + 6 in GEMINI_API_KEYS) and disables SDK retries', () => {
+  const keys = parseGeminiApiKeys(
+    'AIzaPrimaryKey000001',
+    JSON.stringify([
+      'AIzaExtraKey0000002',
+      'AIzaExtraKey0000003',
+      'AIzaExtraKey0000004',
+      'AIzaExtraKey0000005',
+      'AIzaExtraKey0000006',
+      'AIzaExtraKey0000007',
+    ])
+  );
+  assert.equal(keys.length, 7);
+
+  const controller = new AbortController();
+  const opts = buildGeminiInteractionRequestOptions(controller.signal, 10_000);
+  assert.equal(opts.signal, controller.signal);
+  assert.equal(opts.timeout_ms, 10_000);
+  assert.deepEqual(opts.retries, { strategy: 'none' });
+
+  // Smoke-check client construction with retryOptions: { attempts: 1 }
+  const client = createGeminiClient('AIzaPrimaryKey000001', 10_000);
+  assert.ok(client);
+});
+
+test('executeWithGeminiKeyFailover reports X of Y tried when deadline stops early, forwards attemptTimeoutMs, and honors trackCooldowns: false', async () => {
+  resetGeminiKeyStateForTests(0);
+  const sevenKeys = ['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6'];
+  const seenTimeouts: number[] = [];
+  let cooldownCallbackCalled = false;
+
+  await assert.rejects(
+    executeWithGeminiKeyFailover({
+      keys: sevenKeys,
+      dbActiveIndex: 0,
+      totalTimeoutMs: 2_600,
+      perAttemptTimeoutMs: 1_000,
+      trackCooldowns: false,
+      onCooldownChange: () => {
+        cooldownCallbackCalled = true;
+      },
+      createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+      run: async (_ai, signal, meta) => {
+        seenTimeouts.push(meta.attemptTimeoutMs);
+        if (meta.slotIndex === 0) {
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+        }
+        return await new Promise<string>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const err = new Error('timed out');
+            err.name = 'APIUserAbortError';
+            reject(err);
+          });
+        });
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof GeminiKeyPoolExhaustedError);
+      assert.equal(err.totalKeys, 7);
+      assert.match(err.message, /2 of 7 tried:/);
+      assert.match(err.message, /slot 0: 429 quota/);
+      assert.match(err.message, /slot 1: timeout/);
+      return true;
+    }
+  );
+
+  assert.equal(cooldownCallbackCalled, false);
+  assert.equal(seenTimeouts.length, 2);
+  assert.ok(seenTimeouts[0] === 1_000);
+  assert.equal(getOrderedKeySlotIndices(sevenKeys, 0).cooledCount, 0);
+  resetGeminiKeyStateForTests(0);
+});
+

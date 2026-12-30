@@ -22,8 +22,8 @@ import { CURING_RULES, HOLD_POINTS, ROUTINE_BLOCKS } from './jcg-standards.ts';
 export const RAG_EMBEDDING_MODEL = 'gemini-embedding-2';
 export const RAG_EMBEDDING_DIM = 768;
 export const RAG_EMBED_TIMEOUT_MS = DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS;
-export const RAG_RETRIEVE_TOTAL_TIMEOUT_MS = 6_000;
-export const RAG_RPC_TIMEOUT_MS = 3_500;
+export const RAG_RETRIEVE_TOTAL_TIMEOUT_MS = 4_000;
+export const RAG_RPC_TIMEOUT_MS = 3_000;
 export const RAG_SYNC_TIMEOUT_MS = 45_000;
 export const RAG_MAX_BACKFILL_BATCH = 12;
 
@@ -262,6 +262,8 @@ export interface RagFailoverOptions {
   onWorkingIndexChange?: (newIndex: number, cooldowns: Record<string, number>) => void;
   onCooldownChange?: (cooldowns: Record<string, number>, currentIndex: number) => void;
   deadlineMs?: number;
+  maxAttempts?: number;
+  trackCooldowns?: boolean;
 }
 
 async function generateRagEmbeddingWithFailover(params: {
@@ -301,6 +303,12 @@ async function generateRagEmbeddingWithFailover(params: {
         onCooldownChange: failover.onCooldownChange,
         totalTimeoutMs: Math.min(totalTimeoutMs, remainingMs),
         perAttemptTimeoutMs: RAG_EMBED_TIMEOUT_MS,
+        ...(typeof failover.maxAttempts === 'number'
+          ? { maxAttempts: failover.maxAttempts }
+          : {}),
+        ...(typeof failover.trackCooldowns === 'boolean'
+          ? { trackCooldowns: failover.trackCooldowns }
+          : {}),
         label,
         run: (client, signal) =>
           generateRagEmbedding(client, clean, taskType, {
