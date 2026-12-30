@@ -400,7 +400,7 @@ export function WhatsappInboxPanel({
       if (token) headers.Authorization = `Bearer ${token}`;
 
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 25_000);
+      const timer = window.setTimeout(() => controller.abort(), 55_000);
       const res = await fetch('/api/ai/whatsapp-process', {
         method: 'POST',
         headers,
@@ -1412,7 +1412,8 @@ export function WhatsappInboxPanel({
                 <li>
                   Action: <strong>HTTP Request → POST</strong> to the URL below with the
                   same <span className="font-mono">x-ingest-secret</span> header (or{' '}
-                  <span className="font-mono">Authorization: Bearer CRON_SECRET</span>):
+                  <span className="font-mono">Authorization: Bearer CRON_SECRET</span>) and
+                  set HTTP Request <strong>Timeout</strong> to <strong>60 seconds</strong>:
                 </li>
               </ol>
 

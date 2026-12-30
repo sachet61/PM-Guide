@@ -9,6 +9,15 @@
   "functions": {
     "api/ai/whatsapp-process.ts": {
       "maxDuration": 60
+    },
+    "api/ai/chat.ts": {
+      "maxDuration": 60
+    },
+    "api/ai/rag-sync.ts": {
+      "maxDuration": 60
+    },
+    "api/ai/whatsapp-ingest.ts": {
+      "maxDuration": 30
     }
   }
 }

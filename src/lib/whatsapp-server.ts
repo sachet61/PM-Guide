@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import {
   isDuplicateBlockerAction,
@@ -14,10 +14,16 @@ import {
   getSupabaseServerConfig,
   timingSafeMatch,
   verifyAiCaller,
-  withTimeout,
   type AiHandlerResult,
 } from './ai-server.ts';
 import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
+import {
+  createGeminiClient,
+  executeWithGeminiKeyFailover,
+  getRotatedGeminiKeys,
+  parseGeminiApiKeys,
+  redactPotentialApiKeys,
+} from './gemini-keys.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
 import {
@@ -56,7 +62,7 @@ import {
 
 const WA_INGEST_RATE_LIMIT_MAX = 30;
 const WA_INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
-const WA_BATCH_TIMEOUT_MS = 20_000;
+const WA_BATCH_TIMEOUT_MS = 45_000;
 
 const WA_BATCH_SYSTEM_INSTRUCTION = [
   'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
@@ -386,8 +392,8 @@ export async function handleWhatsappProcessRequest(params: {
     }
   }
 
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
+  const apiKeys = parseGeminiApiKeys();
+  if (apiKeys.length === 0) {
     return {
       status: 503,
       headers: { 'Cache-Control': 'no-store' },
@@ -784,13 +790,8 @@ export async function handleWhatsappProcessRequest(params: {
   );
 
   const batchTimeoutMs = Math.min(AI_SERVER_TIMEOUT_MS, WA_BATCH_TIMEOUT_MS);
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: { 'User-Agent': 'aistudio-build' },
-      timeout: batchTimeoutMs,
-    },
-  });
+  const orderedKeys = getRotatedGeminiKeys(apiKeys);
+  const ragAi: GoogleGenAI = createGeminiClient(orderedKeys[0], batchTimeoutMs);
 
   // Phase 3 Hybrid RAG: pull relevant multi-week matches not already in 36h stored history
   const excludeIds = new Set<string>([
@@ -803,7 +804,7 @@ export async function handleWhatsappProcessRequest(params: {
     .slice(0, 380);
   const ragRes = await retrieveRelevantPmContext({
     sb,
-    ai,
+    ai: ragAi,
     queryText: ragQueryText,
     matchCount: 5,
     excludeSourceIds: excludeIds,
@@ -836,8 +837,12 @@ export async function handleWhatsappProcessRequest(params: {
   const generationConfig = getGenerationConfigForModel(model);
 
   try {
-    const interaction = await withTimeout(
-      (signal) =>
+    const { result: interaction, ai: winningAi } = await executeWithGeminiKeyFailover({
+      keys: apiKeys,
+      preorderedKeys: orderedKeys,
+      totalTimeoutMs: batchTimeoutMs,
+      maxAttempts: Math.min(apiKeys.length, 3),
+      run: (ai, signal) =>
         ai.interactions.create(
           {
             model,
@@ -853,8 +858,7 @@ export async function handleWhatsappProcessRequest(params: {
           },
           { signal }
         ),
-      batchTimeoutMs
-    );
+    });
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -1055,7 +1059,7 @@ export async function handleWhatsappProcessRequest(params: {
           } as Parameters<typeof buildDailySummaryChunkContent>[0]),
         });
       }
-      const ragUpsert = await upsertKnowledgeChunks({ sb, ai, chunks: ragChunks });
+      const ragUpsert = await upsertKnowledgeChunks({ sb, ai: winningAi, chunks: ragChunks });
       ragIndexedCount = ragUpsert.upserted;
       ragSchemaReady = ragUpsert.schemaReady;
     } catch {
@@ -1087,7 +1091,7 @@ export async function handleWhatsappProcessRequest(params: {
     const errMsg = isTimeout
       ? 'Batch timed out; next run will automatically retry a smaller chunk (up to 3 messages).'
       : err instanceof Error
-        ? err.message.slice(0, 200)
+        ? redactPotentialApiKeys(err.message).slice(0, 200)
         : 'Batch AI request failed.';
 
     await Promise.all(
@@ -1109,7 +1113,7 @@ export async function handleWhatsappProcessRequest(params: {
       headers: { 'Cache-Control': 'no-store' },
       body: {
         error: isTimeout
-          ? 'Batch timed out after 20s; pending messages remain queued and will retry in a smaller chunk.'
+          ? 'Batch timed out after 45s; pending messages remain queued and will retry in a smaller chunk.'
           : 'Batch processing failed; pending messages remain queued for the next interval.',
         processed: 0,
         remainingPending: eligiblePendingRows.length,

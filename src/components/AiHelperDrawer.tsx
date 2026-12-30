@@ -28,7 +28,7 @@ import { extractManagedContextBlock } from '../lib/whatsapp-context';
 import type { WorkspaceData } from '../types/database';
 import { WhatsappInboxPanel } from './WhatsappInboxPanel';
 
-const CLIENT_FETCH_TIMEOUT_MS = 25_000;
+const CLIENT_FETCH_TIMEOUT_MS = 55_000;
 
 interface ChatMessage {
   id: string;

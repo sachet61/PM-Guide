@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   getSupabaseServerConfig,
@@ -6,6 +6,11 @@ import {
   withTimeout,
   type AiHandlerResult,
 } from './ai-server.ts';
+import {
+  createGeminiClient,
+  getRotatedGeminiKeys,
+  parseGeminiApiKeys,
+} from './gemini-keys.ts';
 import { CURING_RULES, HOLD_POINTS, ROUTINE_BLOCKS } from './jcg-standards.ts';
 
 export const RAG_EMBEDDING_MODEL = 'gemini-embedding-2';
@@ -560,15 +565,10 @@ export async function handleRagSyncRequest(params: {
     };
   }
 
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const ai = apiKey
-    ? new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: { 'User-Agent': 'aistudio-build' },
-          timeout: RAG_EMBED_TIMEOUT_MS,
-        },
-      })
+  const apiKeys = parseGeminiApiKeys();
+  const rotatedKeys = getRotatedGeminiKeys(apiKeys);
+  const ai = rotatedKeys[0]
+    ? createGeminiClient(rotatedKeys[0], RAG_EMBED_TIMEOUT_MS)
     : null;
 
   try {

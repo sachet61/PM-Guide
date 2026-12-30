@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
 import {
   AI_MAX_HISTORY_ITEM_LEN,
@@ -10,6 +10,12 @@ import {
   type AiChatTurn,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
+import {
+  createGeminiClient,
+  executeWithGeminiKeyFailover,
+  getRotatedGeminiKeys,
+  parseGeminiApiKeys,
+} from './gemini-keys.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import {
   formatRagHitsForPrompt,
@@ -20,7 +26,7 @@ import {
   resolveCostEfficientModel,
 } from './whatsapp-batch.ts';
 
-export const AI_SERVER_TIMEOUT_MS = 22_000;
+export const AI_SERVER_TIMEOUT_MS = 48_000;
 export const AI_AUTH_TIMEOUT_MS = 5_000;
 export const AI_RATE_LIMIT_WINDOW_MS = 60_000;
 export const AI_RATE_LIMIT_MAX_REQUESTS = 12;
@@ -447,11 +453,13 @@ export async function withTimeout<T>(
 
 export function handleAiStatusRequest(): AiHandlerResult {
   const supaCfg = getSupabaseServerConfig();
+  const keys = parseGeminiApiKeys();
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     body: {
-      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      configured: keys.length > 0,
+      keyPoolSize: keys.length,
       authRequired: isProductionRuntime(),
       authConfigured: Boolean(supaCfg || process.env.AI_ACCESS_TOKEN?.trim()),
       model: resolveCostEfficientModel(process.env.AI_MODEL),
@@ -471,8 +479,8 @@ export async function handleAiChatRequest(params: {
 }): Promise<AiHandlerResult> {
   const { headers, body, clientIp = 'unknown', settings } = params;
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const apiKeys = parseGeminiApiKeys();
+  if (apiKeys.length === 0) {
     return {
       status: 503,
       headers: { 'Cache-Control': 'no-store' },
@@ -562,19 +570,14 @@ export async function handleAiChatRequest(params: {
     3
   );
 
-  // Create Gemini client once so RAG query embedding and interaction share it cleanly
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: { 'User-Agent': 'aistudio-build' },
-      timeout: AI_SERVER_TIMEOUT_MS,
-    },
-  });
+  // Pick rotated key order for this request so RAG embedding + AI interaction rotate evenly
+  const orderedKeys = getRotatedGeminiKeys(apiKeys);
+  const ragAi: GoogleGenAI = createGeminiClient(orderedKeys[0], AI_SERVER_TIMEOUT_MS);
 
   // Phase 3 Hybrid RAG: retrieve relevant past WhatsApp/summary/blocker/SOP chunks
   // Non-fatal if Phase 3 SQL migration has not been applied yet.
   const ragRes = await retrieveRelevantPmContext({
-    ai,
+    ai: ragAi,
     queryText: message,
     matchCount: 6,
   }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
@@ -597,8 +600,12 @@ export async function handleAiChatRequest(params: {
   const generationConfig = getGenerationConfigForModel(model);
 
   try {
-    const interaction = await withTimeout(
-      (signal) =>
+    const { result: interaction } = await executeWithGeminiKeyFailover({
+      keys: apiKeys,
+      preorderedKeys: orderedKeys,
+      totalTimeoutMs: AI_SERVER_TIMEOUT_MS,
+      maxAttempts: Math.min(apiKeys.length, 3),
+      run: (ai, signal) =>
         ai.interactions.create(
           {
             model,
@@ -614,8 +621,7 @@ export async function handleAiChatRequest(params: {
           },
           { signal }
         ),
-      AI_SERVER_TIMEOUT_MS
-    );
+    });
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
