@@ -19,7 +19,17 @@ export const SETTINGS_DEDUPE_KEY = '__jcg_pm_settings__';
 export const SETTINGS_LOCAL_KEY = 'jcg-pm-command:settings:v1';
 export const MAX_WA_CONTACTS = 40;
 
-export type AllowedAiModel = 'gemini-3.5-flash-lite' | 'gemini-helium';
+export const ALLOWED_AI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-flash-latest',
+  'gemini-helium',
+  'gemini-4-hydrogen',
+] as const;
+
+export type AllowedAiModel = (typeof ALLOWED_AI_MODELS)[number];
+
+const ALLOWED_MODEL_SET = new Set<string>(ALLOWED_AI_MODELS);
 
 export interface AppSettings {
   /** Enable minimum cooldown interval between scheduled/manual WhatsApp batch calls. */
@@ -131,8 +141,8 @@ export function sanitizeAppSettings(
   }
   const obj = raw as Record<string, unknown>;
   const model: AllowedAiModel =
-    obj.model === 'gemini-helium' || obj.model === 'gemini-3.5-flash-lite'
-      ? obj.model
+    typeof obj.model === 'string' && ALLOWED_MODEL_SET.has(obj.model)
+      ? (obj.model as AllowedAiModel)
       : base.model;
 
   return {

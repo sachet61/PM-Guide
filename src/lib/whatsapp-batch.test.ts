@@ -5,6 +5,7 @@ import { selectRelevantSkills } from './jcg-skills.ts';
 import {
   computeWhatsappDedupeKey,
   evaluateBatchCooldown,
+  getGenerationConfigForModel,
   isRecentDuplicateWhatsappMessage,
   resolveBatchIntervalMinutes,
   resolveCostEfficientModel,
@@ -483,4 +484,36 @@ test('shouldAutoArchiveProcessedItem archives only non-urgent 0-action items and
   assert.equal(skills.skillIds.includes('site_aliases'), true);
   assert.equal(skills.skillIds.includes('concrete_curing'), true);
   assert.equal(skills.skillIds.includes('erp_billing_stock'), true);
+});
+
+test('all 5 free Gemini models resolve safely with model-appropriate thinking_level and chunk limits', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({
+    id: `r-${i}`,
+    sender: 'Basu',
+    group_name: 'Bhaisepati',
+    message_text: `Update ${i}`,
+    received_at: '2026-12-29T10:00:00.000Z',
+    attempts: 0,
+  }));
+
+  assert.equal(resolveCostEfficientModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+  assert.equal(resolveCostEfficientModel('gemini-flash-latest'), 'gemini-flash-latest');
+  assert.equal(resolveCostEfficientModel('gemini-flash-lite-latest'), 'gemini-flash-lite-latest');
+  assert.equal(resolveCostEfficientModel('gemini-4-neon'), 'gemini-3.5-flash-lite');
+
+  assert.deepEqual(getGenerationConfigForModel('gemini-3.5-flash-lite'), {
+    thinking_level: 'minimal',
+  });
+  assert.deepEqual(getGenerationConfigForModel('gemini-helium'), {
+    thinking_level: 'low',
+  });
+  assert.deepEqual(getGenerationConfigForModel('gemini-4-hydrogen'), {
+    thinking_level: 'low',
+  });
+  assert.equal(getGenerationConfigForModel('gemini-flash-latest'), undefined);
+  assert.equal(getGenerationConfigForModel('gemini-flash-lite-latest'), undefined);
+
+  assert.equal(selectNextBatchRows(rows, 30, 'gemini-flash-lite-latest').length, WA_MAX_FAST_CHUNK_LITE);
+  assert.equal(selectNextBatchRows(rows, 30, 'gemini-flash-latest').length, WA_MAX_FAST_CHUNK_HELIUM);
+  assert.equal(selectNextBatchRows(rows, 30, 'gemini-4-hydrogen').length, WA_MAX_FAST_CHUNK_HELIUM);
 });

@@ -65,7 +65,7 @@ test('sanitizeAppSettings clamps numeric bounds and rejects disallowed model nam
     batchIntervalMinutes: 1,
     chatRateLimitMax: 999,
     maxBatchSize: 200,
-    model: 'gemini-1.5-pro',
+    model: 'gemini-4-neon', // paid model disallowed
     cooldownEnabled: 'not-a-bool',
   });
 
@@ -74,6 +74,16 @@ test('sanitizeAppSettings clamps numeric bounds and rejects disallowed model nam
   assert.equal(clamped.maxBatchSize, 50);
   assert.equal(clamped.model, 'gemini-3.5-flash-lite');
   assert.equal(clamped.cooldownEnabled, true);
+
+  for (const freeModel of [
+    'gemini-3.5-flash-lite',
+    'gemini-flash-lite-latest',
+    'gemini-flash-latest',
+    'gemini-helium',
+    'gemini-4-hydrogen',
+  ] as const) {
+    assert.equal(sanitizeAppSettings({ model: freeModel }).model, freeModel);
+  }
 });
 
 test('validateWhatsappIngestPayload respects filterNoise toggle', () => {

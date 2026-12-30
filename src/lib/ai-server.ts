@@ -11,7 +11,14 @@ import {
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
-import { resolveCostEfficientModel } from './whatsapp-batch.ts';
+import {
+  formatRagHitsForPrompt,
+  retrieveRelevantPmContext,
+} from './rag-server.ts';
+import {
+  getGenerationConfigForModel,
+  resolveCostEfficientModel,
+} from './whatsapp-batch.ts';
 
 export const AI_SERVER_TIMEOUT_MS = 22_000;
 export const AI_AUTH_TIMEOUT_MS = 5_000;
@@ -554,19 +561,8 @@ export async function handleAiChatRequest(params: {
     [message, ...history.map((h) => h.text)].join('\n'),
     3
   );
-  const promptInput = [
-    `ACTIVE_LOG_DATE: ${snapshot.logDate}`,
-    `WORKSPACE_SNAPSHOT_JSON: ${JSON.stringify(snapshot)}`,
-    ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
-    `RECENT_CHAT:\n${
-      history.length > 0
-        ? history.map((t) => `${t.role === 'user' ? 'PM' : 'Assistant'}: ${t.text}`).join('\n')
-        : 'None'
-    }`,
-    `CURRENT_PM_REQUEST:\n${message}`,
-  ].join('\n\n');
 
-  // 4. Call Gemini Interactions API with explicit server-side abort/timeout
+  // Create Gemini client once so RAG query embedding and interaction share it cleanly
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -575,8 +571,30 @@ export async function handleAiChatRequest(params: {
     },
   });
 
+  // Phase 3 Hybrid RAG: retrieve relevant past WhatsApp/summary/blocker/SOP chunks
+  // Non-fatal if Phase 3 SQL migration has not been applied yet.
+  const ragRes = await retrieveRelevantPmContext({
+    ai,
+    queryText: message,
+    matchCount: 6,
+  }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
+  const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1400);
+
+  const promptInput = [
+    `ACTIVE_LOG_DATE: ${snapshot.logDate}`,
+    `WORKSPACE_SNAPSHOT_JSON: ${JSON.stringify(snapshot)}`,
+    ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
+    ...(ragBlock ? [`HISTORICAL_RAG_CONTEXT:\n${ragBlock}`] : []),
+    `RECENT_CHAT:\n${
+      history.length > 0
+        ? history.map((t) => `${t.role === 'user' ? 'PM' : 'Assistant'}: ${t.text}`).join('\n')
+        : 'None'
+    }`,
+    `CURRENT_PM_REQUEST:\n${message}`,
+  ].join('\n\n');
+
   const model = resolveCostEfficientModel(settings?.model || process.env.AI_MODEL);
-  const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+  const generationConfig = getGenerationConfigForModel(model);
 
   try {
     const interaction = await withTimeout(
@@ -586,7 +604,7 @@ export async function handleAiChatRequest(params: {
             model,
             input: promptInput,
             system_instruction: SYSTEM_INSTRUCTION,
-            generation_config: { thinking_level: thinkingLevel },
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
             response_format: {
               type: 'text',
               mime_type: 'application/json',

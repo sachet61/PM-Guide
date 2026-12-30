@@ -10,8 +10,24 @@ import { formatSelfWhatsappSender } from './whatsapp-context.ts';
 export const WA_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 export const WA_ALLOWED_MODELS = new Set<string>([
   'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-flash-latest',
   'gemini-helium',
+  'gemini-4-hydrogen',
 ]);
+
+export function getGenerationConfigForModel(
+  model: string
+): { thinking_level?: 'minimal' | 'low' } | undefined {
+  if (model === 'gemini-3.5-flash-lite') {
+    return { thinking_level: 'minimal' };
+  }
+  if (model === 'gemini-helium' || model === 'gemini-4-hydrogen') {
+    return { thinking_level: 'low' };
+  }
+  // Omit thinking_level on dynamic -latest aliases so floating backends never 400
+  return undefined;
+}
 
 export const WA_DEFAULT_INTERVAL_MINUTES = 10;
 export const WA_MIN_INTERVAL_MINUTES = 5;
@@ -124,8 +140,9 @@ export function selectNextBatchRows(
 ): PendingWhatsappRow[] {
   if (pendingRows.length === 0) return [];
   const safeConfigured = Math.max(1, Math.round(configuredMax || WA_MAX_BATCH_SIZE));
-  const modelCap =
-    model === 'gemini-helium' ? WA_MAX_FAST_CHUNK_HELIUM : WA_MAX_FAST_CHUNK_LITE;
+  const isLiteModel =
+    model === 'gemini-3.5-flash-lite' || model === 'gemini-flash-lite-latest';
+  const modelCap = isLiteModel ? WA_MAX_FAST_CHUNK_LITE : WA_MAX_FAST_CHUNK_HELIUM;
   let chunkLimit = Math.min(safeConfigured, modelCap);
   if (pendingRows[0].attempts > 0) {
     chunkLimit = Math.min(chunkLimit, WA_RETRY_SAFE_CHUNK);

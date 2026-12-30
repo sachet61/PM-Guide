@@ -15,12 +15,21 @@ import {
 } from './ai-server.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
+import {
+  buildDailySummaryChunkContent,
+  buildWhatsappChunkContent,
+  formatRagHitsForPrompt,
+  retrieveRelevantPmContext,
+  upsertKnowledgeChunks,
+  type RagChunkInput,
+} from './rag-server.ts';
 import { loadServerAppSettings } from './settings-server.ts';
 import {
   WA_BATCH_RESPONSE_SCHEMA,
   WA_FAST_CONTEXT_HISTORY,
   WA_MAX_ATTEMPTS,
   evaluateBatchCooldown,
+  getGenerationConfigForModel,
   isRecentDuplicateWhatsappMessage,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
@@ -679,21 +688,6 @@ export async function handleWhatsappProcessRequest(params: {
     3
   );
 
-  const promptInput = [
-    `ACTIVE_DATE: ${todayISO} (Timezone: ${process.env.APP_TIMEZONE || 'Asia/Kathmandu'})`,
-    `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer, focus: s.focusTag, checks: s.checks })))}`,
-    `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title, done: r.completed })))}`,
-    `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
-    `ACTIVE_TIMERS: ${JSON.stringify(snapshot.activeTimers.map((t) => ({ site: t.siteName, label: t.elementLabel, castDate: t.castDate })))}`,
-    ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
-    `YESTERDAY_CARRYOVER (${yesterdayISO}): ${JSON.stringify({
-      generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 500),
-      tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 500),
-    })}`,
-    `STORED_CONTEXT_MESSAGES (${contextHistoryPayload.length}):\n${JSON.stringify(contextHistoryPayload)}`,
-    `PENDING_MESSAGES_TO_ANALYZE (${batchPayload.length}):\n${JSON.stringify(batchPayload)}`,
-  ].join('\n\n');
-
   const batchTimeoutMs = Math.min(AI_SERVER_TIMEOUT_MS, WA_BATCH_TIMEOUT_MS);
   const ai = new GoogleGenAI({
     apiKey,
@@ -703,8 +697,42 @@ export async function handleWhatsappProcessRequest(params: {
     },
   });
 
+  // Phase 3 Hybrid RAG: pull relevant multi-week matches not already in 36h stored history
+  const excludeIds = new Set<string>([
+    ...pendingRows.map((r) => r.id),
+    ...priorHistoryRows.map((r) => r.id),
+  ]);
+  const ragQueryText = batchPayload
+    .map((b) => `${b.name} ${b.group} ${b.text}`)
+    .join(' ')
+    .slice(0, 380);
+  const ragRes = await retrieveRelevantPmContext({
+    sb,
+    ai,
+    queryText: ragQueryText,
+    matchCount: 5,
+    excludeSourceIds: excludeIds,
+  }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
+  const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1200);
+
+  const promptInput = [
+    `ACTIVE_DATE: ${todayISO} (Timezone: ${process.env.APP_TIMEZONE || 'Asia/Kathmandu'})`,
+    `SITES: ${JSON.stringify(snapshot.sites.map((s) => ({ id: s.id, name: s.name, engineer: s.engineer, focus: s.focusTag, checks: s.checks })))}`,
+    `ROUTINE_KEYS: ${JSON.stringify(snapshot.routineItems.map((r) => ({ key: r.key, title: r.title, done: r.completed })))}`,
+    `OPEN_BLOCKERS: ${JSON.stringify(snapshot.openBlockers.map((b) => ({ id: b.id, site: b.siteName, title: b.title })))}`,
+    `ACTIVE_TIMERS: ${JSON.stringify(snapshot.activeTimers.map((t) => ({ site: t.siteName, label: t.elementLabel, castDate: t.castDate })))}`,
+    ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
+    ...(ragBlock ? [`HISTORICAL_RAG_CONTEXT:\n${ragBlock}`] : []),
+    `YESTERDAY_CARRYOVER (${yesterdayISO}): ${JSON.stringify({
+      generalLog: (yesterdaySummaryRow?.general_log ?? '').slice(0, 500),
+      tomorrowPriorities: (yesterdaySummaryRow?.tomorrow_priorities ?? '').slice(0, 500),
+    })}`,
+    `STORED_CONTEXT_MESSAGES (${contextHistoryPayload.length}):\n${JSON.stringify(contextHistoryPayload)}`,
+    `PENDING_MESSAGES_TO_ANALYZE (${batchPayload.length}):\n${JSON.stringify(batchPayload)}`,
+  ].join('\n\n');
+
   const nowISO = new Date().toISOString();
-  const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+  const generationConfig = getGenerationConfigForModel(model);
 
   try {
     const interaction = await withTimeout(
@@ -714,7 +742,7 @@ export async function handleWhatsappProcessRequest(params: {
             model,
             input: promptInput,
             system_instruction: WA_BATCH_SYSTEM_INSTRUCTION,
-            generation_config: { thinking_level: thinkingLevel },
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
             response_format: {
               type: 'text',
               mime_type: 'application/json',
@@ -806,6 +834,49 @@ export async function handleWhatsappProcessRequest(params: {
       );
     }
 
+    // Index processed messages (+ updated daily summary) into Phase 3 RAG table (non-fatal)
+    let ragIndexedCount = 0;
+    let ragSchemaReady = ragRes.schemaReady;
+    try {
+      const ragChunks: RagChunkInput[] = pendingRows.map((row) => {
+        const res = resultMap.get(row.id);
+        return {
+          sourceType: 'whatsapp',
+          sourceId: row.id,
+          siteId: res?.siteId ?? null,
+          logDate: (row.received_at || '').slice(0, 10) || todayISO,
+          content: buildWhatsappChunkContent({
+            receivedAt: row.received_at,
+            siteName: res?.siteName,
+            sender: stripSelfWhatsappPrefix(row.sender),
+            groupName: row.group_name,
+            messageText: row.message_text,
+            aiSummary: res?.summary,
+            aiWatchout: res?.watchOut,
+          }),
+        };
+      });
+      if (dailyContext && (dailyContext.daySummary || dailyContext.nextDayPriorities)) {
+        ragChunks.push({
+          sourceType: 'daily_summary',
+          sourceId: todayISO,
+          siteId: null,
+          logDate: todayISO,
+          content: buildDailySummaryChunkContent({
+            logDate: todayISO,
+            generalLog: dailyContext.daySummary,
+            watchOuts: dailyContext.watchOuts,
+            tomorrowPriorities: dailyContext.nextDayPriorities,
+          } as Parameters<typeof buildDailySummaryChunkContent>[0]),
+        });
+      }
+      const ragUpsert = await upsertKnowledgeChunks({ sb, ai, chunks: ragChunks });
+      ragIndexedCount = ragUpsert.upserted;
+      ragSchemaReady = ragUpsert.schemaReady;
+    } catch {
+      // Non-fatal: batch processing already succeeded
+    }
+
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -814,6 +885,9 @@ export async function handleWhatsappProcessRequest(params: {
         archivedInfoCount,
         actionableCount,
         skillsUsed: skills.skillIds,
+        ragHitsUsed: ragRes.hits.length,
+        ragIndexedCount,
+        ragSchemaReady,
         remainingPending,
         contextMessagesRead: contextHistoryPayload.length,
         dailyContextUpdated: Boolean(dailyContext),

@@ -410,10 +410,19 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                     className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#EA580C]/30 focus:border-[#EA580C]"
                   >
                     <option value="gemini-3.5-flash-lite">
-                      gemini-3.5-flash-lite (Lowest cost)
+                      Gemini 3.5 Flash Lite (Lowest cost · Free)
+                    </option>
+                    <option value="gemini-flash-lite-latest">
+                      Gemini Flash-Lite Latest (Auto Lite · Free)
+                    </option>
+                    <option value="gemini-flash-latest">
+                      Gemini Flash Latest (Auto Flash · Free)
                     </option>
                     <option value="gemini-helium">
-                      gemini-helium (Higher reasoning)
+                      Gemini Helium (Balanced reasoning · Free)
+                    </option>
+                    <option value="gemini-4-hydrogen">
+                      Gemini Hydrogen (Deepest free tier · Free)
                     </option>
                   </select>
                 </div>
@@ -479,7 +488,7 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                       Max Messages per Batch
                     </label>
                     <span className="block text-xs text-slate-500">
-                      Target max per run (5–50); auto-chunks to 10 (6 on Helium) to avoid cron timeouts
+                      Target max per run (5–50); auto-chunks 10 (Lite) or 6 (Flash/Helium/Hydrogen)
                     </span>
                   </div>
                   <input

@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Database,
   Loader2,
   RefreshCw,
   Trash2,
@@ -90,6 +91,12 @@ export function WhatsappInboxPanel({
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [loadingArchived, setLoadingArchived] = useState(false);
   const [archivedItems, setArchivedItems] = useState<WhatsappInboxItem[]>([]);
+  const [ragStatus, setRagStatus] = useState<{
+    checked: boolean;
+    schemaReady: boolean;
+    totalChunks: number;
+  }>({ checked: false, schemaReady: false, totalChunks: 0 });
+  const [ragSyncing, setRagSyncing] = useState(false);
 
   const togglePendingExpand = (id: string) => {
     setExpandedPendingIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -255,6 +262,75 @@ export function WhatsappInboxPanel({
       cancelled = true;
     };
   }, [useSupabase]);
+
+  const loadRagStatus = useCallback(async () => {
+    if (!useSupabase || !supabase) return;
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) return;
+      const res = await fetch('/api/ai/rag-sync', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const json = (await res.json().catch(() => ({}))) as {
+        schemaReady?: boolean;
+        totalChunks?: number;
+      };
+      setRagStatus({
+        checked: true,
+        schemaReady: Boolean(json.schemaReady),
+        totalChunks: typeof json.totalChunks === 'number' ? json.totalChunks : 0,
+      });
+    } catch {
+      // ignore non-critical status fetch error
+    }
+  }, [useSupabase]);
+
+  useEffect(() => {
+    void loadRagStatus();
+  }, [loadRagStatus]);
+
+  const handleRagSync = async () => {
+    if (!useSupabase || !supabase || ragSyncing) return;
+    setRagSyncing(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/ai/rag-sync', { method: 'POST', headers });
+      const data = (await res.json().catch(() => ({}))) as {
+        schemaReady?: boolean;
+        indexedNow?: number;
+        totalIndexed?: number;
+        remainingEstimate?: number;
+        note?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not index RAG history.');
+      if (!data.schemaReady) {
+        setRagStatus({ checked: true, schemaReady: false, totalChunks: 0 });
+        setStatusMessage(data.note || 'Run Phase 3 SQL migration in Supabase first.');
+        return;
+      }
+      const total = typeof data.totalIndexed === 'number' ? data.totalIndexed : 0;
+      const now = typeof data.indexedNow === 'number' ? data.indexedNow : 0;
+      const rem = typeof data.remainingEstimate === 'number' ? data.remainingEstimate : 0;
+      setRagStatus({ checked: true, schemaReady: true, totalChunks: total });
+      setStatusMessage(
+        now === 0
+          ? `RAG Memory up to date (${total} chunks indexed).`
+          : `Indexed ${now} chunks (${total} total${rem > 0 ? `, ~${rem} remaining — tap again` : ''}).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'RAG sync failed.');
+    } finally {
+      setRagSyncing(false);
+    }
+  };
 
   const handleToggleIncludeSelf = async (checked: boolean) => {
     const next = { ...appSettings, includeSelfMessages: checked };
@@ -490,11 +566,11 @@ export function WhatsappInboxPanel({
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="text-xs font-semibold text-slate-900">
-              Scheduled Flash Lite Batching
+              Scheduled AI Batching
             </p>
             <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-              Every message is stored. Each run processes up to 10 pending messages (6 on
-              Helium) with the latest 35 stored msgs for context so cron jobs finish fast.
+              Every message is stored. Each run processes up to 10 msgs (Lite) or 6 msgs
+              (Flash / Helium / Hydrogen) with 36h + RAG context.
             </p>
           </div>
           <button
@@ -1027,6 +1103,40 @@ export function WhatsappInboxPanel({
                 ))
               )}
             </div>
+          )}
+        </div>
+      )}
+
+      {/* Phase 3 Hybrid RAG Memory Sync */}
+      {useSupabase && (
+        <div className="bg-white border border-slate-200 rounded-2xl px-3.5 py-3 flex items-center justify-between gap-2.5">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
+              <Database className="w-3.5 h-3.5 text-[#C2410C]" aria-hidden="true" />
+              <span>Multi-Week RAG Memory</span>
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+              {!ragStatus.checked
+                ? 'Checking Supabase RAG index…'
+                : !ragStatus.schemaReady
+                  ? 'Run Phase 3 SQL migration in Supabase to unlock vector + keyword search.'
+                  : `${ragStatus.totalChunks} chunks indexed (SOPs, logs, blockers, WhatsApp).`}
+            </p>
+          </div>
+          {ragStatus.schemaReady && (
+            <button
+              type="button"
+              disabled={ragSyncing}
+              onClick={() => void handleRagSync()}
+              className="min-h-[38px] px-3 rounded-xl bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              {ragSyncing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>{ragSyncing ? 'Indexing…' : 'Sync History'}</span>
+            </button>
           )}
         </div>
       )}

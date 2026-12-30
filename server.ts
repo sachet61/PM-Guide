@@ -16,6 +16,7 @@ import {
   handleWhatsappIngestRequest,
   handleWhatsappProcessRequest,
 } from './src/lib/whatsapp-server.ts';
+import { handleRagSyncRequest } from './src/lib/rag-server.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -111,6 +112,23 @@ async function startServer() {
   };
   app.get('/api/ai/whatsapp-process', processHandler);
   app.post('/api/ai/whatsapp-process', processHandler);
+
+  const ragSyncHandler = async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleRagSyncRequest({
+      method: req.method,
+      headers: req.headers,
+      clientIp,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  };
+  app.get('/api/ai/rag-sync', ragSyncHandler);
+  app.post('/api/ai/rag-sync', ragSyncHandler);
 
   if (!isProduction) {
     // Dynamically import Vite only in local development; production uses static dist/ or Vercel CDN + /api/* functions
