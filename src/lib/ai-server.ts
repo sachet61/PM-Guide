@@ -604,7 +604,7 @@ export async function handleAiChatRequest(params: {
       keys: apiKeys,
       preorderedKeys: orderedKeys,
       totalTimeoutMs: AI_SERVER_TIMEOUT_MS,
-      maxAttempts: Math.min(apiKeys.length, 3),
+      maxAttempts: apiKeys.length,
       run: (ai, signal) =>
         ai.interactions.create(
           {

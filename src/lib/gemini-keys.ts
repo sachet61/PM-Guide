@@ -183,7 +183,7 @@ export function isRetryableGeminiError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   if (/INVALID_ARGUMENT/i.test(msg)) return false;
 
-  return /RESOURCE_EXHAUSTED|RATE_LIMIT|TOO_MANY_REQUESTS|QUOTA|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAVAILABLE|OVERLOADED|\b429\b|\b503\b/i.test(
+  return /RESOURCE_EXHAUSTED|RATE_LIMIT|TOO_MANY_REQUESTS|QUOTA|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAVAILABLE|OVERLOADED|FETCH_ERROR|FAILED_TO_FETCH|NETWORK|TIMEOUT|LIMIT|EXCEEDED|\b429\b|\b503\b/i.test(
     msg
   );
 }
@@ -256,8 +256,8 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     keys,
     preorderedKeys,
     totalTimeoutMs,
-    maxAttempts = 3,
-    perAttemptTimeoutMs = totalTimeoutMs,
+    maxAttempts = keys.length,
+    perAttemptTimeoutMs = Math.max(4_000, Math.floor(totalTimeoutMs / Math.max(1, keys.length))),
     createClient = createGeminiClient,
     run,
   } = params;

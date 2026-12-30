@@ -841,7 +841,7 @@ export async function handleWhatsappProcessRequest(params: {
       keys: apiKeys,
       preorderedKeys: orderedKeys,
       totalTimeoutMs: batchTimeoutMs,
-      maxAttempts: Math.min(apiKeys.length, 3),
+      maxAttempts: apiKeys.length,
       run: (ai, signal) =>
         ai.interactions.create(
           {
