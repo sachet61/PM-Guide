@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 const SETTINGS_KEY = 'ai_key_rotation_state';
+const DB_LOOKUP_TIMEOUT_MS = 1_500;
 
 interface KeyRotationDbState {
   activeIndex: number;
@@ -16,11 +17,17 @@ export async function getWorkingAiKeyIndexFromDb(
   if (!sb || totalKeys <= 1) return 0;
 
   try {
-    const { data, error } = await sb
+    const queryPromise = sb
       .from('app_settings')
       .select('setting_value')
       .eq('setting_key', SETTINGS_KEY)
       .maybeSingle();
+
+    const timeoutPromise = new Promise<any>((_, reject) =>
+      setTimeout(() => reject(new Error('Supabase settings timeout')), DB_LOOKUP_TIMEOUT_MS)
+    );
+
+    const { data, error } = await Promise.race([queryPromise, timeoutPromise]);
 
     if (error || !data || !data.setting_value) {
       return 0;
@@ -36,7 +43,7 @@ export async function getWorkingAiKeyIndexFromDb(
       return idx;
     }
   } catch {
-    // Fallback to 0 if table doesn't exist yet or JSON parse fails
+    // Fallback to 0 if table doesn't exist yet, timeout occurs, or parse fails
   }
 
   return 0;
@@ -56,7 +63,7 @@ export async function saveWorkingAiKeyIndexToDb(
   };
 
   try {
-    await sb.from('app_settings').upsert(
+    const upsertPromise = sb.from('app_settings').upsert(
       {
         setting_key: SETTINGS_KEY,
         setting_value: payload,
@@ -64,7 +71,13 @@ export async function saveWorkingAiKeyIndexToDb(
       },
       { onConflict: 'setting_key' }
     );
+
+    const timeoutPromise = new Promise<any>((_, reject) =>
+      setTimeout(() => reject(new Error('Supabase settings timeout')), DB_LOOKUP_TIMEOUT_MS)
+    );
+
+    await Promise.race([upsertPromise, timeoutPromise]);
   } catch {
-    // Non-fatal if app_settings table hasn't been migrated yet
+    // Non-fatal if app_settings table hasn't been migrated yet or timeout occurs
   }
 }
