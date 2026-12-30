@@ -1,17 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { GoogleGenAI } from '@google/genai';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  GeminiKeyPoolExhaustedError,
   executeWithGeminiKeyFailover,
   getRotatedGeminiKeys,
   isRetryableGeminiError,
   markGeminiKeyCooldown,
+  markGeminiSlotCooldown,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
   resetGeminiKeyStateForTests,
 } from './gemini-keys.ts';
+import {
+  DB_LOOKUP_TIMEOUT_MS,
+  getWorkingAiKeyIndexFromDb,
+  getWorkingAiKeyStateFromDb,
+  setWorkingAiKeyIndexInDb,
+} from './gemini-keys-db.ts';
 
-test('parseGeminiApiKeys supports single key, comma-separated, JSON array, and dedupes placeholders', () => {
+test('parseGeminiApiKeys merges GEMINI_API_KEY + JSON array GEMINI_API_KEYS, strips quotes, ignores placeholders, and dedupes', () => {
   assert.deepEqual(parseGeminiApiKeys('AIzaSingleKey123456', ''), [
     'AIzaSingleKey123456',
   ]);
@@ -20,10 +29,17 @@ test('parseGeminiApiKeys supports single key, comma-separated, JSON array, and d
     ['AIzaKeyOne111', 'AIzaKeyTwo222']
   );
   assert.deepEqual(
+    parseGeminiApiKeys(
+      '  "AIzaKeyA111"  ',
+      '\'["AIzaKeyB222", "AIzaKeyA111", "YOUR_GEMINI_API_KEY", "", "AIzaKeyC333"]\''
+    ),
+    ['AIzaKeyA111', 'AIzaKeyB222', 'AIzaKeyC333']
+  );
+  assert.deepEqual(
     parseGeminiApiKeys('AIzaKeyA111, "AIzaKeyB222"\nAIzaKeyC333', 'AIzaKeyD444'),
     ['AIzaKeyA111', 'AIzaKeyB222', 'AIzaKeyC333', 'AIzaKeyD444']
   );
-  assert.deepEqual(parseGeminiApiKeys('MY_GEMINI_API_KEY', ''), []);
+  assert.deepEqual(parseGeminiApiKeys('MY_GEMINI_API_KEY', 'REPLACE_ME, ""'), []);
 });
 
 test('getRotatedGeminiKeys rotates starting slot on each call and demotes cooled-down keys', () => {
@@ -42,68 +58,131 @@ test('getRotatedGeminiKeys rotates starting slot on each call and demotes cooled
   resetGeminiKeyStateForTests(0);
 });
 
-test('isRetryableGeminiError retries 429/503/403 but rejects 400 and AbortError', () => {
+test('isRetryableGeminiError retries 429/503/500/403/quota/network/AbortError and rejects 400 INVALID_ARGUMENT/404', () => {
   assert.equal(isRetryableGeminiError(Object.assign(new Error('quota'), { status: 429 })), true);
   assert.equal(isRetryableGeminiError(Object.assign(new Error('overloaded'), { status: 503 })), true);
+  assert.equal(isRetryableGeminiError(Object.assign(new Error('server error'), { status: 500 })), true);
+  assert.equal(isRetryableGeminiError(Object.assign(new Error('revoked'), { status: 403 })), true);
   assert.equal(isRetryableGeminiError(new Error('RESOURCE_EXHAUSTED')), true);
-  assert.equal(isRetryableGeminiError(Object.assign(new Error('bad schema'), { status: 400 })), false);
-  const abort = new Error('timeout');
+  assert.equal(isRetryableGeminiError(new Error('Quota exceeded: limit: 0')), true);
+
+  const networkErr = new TypeError('fetch failed', {
+    cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+  });
+  assert.equal(isRetryableGeminiError(networkErr), true);
+  assert.equal(isRetryableGeminiError(new Error('socket hang up')), true);
+  assert.equal(isRetryableGeminiError(new Error('connect ETIMEDOUT')), true);
+
+  const abort = new Error('Attempt timed out after 14000ms.');
   abort.name = 'AbortError';
-  assert.equal(isRetryableGeminiError(abort), false);
+  assert.equal(isRetryableGeminiError(abort), true);
+
+  assert.equal(
+    isRetryableGeminiError(Object.assign(new Error('API_KEY_INVALID'), { status: 400 })),
+    true
+  );
+  assert.equal(
+    isRetryableGeminiError(Object.assign(new Error('INVALID_ARGUMENT bad schema'), { status: 400 })),
+    false
+  );
+  assert.equal(isRetryableGeminiError(Object.assign(new Error('not found'), { status: 404 })), false);
 });
 
-test('executeWithGeminiKeyFailover switches keys on 429 and stops immediately on 400', async () => {
+test('executeWithGeminiKeyFailover starts at DB-persisted working index and skips cooled slots', async () => {
   resetGeminiKeyStateForTests(0);
-  const usedKeys: string[] = [];
+  const usedSlots: number[] = [];
 
   const res = await executeWithGeminiKeyFailover({
-    keys: ['key-alpha', 'key-beta', 'key-gamma'],
+    keys: ['key-0', 'key-1', 'key-2', 'key-3'],
+    dbActiveIndex: 2,
     totalTimeoutMs: 10_000,
+    perAttemptTimeoutMs: 4_000,
     createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
-    run: async (ai) => {
+    run: async (_ai, _signal, meta) => {
+      usedSlots.push(meta.slotIndex);
+      return `ok-${meta.slotIndex}`;
+    },
+  });
+
+  assert.equal(res.slotIndex, 2);
+  assert.equal(res.result, 'ok-2');
+  assert.deepEqual(usedSlots, [2]);
+
+  // If slot 2 is cooled down, DB index 2 must STILL be skipped in favor of next healthy slot (3)
+  markGeminiSlotCooldown(2, 60_000, Date.now(), 'key-2');
+  usedSlots.length = 0;
+  const res2 = await executeWithGeminiKeyFailover({
+    keys: ['key-0', 'key-1', 'key-2', 'key-3'],
+    dbActiveIndex: 2,
+    totalTimeoutMs: 10_000,
+    perAttemptTimeoutMs: 4_000,
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (_ai, _signal, meta) => {
+      usedSlots.push(meta.slotIndex);
+      return `ok-${meta.slotIndex}`;
+    },
+  });
+
+  assert.equal(res2.slotIndex, 3);
+  assert.deepEqual(usedSlots, [3]);
+  resetGeminiKeyStateForTests(0);
+});
+
+test('executeWithGeminiKeyFailover rotates on 429, RESOURCE_EXHAUSTED, fetch failed, and per-key timeout, promoting working index non-blockingly', async () => {
+  resetGeminiKeyStateForTests(0);
+  const usedKeys: string[] = [];
+  let promotedTo: number | null = null;
+  let dbWriteCompleted = false;
+
+  const start = Date.now();
+  const res = await executeWithGeminiKeyFailover({
+    keys: ['key-alpha', 'key-beta', 'key-gamma', 'key-delta'],
+    dbActiveIndex: 0,
+    totalTimeoutMs: 10_000,
+    perAttemptTimeoutMs: 120,
+    onWorkingIndexChange: async (newIndex) => {
+      promotedTo = newIndex;
+      // Intentionally hang longer than test timeout to prove promotion is NON-BLOCKING
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      dbWriteCompleted = true;
+    },
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (ai, signal) => {
       const k = (ai as unknown as { apiKey: string }).apiKey;
       usedKeys.push(k);
       if (k === 'key-alpha') {
         throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
       }
+      if (k === 'key-beta') {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('ECONNRESET'), { code: 'ECONNRESET' }),
+        });
+      }
+      if (k === 'key-gamma') {
+        // Simulate a hanging key that respects AbortSignal
+        return await new Promise<string>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
       return `ok-from-${k}`;
     },
   });
+  const elapsed = Date.now() - start;
 
-  assert.equal(res.result, 'ok-from-key-beta');
-  assert.equal(res.attemptsUsed, 2);
-  assert.deepEqual(usedKeys, ['key-alpha', 'key-beta']);
+  assert.equal(res.result, 'ok-from-key-delta');
+  assert.equal(res.slotIndex, 3);
+  assert.equal(res.attemptsUsed, 4);
+  assert.deepEqual(usedKeys, ['key-alpha', 'key-beta', 'key-gamma', 'key-delta']);
+  assert.equal(promotedTo, 3);
+  // Must return immediately without waiting for the 250ms DB write
+  assert.equal(dbWriteCompleted, false);
+  assert.ok(elapsed < 1_000, `Expected fast non-blocking return, got ${elapsed}ms`);
 
-  // Next request rotates to slot 2 (key-beta), then slot 3 (key-gamma), skipping cooled key-alpha
-  usedKeys.length = 0;
-  const res2 = await executeWithGeminiKeyFailover({
-    keys: ['key-alpha', 'key-beta', 'key-gamma'],
-    totalTimeoutMs: 10_000,
-    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
-    run: async (ai) => {
-      const k = (ai as unknown as { apiKey: string }).apiKey;
-      usedKeys.push(k);
-      return `ok-from-${k}`;
-    },
-  });
-  assert.equal(res2.result, 'ok-from-key-beta');
-  assert.deepEqual(usedKeys, ['key-beta']);
-
-  usedKeys.length = 0;
-  const res3 = await executeWithGeminiKeyFailover({
-    keys: ['key-alpha', 'key-beta', 'key-gamma'],
-    totalTimeoutMs: 10_000,
-    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
-    run: async (ai) => {
-      const k = (ai as unknown as { apiKey: string }).apiKey;
-      usedKeys.push(k);
-      return `ok-from-${k}`;
-    },
-  });
-  assert.equal(res3.result, 'ok-from-key-gamma');
-  assert.deepEqual(usedKeys, ['key-gamma']);
-
-  // 400 errors must NOT waste other keys
+  // 400 INVALID_ARGUMENT must NOT waste other keys
   usedKeys.length = 0;
   await assert.rejects(
     executeWithGeminiKeyFailover({
@@ -120,6 +199,118 @@ test('executeWithGeminiKeyFailover switches keys on 429 and stops immediately on
   );
   assert.equal(usedKeys.length, 1);
   resetGeminiKeyStateForTests(0);
+});
+
+test('executeWithGeminiKeyFailover stops rotating cleanly at overall deadline and reports per-slot failure details', async () => {
+  resetGeminiKeyStateForTests(0);
+  const usedSlots: number[] = [];
+
+  await assert.rejects(
+    executeWithGeminiKeyFailover({
+      keys: ['key-0', 'key-1', 'key-2'],
+      dbActiveIndex: 0,
+      totalTimeoutMs: 2_600,
+      perAttemptTimeoutMs: 1_000,
+      createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+      run: async (_ai, signal, meta) => {
+        usedSlots.push(meta.slotIndex);
+        if (meta.slotIndex === 0) {
+          throw Object.assign(new Error('RESOURCE_EXHAUSTED quota'), { status: 429 });
+        }
+        return await new Promise<string>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const err = new Error('timed out');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof GeminiKeyPoolExhaustedError);
+      assert.match(err.message, /slot 0: 429 quota/);
+      assert.match(err.message, /slot 1: timeout/);
+      assert.equal(err.status, 429);
+      return true;
+    }
+  );
+
+  // Remaining budget after slot 0 (instant) + slot 1 (1000ms) is ~1600ms (< 2000ms MIN_RETRY_BUDGET_MS),
+  // so slot 2 is skipped cleanly before deadline overrun.
+  assert.deepEqual(usedSlots, [0, 1]);
+  resetGeminiKeyStateForTests(0);
+});
+
+test('getWorkingAiKeyIndexFromDb aborts and falls back to 0 when Supabase hangs past 1500ms', async () => {
+  let aborted = false;
+  const hangingSb = {
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          abortSignal: (signal: AbortSignal) => {
+            signal.addEventListener('abort', () => {
+              aborted = true;
+            });
+            return {
+              maybeSingle: () =>
+                new Promise(() => {
+                  // Hang forever
+                }),
+            };
+          },
+        }),
+      }),
+    }),
+  } as unknown as SupabaseClient;
+
+  const start = Date.now();
+  const idx = await getWorkingAiKeyIndexFromDb(hangingSb, 3, DB_LOOKUP_TIMEOUT_MS);
+  const elapsed = Date.now() - start;
+
+  assert.equal(idx, 0);
+  assert.equal(aborted, true);
+  assert.ok(
+    elapsed >= 1_400 && elapsed < 2_500,
+    `Expected ~1500ms timeout fallback, got ${elapsed}ms`
+  );
+
+  // Verify healthy DB response parses activeIndex and active cooldowns
+  const future = Date.now() + 60_000;
+  const healthySb = {
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          abortSignal: () => ({
+            maybeSingle: async () => ({
+              data: {
+                setting_value: {
+                  activeIndex: 2,
+                  cooldowns: { '0': future, '1': Date.now() - 5_000 },
+                },
+              },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+      upsert: () => ({
+        abortSignal: (signal: AbortSignal) =>
+          new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve({ error: { message: 'aborted' } }));
+          }),
+      }),
+    }),
+  } as unknown as SupabaseClient;
+
+  const state = await getWorkingAiKeyStateFromDb(healthySb, 3);
+  assert.equal(state.activeIndex, 2);
+  assert.deepEqual(state.cooldowns, { '0': future });
+  assert.equal(state.source, 'db');
+
+  // Verify write timeout also settles quickly without throwing
+  const writeStart = Date.now();
+  await setWorkingAiKeyIndexInDb(healthySb, 2, 3, { '0': future }, 100);
+  assert.ok(Date.now() - writeStart < 500);
 });
 
 test('redactPotentialApiKeys masks AIza tokens in error strings', () => {

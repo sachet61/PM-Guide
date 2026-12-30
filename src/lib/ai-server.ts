@@ -11,14 +11,16 @@ import {
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
 import {
-  createGeminiClient,
+  DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
+  GeminiKeyPoolExhaustedError,
+  MIN_RETRY_BUDGET_MS,
   executeWithGeminiKeyFailover,
-  getRotatedGeminiKeys,
   parseGeminiApiKeys,
+  redactPotentialApiKeys,
 } from './gemini-keys.ts';
 import {
-  getWorkingAiKeyIndexFromDb,
-  saveWorkingAiKeyIndexToDb,
+  getWorkingAiKeyStateFromDb,
+  persistWorkingAiKeyIndexNonBlocking,
 } from './gemini-keys-db.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
@@ -401,6 +403,13 @@ export function normalizeAndValidateSnapshot(
 }
 
 function getUpstreamErrorResponse(err: unknown): { status: number; message: string } {
+  if (err instanceof GeminiKeyPoolExhaustedError) {
+    return {
+      status: err.status,
+      message: err.message,
+    };
+  }
+
   const status =
     typeof err === 'object' &&
     err !== null &&
@@ -408,12 +417,14 @@ function getUpstreamErrorResponse(err: unknown): { status: number; message: stri
     typeof (err as { status?: unknown }).status === 'number'
       ? (err as { status: number }).status
       : 500;
-  const rawMessage = err instanceof Error ? err.message : String(err);
+  const rawMessage = redactPotentialApiKeys(
+    err instanceof Error ? err.message : String(err)
+  );
 
   if (err instanceof Error && err.name === 'AbortError') {
     return {
       status: 504,
-      message: 'AI Helper timed out on this request. Please tap Retry.',
+      message: `AI Helper request timed out (${rawMessage || 'deadline reached'}). Please tap Retry.`,
     };
   }
   if (status === 400 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMessage)) {
@@ -584,25 +595,27 @@ export async function handleAiChatRequest(params: {
     3
   );
 
-  // Load database-tracked working AI key index for zero-latency routing to known working key
-  const sbChat = createServiceSupabaseClient?.() ?? null;
-  const dbIndex = await getWorkingAiKeyIndexFromDb(sbChat, apiKeys.length);
-  const orderedKeys = getRotatedGeminiKeys(apiKeys);
-  if (dbIndex > 0 && dbIndex < apiKeys.length) {
-    const working = apiKeys[dbIndex];
-    const filtered = orderedKeys.filter((k) => k !== working);
-    orderedKeys.length = 0;
-    orderedKeys.push(working, ...filtered);
-  }
-
-  const ragAi: GoogleGenAI = createGeminiClient(orderedKeys[0], AI_SERVER_TIMEOUT_MS);
+  // Start overall 48s request deadline before DB/RAG lookups so we always finish cleanly before Vercel's 60s cap.
+  const requestDeadline = Date.now() + AI_SERVER_TIMEOUT_MS;
+  const sbChat = createServiceSupabaseClient();
+  const keyState = await getWorkingAiKeyStateFromDb(sbChat, apiKeys.length);
 
   // Phase 3 Hybrid RAG: retrieve relevant past WhatsApp/summary/blocker/SOP chunks
-  // Non-fatal if Phase 3 SQL migration has not been applied yet.
+  // Uses key failover with a tight 6s budget; non-fatal if Phase 3 SQL migration isn't applied yet.
   const ragRes = await retrieveRelevantPmContext({
-    ai: ragAi,
+    sb: sbChat,
     queryText: message,
     matchCount: 6,
+    failover: {
+      keys: apiKeys,
+      dbActiveIndex: keyState.activeIndex,
+      dbCooldowns: keyState.cooldowns,
+      deadlineMs: Math.min(requestDeadline - 12_000, Date.now() + 6_000),
+      onWorkingIndexChange: (newIdx, cooldowns) =>
+        persistWorkingAiKeyIndexNonBlocking(sbChat, newIdx, apiKeys.length, cooldowns),
+      onCooldownChange: (cooldowns, curIdx) =>
+        persistWorkingAiKeyIndexNonBlocking(sbChat, curIdx, apiKeys.length, cooldowns),
+    },
   }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
   const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1400);
 
@@ -621,14 +634,24 @@ export async function handleAiChatRequest(params: {
 
   const model = resolveCostEfficientModel(settings?.model || process.env.AI_MODEL);
   const generationConfig = getGenerationConfigForModel(model);
+  const remainingBudgetMs = Math.max(
+    MIN_RETRY_BUDGET_MS + 1_000,
+    requestDeadline - Date.now()
+  );
 
   try {
     const { result: interaction } = await executeWithGeminiKeyFailover({
       keys: apiKeys,
-      dbActiveIndex: dbIndex,
-      onWorkingIndexChange: (newIdx) => saveWorkingAiKeyIndexToDb(sbChat, newIdx, apiKeys.length),
-      totalTimeoutMs: AI_SERVER_TIMEOUT_MS,
+      dbActiveIndex: keyState.activeIndex,
+      dbCooldowns: keyState.cooldowns,
+      onWorkingIndexChange: (newIdx, cooldowns) =>
+        persistWorkingAiKeyIndexNonBlocking(sbChat, newIdx, apiKeys.length, cooldowns),
+      onCooldownChange: (cooldowns, curIdx) =>
+        persistWorkingAiKeyIndexNonBlocking(sbChat, curIdx, apiKeys.length, cooldowns),
+      totalTimeoutMs: remainingBudgetMs,
+      perAttemptTimeoutMs: DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
       maxAttempts: apiKeys.length,
+      label: 'chat',
       run: (ai, signal) =>
         ai.interactions.create(
           {

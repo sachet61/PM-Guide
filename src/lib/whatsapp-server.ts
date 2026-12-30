@@ -18,15 +18,16 @@ import {
 } from './ai-server.ts';
 import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
 import {
-  createGeminiClient,
+  DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS,
+  GeminiKeyPoolExhaustedError,
+  MIN_RETRY_BUDGET_MS,
   executeWithGeminiKeyFailover,
-  getRotatedGeminiKeys,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
 } from './gemini-keys.ts';
 import {
-  getWorkingAiKeyIndexFromDb,
-  saveWorkingAiKeyIndexToDb,
+  getWorkingAiKeyStateFromDb,
+  persistWorkingAiKeyIndexNonBlocking,
 } from './gemini-keys-db.ts';
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { ROUTINE_BLOCKS } from './jcg-standards.ts';
@@ -794,15 +795,8 @@ export async function handleWhatsappProcessRequest(params: {
   );
 
   const batchTimeoutMs = Math.min(AI_SERVER_TIMEOUT_MS, WA_BATCH_TIMEOUT_MS);
-  const dbIndex = await getWorkingAiKeyIndexFromDb(sb, apiKeys.length);
-  const orderedKeys = getRotatedGeminiKeys(apiKeys);
-  if (dbIndex > 0 && dbIndex < apiKeys.length) {
-    const working = apiKeys[dbIndex];
-    const filtered = orderedKeys.filter((k) => k !== working);
-    orderedKeys.length = 0;
-    orderedKeys.push(working, ...filtered);
-  }
-  const ragAi: GoogleGenAI = createGeminiClient(orderedKeys[0], batchTimeoutMs);
+  const batchDeadline = Date.now() + batchTimeoutMs;
+  const keyState = await getWorkingAiKeyStateFromDb(sb, apiKeys.length);
 
   // Phase 3 Hybrid RAG: pull relevant multi-week matches not already in 36h stored history
   const excludeIds = new Set<string>([
@@ -815,10 +809,19 @@ export async function handleWhatsappProcessRequest(params: {
     .slice(0, 380);
   const ragRes = await retrieveRelevantPmContext({
     sb,
-    ai: ragAi,
     queryText: ragQueryText,
     matchCount: 5,
     excludeSourceIds: excludeIds,
+    failover: {
+      keys: apiKeys,
+      dbActiveIndex: keyState.activeIndex,
+      dbCooldowns: keyState.cooldowns,
+      deadlineMs: Math.min(batchDeadline - 12_000, Date.now() + 6_000),
+      onWorkingIndexChange: (newIdx, cooldowns) =>
+        persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
+      onCooldownChange: (cooldowns, curIdx) =>
+        persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+    },
   }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
   const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1200);
 
@@ -847,30 +850,42 @@ export async function handleWhatsappProcessRequest(params: {
   const nowISO = new Date().toISOString();
   const generationConfig = getGenerationConfigForModel(model);
 
+  const remainingBatchMs = Math.max(
+    MIN_RETRY_BUDGET_MS + 1_000,
+    batchDeadline - Date.now()
+  );
+
   try {
-    const { result: interaction, ai: winningAi } = await executeWithGeminiKeyFailover({
-      keys: apiKeys,
-      dbActiveIndex: dbIndex,
-      onWorkingIndexChange: (newIdx) => saveWorkingAiKeyIndexToDb(sb, newIdx, apiKeys.length),
-      totalTimeoutMs: batchTimeoutMs,
-      maxAttempts: apiKeys.length,
-      run: (ai, signal) =>
-        ai.interactions.create(
-          {
-            model,
-            input: promptInput,
-            system_instruction: WA_BATCH_SYSTEM_INSTRUCTION,
-            ...(generationConfig ? { generation_config: generationConfig } : {}),
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: WA_BATCH_RESPONSE_SCHEMA as unknown as Record<string, unknown>,
+    const { result: interaction, ai: winningAi, slotIndex: winningSlotIndex } =
+      await executeWithGeminiKeyFailover({
+        keys: apiKeys,
+        dbActiveIndex: keyState.activeIndex,
+        dbCooldowns: keyState.cooldowns,
+        onWorkingIndexChange: (newIdx, cooldowns) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
+        onCooldownChange: (cooldowns, curIdx) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+        totalTimeoutMs: remainingBatchMs,
+        perAttemptTimeoutMs: DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS,
+        maxAttempts: apiKeys.length,
+        label: 'whatsapp-batch',
+        run: (ai, signal) =>
+          ai.interactions.create(
+            {
+              model,
+              input: promptInput,
+              system_instruction: WA_BATCH_SYSTEM_INSTRUCTION,
+              ...(generationConfig ? { generation_config: generationConfig } : {}),
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: WA_BATCH_RESPONSE_SCHEMA as unknown as Record<string, unknown>,
+              },
+              store: false,
             },
-            store: false,
-          },
-          { signal }
-        ),
-    });
+            { signal }
+          ),
+      });
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -1071,7 +1086,21 @@ export async function handleWhatsappProcessRequest(params: {
           } as Parameters<typeof buildDailySummaryChunkContent>[0]),
         });
       }
-      const ragUpsert = await upsertKnowledgeChunks({ sb, ai: winningAi, chunks: ragChunks });
+      const ragUpsert = await upsertKnowledgeChunks({
+        sb,
+        ai: winningAi,
+        chunks: ragChunks,
+        failover: {
+          keys: apiKeys,
+          dbActiveIndex: winningSlotIndex,
+          dbCooldowns: keyState.cooldowns,
+          deadlineMs: batchDeadline,
+          onWorkingIndexChange: (newIdx, cooldowns) =>
+            persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
+          onCooldownChange: (cooldowns, curIdx) =>
+            persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+        },
+      });
       ragIndexedCount = ragUpsert.upserted;
       ragSchemaReady = ragUpsert.schemaReady;
     } catch {
@@ -1099,12 +1128,17 @@ export async function handleWhatsappProcessRequest(params: {
       },
     };
   } catch (err) {
-    const isTimeout = err instanceof Error && err.name === 'AbortError';
-    const errMsg = isTimeout
-      ? 'Batch timed out; next run will automatically retry a smaller chunk (up to 3 messages).'
-      : err instanceof Error
-        ? redactPotentialApiKeys(err.message).slice(0, 200)
-        : 'Batch AI request failed.';
+    const isPoolError = err instanceof GeminiKeyPoolExhaustedError;
+    const isTimeout = isPoolError
+      ? err.allTimedOut
+      : err instanceof Error && err.name === 'AbortError';
+    const detailMsg = isPoolError
+      ? err.message
+      : isTimeout
+        ? 'Batch timed out; next run will automatically retry a smaller chunk (up to 3 messages).'
+        : err instanceof Error
+          ? redactPotentialApiKeys(err.message).slice(0, 220)
+          : 'Batch AI request failed.';
 
     await Promise.all(
       pendingRows.map((row) => {
@@ -1114,19 +1148,23 @@ export async function handleWhatsappProcessRequest(params: {
           .update({
             status: nextAttempts >= WA_MAX_ATTEMPTS ? 'Failed' : 'Pending',
             attempts: nextAttempts,
-            last_error: errMsg,
+            last_error: detailMsg.slice(0, 240),
           })
           .eq('id', row.id);
       })
     );
 
+    const status = isPoolError ? err.status : isTimeout ? 504 : 502;
     return {
-      status: isTimeout ? 504 : 502,
+      status,
       headers: { 'Cache-Control': 'no-store' },
       body: {
-        error: isTimeout
-          ? 'Batch timed out after 45s; pending messages remain queued and will retry in a smaller chunk.'
-          : 'Batch processing failed; pending messages remain queued for the next interval.',
+        error: isPoolError
+          ? `${err.message} Pending messages remain queued.`
+          : isTimeout
+            ? 'Batch timed out after 45s; pending messages remain queued and will retry in a smaller chunk.'
+            : 'Batch processing failed; pending messages remain queued for the next interval.',
+        ...(isPoolError ? { slotErrors: err.slotErrors } : {}),
         processed: 0,
         remainingPending: eligiblePendingRows.length,
         model,

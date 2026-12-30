@@ -307,18 +307,25 @@ export function WhatsappInboxPanel({
     setRagSyncing(true);
     setErrorMessage(null);
     setStatusMessage(null);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 55_000);
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData.session?.access_token;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch('/api/ai/rag-sync', { method: 'POST', headers });
+      const res = await fetch('/api/ai/rag-sync', {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+      });
       const data = (await res.json().catch(() => ({}))) as {
         schemaReady?: boolean;
         indexedNow?: number;
         totalIndexed?: number;
         remainingEstimate?: number;
         note?: string;
+        embedWarning?: string;
         error?: string;
       };
       if (!res.ok) throw new Error(data.error || 'Could not index RAG history.');
@@ -331,14 +338,22 @@ export function WhatsappInboxPanel({
       const now = typeof data.indexedNow === 'number' ? data.indexedNow : 0;
       const rem = typeof data.remainingEstimate === 'number' ? data.remainingEstimate : 0;
       setRagStatus({ checked: true, schemaReady: true, totalChunks: total });
+      const warningSuffix = data.embedWarning ? ` (${data.embedWarning})` : '';
       setStatusMessage(
         now === 0
           ? `RAG Memory up to date (${total} chunks indexed).`
-          : `Indexed ${now} chunks (${total} total${rem > 0 ? `, ~${rem} remaining — tap again` : ''}).`
+          : `Indexed ${now} chunks (${total} total${rem > 0 ? `, ~${rem} remaining — tap again` : ''}).${warningSuffix}`
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'RAG sync failed.');
+      setErrorMessage(
+        err instanceof Error && err.name === 'AbortError'
+          ? 'RAG sync timed out after 55s. Tap Sync again to continue indexing.'
+          : err instanceof Error
+            ? err.message
+            : 'RAG sync failed.'
+      );
     } finally {
+      window.clearTimeout(timer);
       setRagSyncing(false);
     }
   };
@@ -393,20 +408,19 @@ export function WhatsappInboxPanel({
     setProcessing(true);
     setErrorMessage(null);
     setStatusMessage(null);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 55_000);
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData.session?.access_token;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
 
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 55_000);
       const res = await fetch('/api/ai/whatsapp-process', {
         method: 'POST',
         headers,
         signal: controller.signal,
       });
-      window.clearTimeout(timer);
 
       const data = (await res.json().catch(() => ({}))) as {
         processed?: number;
@@ -472,6 +486,7 @@ export function WhatsappInboxPanel({
             : 'Unable to run batch right now.'
       );
     } finally {
+      window.clearTimeout(timer);
       setProcessing(false);
     }
   };

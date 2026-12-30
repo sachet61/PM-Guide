@@ -7,16 +7,24 @@ import {
   type AiHandlerResult,
 } from './ai-server.ts';
 import {
-  createGeminiClient,
-  getRotatedGeminiKeys,
+  DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS,
+  GeminiKeyPoolExhaustedError,
+  executeWithGeminiKeyFailover,
   parseGeminiApiKeys,
+  redactPotentialApiKeys,
 } from './gemini-keys.ts';
+import {
+  getWorkingAiKeyStateFromDb,
+  persistWorkingAiKeyIndexNonBlocking,
+} from './gemini-keys-db.ts';
 import { CURING_RULES, HOLD_POINTS, ROUTINE_BLOCKS } from './jcg-standards.ts';
 
 export const RAG_EMBEDDING_MODEL = 'gemini-embedding-2';
 export const RAG_EMBEDDING_DIM = 768;
-export const RAG_EMBED_TIMEOUT_MS = 3_500;
+export const RAG_EMBED_TIMEOUT_MS = DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS;
+export const RAG_RETRIEVE_TOTAL_TIMEOUT_MS = 6_000;
 export const RAG_RPC_TIMEOUT_MS = 3_500;
+export const RAG_SYNC_TIMEOUT_MS = 45_000;
 export const RAG_MAX_BACKFILL_BATCH = 12;
 
 export type RagSourceType = 'whatsapp' | 'daily_summary' | 'blocker' | 'sop';
@@ -213,29 +221,107 @@ function createServiceSupabaseClient(): SupabaseClient | null {
 export async function generateRagEmbedding(
   ai: GoogleGenAI,
   text: string,
-  taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY'
+  taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY',
+  options?: { signal?: AbortSignal; rethrow?: boolean; timeoutMs?: number }
 ): Promise<string | null> {
   const clean = text.trim().slice(0, 1200);
   if (!clean) return null;
 
+  const invoke = (signal?: AbortSignal) =>
+    ai.models.embedContent({
+      model: RAG_EMBEDDING_MODEL,
+      contents: clean,
+      config: {
+        outputDimensionality: RAG_EMBEDDING_DIM,
+        taskType,
+        ...(signal ? { abortSignal: signal } : {}),
+      },
+    });
+
   try {
-    const res = await withTimeout(
-      () =>
-        ai.models.embedContent({
-          model: RAG_EMBEDDING_MODEL,
-          contents: clean,
-          config: {
-            outputDimensionality: RAG_EMBEDDING_DIM,
-            taskType,
-          },
-        }),
-      RAG_EMBED_TIMEOUT_MS
-    );
+    const res = options?.signal
+      ? await invoke(options.signal)
+      : await withTimeout(
+          (sig) => invoke(sig),
+          options?.timeoutMs ?? RAG_EMBED_TIMEOUT_MS
+        );
     const values = res.embeddings?.[0]?.values;
     return formatVectorLiteral(values);
-  } catch {
+  } catch (err) {
+    if (options?.rethrow) {
+      throw err;
+    }
     return null;
   }
+}
+
+export interface RagFailoverOptions {
+  keys?: string[];
+  dbActiveIndex?: number;
+  dbCooldowns?: Record<string, number>;
+  onWorkingIndexChange?: (newIndex: number, cooldowns: Record<string, number>) => void;
+  onCooldownChange?: (cooldowns: Record<string, number>, currentIndex: number) => void;
+  deadlineMs?: number;
+}
+
+async function generateRagEmbeddingWithFailover(params: {
+  ai?: GoogleGenAI | null;
+  text: string;
+  taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
+  failover?: RagFailoverOptions;
+  totalTimeoutMs?: number;
+  label?: string;
+}): Promise<string | null> {
+  const {
+    ai,
+    text,
+    taskType,
+    failover,
+    totalTimeoutMs = RAG_RETRIEVE_TOTAL_TIMEOUT_MS,
+    label = 'rag-embed',
+  } = params;
+
+  const clean = text.trim().slice(0, 1200);
+  if (!clean) return null;
+
+  if (failover?.keys && failover.keys.length > 0) {
+    const remainingMs =
+      typeof failover.deadlineMs === 'number'
+        ? failover.deadlineMs - Date.now()
+        : totalTimeoutMs;
+    if (remainingMs < 2_000) {
+      return null;
+    }
+    try {
+      const { result } = await executeWithGeminiKeyFailover({
+        keys: failover.keys,
+        dbActiveIndex: failover.dbActiveIndex,
+        dbCooldowns: failover.dbCooldowns,
+        onWorkingIndexChange: failover.onWorkingIndexChange,
+        onCooldownChange: failover.onCooldownChange,
+        totalTimeoutMs: Math.min(totalTimeoutMs, remainingMs),
+        perAttemptTimeoutMs: RAG_EMBED_TIMEOUT_MS,
+        label,
+        run: (client, signal) =>
+          generateRagEmbedding(client, clean, taskType, {
+            signal,
+            rethrow: true,
+          }),
+      });
+      return result;
+    } catch (err) {
+      console.warn(
+        `[rag-server][${label}] Embedding skipped after failover error:`,
+        err instanceof Error ? redactPotentialApiKeys(err.message) : String(err)
+      );
+      return null;
+    }
+  }
+
+  if (ai) {
+    return generateRagEmbedding(ai, clean, taskType);
+  }
+  return null;
 }
 
 export async function retrieveRelevantPmContext(params: {
@@ -245,6 +331,7 @@ export async function retrieveRelevantPmContext(params: {
   siteId?: string | null;
   matchCount?: number;
   excludeSourceIds?: Set<string>;
+  failover?: RagFailoverOptions;
 }): Promise<{
   hits: RagMatchHit[];
   schemaReady: boolean;
@@ -256,20 +343,31 @@ export async function retrieveRelevantPmContext(params: {
     return { hits: [], schemaReady: Boolean(sb), usedVector: false };
   }
 
-  let queryEmbedding: string | null = null;
-  if (params.ai) {
-    queryEmbedding = await generateRagEmbedding(params.ai, cleanQuery, 'RETRIEVAL_QUERY');
-  }
+  const queryEmbedding = await generateRagEmbeddingWithFailover({
+    ai: params.ai,
+    text: cleanQuery,
+    taskType: 'RETRIEVAL_QUERY',
+    failover: params.failover,
+    totalTimeoutMs: RAG_RETRIEVE_TOTAL_TIMEOUT_MS,
+    label: 'rag-query',
+  });
 
   try {
     const res = await withTimeout(
-      async () =>
-        sb.rpc('match_pm_context', {
+      async (signal) => {
+        const rpc = sb.rpc('match_pm_context', {
           query_text: cleanQuery,
           query_embedding: queryEmbedding,
           filter_site_id: params.siteId ?? null,
           match_count: Math.min(10, Math.max(1, params.matchCount ?? 6)),
-        }),
+        });
+        const maybeAbort =
+          typeof (rpc as { abortSignal?: (s: AbortSignal) => typeof rpc }).abortSignal ===
+          'function'
+            ? (rpc as { abortSignal: (s: AbortSignal) => typeof rpc }).abortSignal(signal)
+            : rpc;
+        return maybeAbort;
+      },
       RAG_RPC_TIMEOUT_MS
     );
 
@@ -299,7 +397,13 @@ export async function upsertKnowledgeChunks(params: {
   sb: SupabaseClient;
   ai?: GoogleGenAI | null;
   chunks: RagChunkInput[];
-}): Promise<{ upserted: number; embedded: number; schemaReady: boolean }> {
+  failover?: RagFailoverOptions;
+}): Promise<{
+  upserted: number;
+  embedded: number;
+  schemaReady: boolean;
+  lastEmbedError?: string;
+}> {
   const cleanChunks = params.chunks
     .filter((c) => c.sourceId && c.content.trim().length > 0)
     .slice(0, 15);
@@ -308,23 +412,82 @@ export async function upsertKnowledgeChunks(params: {
   }
 
   let embeddedCount = 0;
-  const rows = await Promise.all(
-    cleanChunks.map(async (chunk) => {
-      const embedding = params.ai
-        ? await generateRagEmbedding(params.ai, chunk.content, 'RETRIEVAL_DOCUMENT')
-        : null;
-      if (embedding) embeddedCount++;
-      return {
-        source_type: chunk.sourceType,
-        source_id: chunk.sourceId,
-        site_id: chunk.siteId ?? null,
-        log_date: chunk.logDate ?? null,
-        content: chunk.content.trim().slice(0, 800),
-        embedding,
-        updated_at: new Date().toISOString(),
-      };
-    })
-  );
+  let lastEmbedError: string | undefined;
+  let poolExhausted = false;
+  let activeWorkingIndex = params.failover?.dbActiveIndex;
+  const rows: Array<{
+    source_type: RagSourceType;
+    source_id: string;
+    site_id: string | null;
+    log_date: string | null;
+    content: string;
+    embedding: string | null;
+    updated_at: string;
+  }> = [];
+
+  for (const chunk of cleanChunks) {
+    let embedding: string | null = null;
+    const hasBudget =
+      typeof params.failover?.deadlineMs !== 'number' ||
+      params.failover.deadlineMs - Date.now() > RAG_EMBED_TIMEOUT_MS + 1_500;
+
+    if (!poolExhausted && hasBudget) {
+      if (params.failover?.keys && params.failover.keys.length > 0) {
+        const remainingMs =
+          typeof params.failover.deadlineMs === 'number'
+            ? params.failover.deadlineMs - Date.now()
+            : 12_000;
+        try {
+          const { result, slotIndex } = await executeWithGeminiKeyFailover({
+            keys: params.failover.keys,
+            dbActiveIndex: activeWorkingIndex,
+            dbCooldowns: params.failover.dbCooldowns,
+            onWorkingIndexChange: (newIdx, cooldowns) => {
+              activeWorkingIndex = newIdx;
+              params.failover?.onWorkingIndexChange?.(newIdx, cooldowns);
+            },
+            onCooldownChange: params.failover.onCooldownChange,
+            totalTimeoutMs: Math.min(12_000, Math.max(2_500, remainingMs)),
+            perAttemptTimeoutMs: RAG_EMBED_TIMEOUT_MS,
+            label: 'rag-sync',
+            run: (client, signal) =>
+              generateRagEmbedding(client, chunk.content, 'RETRIEVAL_DOCUMENT', {
+                signal,
+                rethrow: true,
+              }),
+          });
+          activeWorkingIndex = slotIndex;
+          embedding = result;
+        } catch (err) {
+          if (err instanceof GeminiKeyPoolExhaustedError) {
+            poolExhausted = true;
+            lastEmbedError = err.message;
+          } else {
+            lastEmbedError =
+              err instanceof Error ? redactPotentialApiKeys(err.message) : String(err);
+          }
+          console.warn(`[rag-server][rag-sync] Embedding failed: ${lastEmbedError}`);
+        }
+      } else if (params.ai) {
+        embedding = await generateRagEmbedding(
+          params.ai,
+          chunk.content,
+          'RETRIEVAL_DOCUMENT'
+        );
+      }
+    }
+
+    if (embedding) embeddedCount++;
+    rows.push({
+      source_type: chunk.sourceType,
+      source_id: chunk.sourceId,
+      site_id: chunk.siteId ?? null,
+      log_date: chunk.logDate ?? null,
+      content: chunk.content.trim().slice(0, 800),
+      embedding,
+      updated_at: new Date().toISOString(),
+    });
+  }
 
   const { error } = await params.sb
     .from('pm_knowledge_chunks')
@@ -337,7 +500,12 @@ export async function upsertKnowledgeChunks(params: {
     throw new Error(error.message || 'Failed to store knowledge chunks.');
   }
 
-  return { upserted: rows.length, embedded: embeddedCount, schemaReady: true };
+  return {
+    upserted: rows.length,
+    embedded: embeddedCount,
+    schemaReady: true,
+    ...(lastEmbedError ? { lastEmbedError } : {}),
+  };
 }
 
 export async function handleRagSyncRequest(params: {
@@ -451,11 +619,15 @@ export async function handleRagSyncRequest(params: {
       .order('log_date', { ascending: false })
       .limit(45),
     sb
-      .from('pm_blockers')
+      .from('blockers')
       .select('id, site_id, category, title, status, assigned_to, due_date, created_at')
       .order('created_at', { ascending: false })
       .limit(60),
   ]);
+
+  if (blockerRes.error) {
+    console.warn('[rag-server][rag-sync] Failed to read blockers:', blockerRes.error.message);
+  }
 
   const siteNameMap = new Map(
     ((sitesRes.data ?? []) as { id: string; name: string }[]).map((s) => [s.id, s.name])
@@ -566,13 +738,24 @@ export async function handleRagSyncRequest(params: {
   }
 
   const apiKeys = parseGeminiApiKeys();
-  const rotatedKeys = getRotatedGeminiKeys(apiKeys);
-  const ai = rotatedKeys[0]
-    ? createGeminiClient(rotatedKeys[0], RAG_EMBED_TIMEOUT_MS)
-    : null;
+  const keyState = await getWorkingAiKeyStateFromDb(sb, apiKeys.length);
+  const deadlineMs = Date.now() + RAG_SYNC_TIMEOUT_MS;
 
   try {
-    const res = await upsertKnowledgeChunks({ sb, ai, chunks: batchToIndex });
+    const res = await upsertKnowledgeChunks({
+      sb,
+      chunks: batchToIndex,
+      failover: {
+        keys: apiKeys,
+        dbActiveIndex: keyState.activeIndex,
+        dbCooldowns: keyState.cooldowns,
+        deadlineMs,
+        onWorkingIndexChange: (newIdx, cooldowns) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
+        onCooldownChange: (cooldowns, curIdx) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+      },
+    });
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -582,13 +765,19 @@ export async function handleRagSyncRequest(params: {
         embeddedNow: res.embedded,
         totalIndexed: existingKeys.size + res.upserted,
         remainingEstimate,
+        ...(res.lastEmbedError ? { embedWarning: res.lastEmbedError } : {}),
       },
     };
-  } catch {
+  } catch (err) {
     return {
       status: 502,
       headers: { 'Cache-Control': 'no-store' },
-      body: { error: 'Failed to index RAG history chunks.' },
+      body: {
+        error:
+          err instanceof Error
+            ? redactPotentialApiKeys(err.message)
+            : 'Failed to index RAG history chunks.',
+      },
     };
   }
 }

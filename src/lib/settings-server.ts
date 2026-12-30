@@ -62,12 +62,31 @@ export async function loadServerAppSettings(
     return { settings: fallback, persisted: false };
   }
 
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      const err = new Error('Supabase app settings lookup timed out after 1500ms');
+      err.name = 'AbortError';
+      reject(err);
+    }, 1_500);
+  });
+
   try {
-    const { data, error } = await sb
+    const query = sb
       .from('whatsapp_inbox')
       .select('ai_actions_json')
-      .eq('dedupe_key', SETTINGS_DEDUPE_KEY)
-      .maybeSingle();
+      .eq('dedupe_key', SETTINGS_DEDUPE_KEY);
+    const maybeAbort =
+      typeof (query as { abortSignal?: (s: AbortSignal) => typeof query }).abortSignal ===
+      'function'
+        ? (query as { abortSignal: (s: AbortSignal) => typeof query }).abortSignal(
+            controller.signal
+          )
+        : query;
+
+    const { data, error } = await Promise.race([maybeAbort.maybeSingle(), timeoutPromise]);
 
     if (error || !data) {
       cachedSettings = { value: fallback, loadedAt: Date.now() };
@@ -80,8 +99,14 @@ export async function loadServerAppSettings(
     );
     cachedSettings = { value: sanitized, loadedAt: Date.now() };
     return { settings: sanitized, persisted: true };
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[settings-server] Settings read failed/timed out; using defaults:',
+      err instanceof Error ? err.message : String(err)
+    );
     return { settings: fallback, persisted: false };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
