@@ -4,7 +4,9 @@ import {
   DEFAULT_ERP_URL,
   buildCompactErpDigest,
   extractCookieHeaderFromResponse,
+  fetchJadanErpRawPayloads,
   getErpConfigFromEnv,
+  getXsrfTokenFromCookieJar,
 } from './jadan-erp.ts';
 import { buildFallbackErpInsights } from './erp-server.ts';
 
@@ -283,4 +285,58 @@ test('buildCompactErpDigest filters reports, excludes deleted records, flags low
   assert.match(fallback.summary_markdown, /Kaushaltar Residence|awaiting PM approval/);
   assert.ok(fallback.action_items.length > 0);
   assert.equal(fallback.action_items[0].priority, 'High');
+});
+
+test('fetchJadanErpRawPayloads runs Sanctum CSRF cookie handshake, sends decoded X-XSRF-TOKEN, and merges regenerated login cookies', async () => {
+  const jar = new Map<string, string>([['XSRF-TOKEN', 'abc%3D123%2F']]);
+  assert.equal(getXsrfTokenFromCookieJar(jar), 'abc=123/');
+
+  const origFetch = globalThis.fetch;
+  const seenCalls: Array<{ url: string; method: string; headers: Headers }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method || 'GET';
+    const headers = new Headers(init?.headers);
+    seenCalls.push({ url, method, headers });
+
+    if (url.endsWith('/sanctum/csrf-cookie')) {
+      const respHeaders = new Headers();
+      respHeaders.append('set-cookie', 'XSRF-TOKEN=tok%3D1; Path=/; SameSite=Lax');
+      respHeaders.append('set-cookie', 'jadan_session=pre-login; HttpOnly; Path=/');
+      return new Response(null, { status: 204, headers: respHeaders });
+    }
+    if (url.endsWith('/api/auth/login')) {
+      assert.equal(headers.get('x-xsrf-token'), 'tok=1');
+      assert.equal(headers.get('x-requested-with'), 'XMLHttpRequest');
+      assert.match(headers.get('cookie') || '', /jadan_session=pre-login/);
+      const respHeaders = new Headers();
+      respHeaders.append('set-cookie', 'jadan_session=post-login; HttpOnly; Path=/');
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: respHeaders });
+    }
+    assert.match(headers.get('cookie') || '', /jadan_session=post-login/);
+    if (url.endsWith('/api/state')) {
+      return new Response(JSON.stringify({ workspace: { projects: [] }, reports: [], records: [] }), {
+        status: 200,
+      });
+    }
+    return new Response(JSON.stringify(url.endsWith('/leave') || url.endsWith('/manager-attendance') ? { rows: [] } : []), {
+      status: 200,
+    });
+  }) as typeof fetch;
+
+  try {
+    const result = await fetchJadanErpRawPayloads({
+      baseUrl: DEFAULT_ERP_URL,
+      email: 'pm@jcg.example',
+      password: 'secret',
+    });
+    assert.ok(result.state);
+    assert.equal(seenCalls[0]?.url, `${DEFAULT_ERP_URL}/sanctum/csrf-cookie`);
+    assert.equal(seenCalls[1]?.url, `${DEFAULT_ERP_URL}/api/auth/login`);
+    assert.equal(seenCalls[1]?.method, 'POST');
+    assert.equal(result.warnings?.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

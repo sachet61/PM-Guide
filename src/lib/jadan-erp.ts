@@ -184,11 +184,7 @@ export function isErpConfigured(): boolean {
   return getErpConfigFromEnv() !== null;
 }
 
-/**
- * Splits a combined `Set-Cookie` header string without breaking `Expires=Wed, ...`
- * timestamps, and extracts only `name=value` pairs for the outbound `Cookie` header.
- */
-export function extractCookieHeaderFromResponse(headers: Headers): string {
+function parseSetCookieHeaders(headers: Headers): Map<string, string> {
   const rawCookies: string[] = [];
 
   const maybeGetSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
@@ -215,13 +211,57 @@ export function extractCookieHeaderFromResponse(headers: Headers): string {
     if (eqIdx <= 0) continue;
     const name = firstSegment.slice(0, eqIdx).trim();
     const value = firstSegment.slice(eqIdx + 1).trim();
-    if (!name || !value) continue;
+    if (!name) continue;
     pairs.set(name, value);
   }
+  return pairs;
+}
 
-  return Array.from(pairs.entries())
+export function mergeCookiesFromResponse(
+  jar: Map<string, string>,
+  headers: Headers
+): Map<string, string> {
+  for (const [name, value] of parseSetCookieHeaders(headers)) {
+    if (!value) {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
+  }
+  return jar;
+}
+
+export function formatCookieHeader(jar: Map<string, string>): string {
+  return Array.from(jar.entries())
+    .filter(([, value]) => Boolean(value))
     .map(([k, v]) => `${k}=${v}`)
     .join('; ');
+}
+
+export function getXsrfTokenFromCookieJar(jar: Map<string, string>): string | null {
+  const raw = jar.get('XSRF-TOKEN') ?? jar.get('xsrf-token');
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function extractMetaCsrfToken(html: string): string | null {
+  const match =
+    /<meta\s+[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i.exec(html) ||
+    /<meta\s+[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/i.exec(html);
+  return match?.[1]?.trim() || null;
+}
+
+/**
+ * Splits a combined `Set-Cookie` header string without breaking `Expires=Wed, ...`
+ * timestamps, and extracts only `name=value` pairs for the outbound `Cookie` header.
+ */
+export function extractCookieHeaderFromResponse(headers: Headers): string {
+  const jar = mergeCookiesFromResponse(new Map<string, string>(), headers);
+  return formatCookieHeader(jar);
 }
 
 function asRecord(val: unknown): Record<string, unknown> {
@@ -729,28 +769,107 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
+async function fetchRawWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<{ ok: boolean; status: number; headers: Headers; text: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+    const text = resp.status === 204 ? '' : await resp.text().catch(() => '');
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      headers: resp.headers,
+      text,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      headers: new Headers(),
+      text: '',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
- * Authenticates via Laravel Sanctum cookie login and fetches all 7 read-only
- * Jadan ERP endpoints in parallel, returning the raw payloads for filtering.
+ * Authenticates via Laravel Sanctum cookie login (with CSRF cookie handshake)
+ * and fetches all 7 read-only Jadan ERP endpoints in parallel.
  */
 export async function fetchJadanErpRawPayloads(
   config: ErpConfig
 ): Promise<ErpRawPayloads> {
-  const baseHeaders = {
+  const baseHeaders: Record<string, string> = {
     Accept: 'application/json',
     Origin: config.baseUrl,
     Referer: `${config.baseUrl}/`,
+    'X-Requested-With': 'XMLHttpRequest',
   };
 
-  // Step A: Sanctum cookie login
+  const cookieJar = new Map<string, string>();
+  let metaCsrfToken: string | null = null;
+
+  // Step A0: Laravel Sanctum CSRF cookie handshake (prevents HTTP 419 Page Expired)
+  const csrfRes = await fetchRawWithTimeout(
+    `${config.baseUrl}/sanctum/csrf-cookie`,
+    {
+      method: 'GET',
+      headers: baseHeaders,
+      redirect: 'manual',
+    },
+    5_000
+  );
+  mergeCookiesFromResponse(cookieJar, csrfRes.headers);
+
+  // Fallback: if /sanctum/csrf-cookie wasn't available or didn't set XSRF-TOKEN,
+  // prime the session & optional <meta name="csrf-token"> from the root HTML page.
+  if (!getXsrfTokenFromCookieJar(cookieJar)) {
+    const rootRes = await fetchRawWithTimeout(
+      `${config.baseUrl}/`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml,application/json',
+          Origin: config.baseUrl,
+          Referer: `${config.baseUrl}/`,
+        },
+        redirect: 'manual',
+      },
+      5_000
+    );
+    mergeCookiesFromResponse(cookieJar, rootRes.headers);
+    if (rootRes.text) {
+      metaCsrfToken = extractMetaCsrfToken(rootRes.text);
+    }
+  }
+
+  // Step A1: Sanctum cookie login
+  const buildAuthHeaders = (extra?: Record<string, string>): Record<string, string> => {
+    const headers: Record<string, string> = {
+      ...baseHeaders,
+      ...extra,
+    };
+    const cookieStr = formatCookieHeader(cookieJar);
+    if (cookieStr) headers.Cookie = cookieStr;
+    const xsrfToken = getXsrfTokenFromCookieJar(cookieJar);
+    if (xsrfToken) headers['X-XSRF-TOKEN'] = xsrfToken;
+    if (metaCsrfToken) headers['X-CSRF-TOKEN'] = metaCsrfToken;
+    return headers;
+  };
+
   const loginRes = await fetchJsonWithTimeout<Record<string, unknown>>(
     `${config.baseUrl}/api/auth/login`,
     {
       method: 'POST',
-      headers: {
-        ...baseHeaders,
-        'Content-Type': 'application/json',
-      },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         email: config.email,
         password: config.password,
@@ -761,16 +880,23 @@ export async function fetchJadanErpRawPayloads(
   );
 
   if (!loginRes.ok) {
-    const err = new Error(
-      loginRes.status === 401 || loginRes.status === 403 || loginRes.status === 422
-        ? `Jadan ERP authentication failed (${loginRes.error || loginRes.status}). Check ERP_USER and ERP_PASS.`
-        : `Jadan ERP login request failed (${loginRes.error || loginRes.status}).`
-    ) as Error & { status?: number };
+    let message: string;
+    if (loginRes.status === 419) {
+      message =
+        'Jadan ERP rejected login with HTTP 419 (CSRF token mismatch). Verify ERP_URL matches the exact domain and /sanctum/csrf-cookie is reachable.';
+    } else if (loginRes.status === 401 || loginRes.status === 403 || loginRes.status === 422) {
+      message = `Jadan ERP authentication failed (${loginRes.error || loginRes.status}). Check ERP_USER and ERP_PASS.`;
+    } else {
+      message = `Jadan ERP login request failed (${loginRes.error || loginRes.status}).`;
+    }
+    const err = new Error(message) as Error & { status?: number };
     err.status = loginRes.status === 401 || loginRes.status === 403 ? 502 : loginRes.status;
     throw err;
   }
 
-  const cookieHeader = extractCookieHeaderFromResponse(loginRes.headers);
+  // Merge post-login cookies (Laravel regenerates session + XSRF-TOKEN after login)
+  mergeCookiesFromResponse(cookieJar, loginRes.headers);
+  const cookieHeader = formatCookieHeader(cookieJar);
   if (!cookieHeader) {
     const err = new Error(
       'Jadan ERP login succeeded but returned no session cookie headers.'
@@ -780,10 +906,7 @@ export async function fetchJadanErpRawPayloads(
   }
 
   // Step B: Parallel read-only GETs
-  const readHeaders = {
-    ...baseHeaders,
-    Cookie: cookieHeader,
-  };
+  const readHeaders = buildAuthHeaders();
 
   const getEndpoint = <T>(endpointPath: string) =>
     fetchJsonWithTimeout<T>(
