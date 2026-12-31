@@ -27,6 +27,7 @@ import {
   isErpConfigured,
   type ErpCompactDigest,
   type ErpCrossCheckFinding,
+  type ErpDigestLastSiteReport,
   type ErpEngineerDirective,
   type ErpPmBriefing,
   type ErpPmCrossCheckSummary,
@@ -36,8 +37,10 @@ import {
   type ErpRedFlagCategory,
   type ErpRedFlagSeverity,
   type ErpSimonBrief,
+  type ErpSitePlan,
   type ErpSuggestedActionType,
 } from './jadan-erp.ts';
+import { CURING_RULES, HOLD_POINTS, JCG_SPECS } from './jcg-standards.ts';
 import { loadServerAppSettings } from './settings-server.ts';
 import {
   getGenerationConfigForModel,
@@ -47,6 +50,7 @@ import {
 export type {
   ErpCompactDigest,
   ErpCrossCheckFinding,
+  ErpDigestLastSiteReport,
   ErpEngineerDirective,
   ErpPmBriefing,
   ErpPmCrossCheckSummary,
@@ -56,6 +60,7 @@ export type {
   ErpRedFlagCategory,
   ErpRedFlagSeverity,
   ErpSimonBrief,
+  ErpSitePlan,
   ErpSuggestedActionType,
 };
 
@@ -173,6 +178,7 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
     'summary_markdown',
     'action_items',
     'red_flags',
+    'site_plans',
     'engineer_directives',
     'simon_brief',
     'procurement_list',
@@ -270,6 +276,52 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
         },
       },
     },
+    site_plans: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'project',
+          'siteId',
+          'engineer',
+          'lastReportDate',
+          'stageSummary',
+          'matchedSopCodes',
+          'actionPlan',
+          'engineerDirective',
+          'nextChecks',
+          'suggestedActionType',
+          'suggestedTitle',
+        ],
+        properties: {
+          project: { type: 'string' },
+          siteId: { type: 'string' },
+          engineer: { type: 'string' },
+          lastReportDate: { type: 'string' },
+          stageSummary: { type: 'string' },
+          matchedSopCodes: { type: 'array', items: { type: 'string' } },
+          actionPlan: { type: 'array', items: { type: 'string' } },
+          engineerDirective: { type: 'string' },
+          nextChecks: { type: 'array', items: { type: 'string' } },
+          suggestedActionType: {
+            type: 'string',
+            enum: ['blocker', 'timer', 'note', 'none'],
+          },
+          suggestedTitle: { type: 'string' },
+          blockerCategory: {
+            type: 'string',
+            enum: ['Drawing', 'Material', 'Machine', 'Safety', 'Client', 'Neighbor', 'General'],
+          },
+          suggestedElementType: {
+            type: 'string',
+            enum: ['Slab', 'Staircase', 'Column/Beam', 'Wall/Plaster', 'Beam-Wall Joint'],
+          },
+          suggestedElementLabel: { type: 'string' },
+          suggestedCastDate: { type: 'string' },
+        },
+      },
+    },
     engineer_directives: {
       type: 'array',
       items: {
@@ -281,6 +333,8 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
           'missingReports',
           'priorities',
           'watchOuts',
+          'sopRefs',
+          'sopPlan',
           'whatsappMessage',
         ],
         properties: {
@@ -289,6 +343,8 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
           missingReports: { type: 'array', items: { type: 'string' } },
           priorities: { type: 'array', items: { type: 'string' } },
           watchOuts: { type: 'array', items: { type: 'string' } },
+          sopRefs: { type: 'array', items: { type: 'string' } },
+          sopPlan: { type: 'array', items: { type: 'string' } },
           whatsappMessage: { type: 'string' },
         },
       },
@@ -344,9 +400,29 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
   },
 } as const;
 
+function buildJcgSopReferenceText(): string {
+  const hpLines = HOLD_POINTS.map(
+    (hp) => `${hp.code} ${hp.title} (${hp.timing}): ${hp.items.slice(0, 5).map((i) => i.label).join('; ')}`
+  );
+  const curingLines = Object.values(CURING_RULES).map(
+    (c) => `${c.elementType}: deshutter ${c.deshutterDays}d, cure ${c.curingDays}d${c.pondingDays ? `, ponding ${c.pondingDays}d` : ''} (${c.note})`
+  );
+  const ratioLines = JCG_SPECS.ratios.map((r) => `${r.item}=${r.ratio}`).join(' | ');
+  const matLines = JCG_SPECS.materials.slice(0, 5).map((m) => `${m.category}: ${m.spec}`).join(' | ');
+  return [
+    'HOLD POINTS:',
+    ...hpLines,
+    'CURING & DESHUTTERING RULES:',
+    ...curingLines,
+    `MIX RATIOS: ${ratioLines}`,
+    `KEY MATERIALS: ${matLines}`,
+    'DAILY PM SOP RULES: PPE mandatory (white helmet engineers, yellow workers, safety jackets); 75%+ water tank stock & tripal protection on dhalan; fiber mesh before plaster; plumbing pressure test & terrace metal stands BEFORE waterproofing; compare delivered goods/bills vs DSR; check inter-site reuse before new purchases; clear road gitti/sand & neighbor khet.',
+  ].join('\n');
+}
+
 const ERP_SYSTEM_INSTRUCTION = [
-  'You are the senior operations analyst for JCG PM Command (Jadan Construction Group, Nepal).',
-  'Analyze the read-only Jadan ERP digest (full 48h daily reports including workItems, receivedSummary, consumedSummary, requirementItems; exact missingTodayReports; 7-day rolling trends; stock; approvals; leaves; verifications) AND the PM Command cross-check context (active sites with exact IDs, open blockers, active curing timers, last 48h WhatsApp messages).',
+  'You are the senior operations & QA/QC analyst for JCG PM Command (Jadan Construction Group, Nepal).',
+  'Analyze the read-only Jadan ERP digest (full 48h daily reports, ACTUAL `lastSiteReports` for EVERY active site even if older than 7 days, exact `missingTodayReports`, 7-day rolling trends, stock, approvals, leaves, verifications), the PM Command cross-check context (active sites with exact IDs, open blockers, active curing timers, last 48h WhatsApp messages), AND `JCG_SOP_REFERENCE` (JCG Hold Points HP-01–HP-12, curing rules, mix ratios, material grades, PPE & sequencing SOPs).',
   'Return strictly JSON matching the schema. Never invent projects, dates, numbers, stock quantities, approvals, or people not supported by the input.',
   '',
   '1) `summary_markdown`: Three short scannable sections:',
@@ -361,16 +437,18 @@ const ERP_SYSTEM_INSTRUCTION = [
   '- "Material Risk": low stock vs `requirementItems` or high consumption without delivery.',
   '- "Quality / Curing": concrete pours (*dhalan*), plaster, shuttering/farma, slab/beam curing checks, or a pour mentioned in reports/WhatsApp with NO active curing timer.',
   '- "Slow Progress / Manpower": repeated delays, idle manpower, zero-work days, or recurring problems across `sevenDayTrends`.',
-  '- "WhatsApp–ERP Mismatch": conflicting facts between WhatsApp and ERP (e.g. site blocker or delivery on WhatsApp missing in ERP DSR, or vice versa).',
-  'Set `siteId` to the exact matching `id` from `PM_COMMAND_SITES` (or "" if no match). Set `suggestedActionType` to "timer" if a new *dhalan*/pour needs a curing timer (include `suggestedElementType`, `suggestedElementLabel`, `suggestedCastDate` YYYY-MM-DD), "blocker" for actionable site impediments (include `blockerCategory`), "note" for follow-up observations, or "none" otherwise.',
+  '- "WhatsApp–ERP Mismatch": conflicting facts between WhatsApp and ERP.',
+  'Set `siteId` to exact matching `id` from `PM_COMMAND_SITES` (or "" if no match). Set `suggestedActionType` to "timer" if a new *dhalan*/pour needs a curing timer (include `suggestedElementType`, `suggestedElementLabel`, `suggestedCastDate` YYYY-MM-DD), "blocker" for actionable site impediments (include `blockerCategory`), "note" for follow-up observations, or "none".',
   '',
-  '4) `engineer_directives`: One grouped card per active site engineer (e.g., Prabin R., Rojal, Basu, Milan, or exact engineer names from ERP). Include their assigned `sites`, any `missingReports`, 2-5 crisp `priorities`, key `watchOuts`, and a copy-ready `whatsappMessage` written in **practical English with clear Nepali site terms where natural** (e.g., dhalan, mistri, saria, gitti, baluwa, farma/shuttering, pani halne/curing, jodai, masala, tala). Keep each WhatsApp message short, direct, respectful, and ready to paste into chat.',
+  '4) `site_plans`: Produce one concrete, SOP-grounded plan per active site listed in `LAST_SITE_REPORTS_JSON` (up to 20 sites, prioritize sites with issues or stale reports first). Based on each site\'s last daily report (`workItems`, `manpowerNote`, `receivedSummary`, `consumedSummary`, `requirementItems`, `problems`), identify its current stage (`stageSummary`), list exact matching codes in `matchedSopCodes` (e.g. "HP-06", "CURING-SLAB", "RATIO-1:2:3", "HP-07", "HP-08", "HP-09", "PPE"), write a crisp 2-4 step ordered `actionPlan` anchored to JCG SOPs, a direct 1-2 sentence `engineerDirective` (English with clear Nepali site terms like dhalan, mistri, saria, gitti, baluwa, farma, pani halne/curing, jodai, masala), and 1-3 specific `nextChecks` to inspect/verify. Provide `siteId`, `suggestedActionType`, `suggestedTitle`, and optional `blockerCategory` or curing fields for 1-tap conversion.',
   '',
-  '5) `simon_brief`: Concise CEO update for Simon (`headline`, 3-5 `bullets`, `approvalsNeeded`, `escalations`, and a clean copy-ready `copyText`).',
+  '5) `engineer_directives`: One grouped card per active site engineer (e.g., Prabin R., Rojal, Basu, Milan, or exact engineer names from ERP). Include their assigned `sites`, any `missingReports`, 2-5 crisp `priorities`, key `watchOuts`, relevant `sopRefs` (e.g. ["HP-06", "CURING-SLAB"]), an ordered 2-4 step `sopPlan` coordinating their sites today based on each site\'s last report & JCG SOPs, and a copy-ready `whatsappMessage` written in **practical English with clear Nepali site terms where natural**. Keep WhatsApp messages short, direct, respectful, and paste-ready.',
   '',
-  '6) `procurement_list`: Actionable list for Procurement/Store combining `lowStockMaterials`, `requirementItems`, and `transfersWaiting` (`urgentItems` up to 10, `waitingTransfersNote`, and copy-ready `copyText`).',
+  '6) `simon_brief`: Concise CEO update for Simon (`headline`, 3-5 `bullets`, `approvalsNeeded`, `escalations`, and clean copy-ready `copyText`).',
   '',
-  '7) `cross_check_findings`: Up to 6 brief catches comparing ERP vs PM Command (WhatsApp, open blockers, curing timers).',
+  '7) `procurement_list`: Actionable list for Procurement/Store combining `lowStockMaterials`, `requirementItems`, and `transfersWaiting` (`urgentItems` up to 10, `waitingTransfersNote`, and copy-ready `copyText`).',
+  '',
+  '8) `cross_check_findings`: Up to 6 brief catches comparing ERP vs PM Command (WhatsApp, open blockers, curing timers).',
 ].join('\n');
 
 const VALID_PRIORITIES = new Set<ErpActionPriority>([
@@ -708,6 +786,101 @@ function sanitizeRedFlags(
   return out.sort((a, b) => rank[a.severity] - rank[b.severity]);
 }
 
+function sanitizeSitePlans(
+  raw: unknown,
+  digest: ErpCompactDigest,
+  pmSites: PmSiteRef[]
+): ErpSitePlan[] {
+  if (!Array.isArray(raw)) return [];
+  const validSiteIds = new Set(pmSites.map((s) => s.id));
+  const lastReportByProject = new Map(
+    (digest.lastSiteReports ?? []).map((r) => [normalizeNameForMatch(r.project), r])
+  );
+  const out: ErpSitePlan[] = [];
+
+  for (let i = 0; i < Math.min(raw.length, 25); i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const project = typeof obj.project === 'string' ? obj.project.trim().slice(0, 100) : '';
+    if (!project) continue;
+
+    const matchedLast = lastReportByProject.get(normalizeNameForMatch(project));
+    const rawSiteId = typeof obj.siteId === 'string' ? obj.siteId.trim() : '';
+    const siteId =
+      rawSiteId && validSiteIds.has(rawSiteId)
+        ? rawSiteId
+        : matchProjectToSiteId(project, pmSites);
+
+    const suggestedActionType = VALID_SUGGESTED_ACTION_TYPES.has(
+      obj.suggestedActionType as ErpSuggestedActionType
+    )
+      ? (obj.suggestedActionType as ErpSuggestedActionType)
+      : 'note';
+
+    const blockerCategory = VALID_BLOCKER_CATEGORIES.has(
+      obj.blockerCategory as NonNullable<ErpSitePlan['blockerCategory']>
+    )
+      ? (obj.blockerCategory as NonNullable<ErpSitePlan['blockerCategory']>)
+      : undefined;
+
+    const suggestedElementType = VALID_ELEMENT_TYPES.has(
+      obj.suggestedElementType as NonNullable<ErpSitePlan['suggestedElementType']>
+    )
+      ? (obj.suggestedElementType as NonNullable<ErpSitePlan['suggestedElementType']>)
+      : undefined;
+
+    const suggestedCastDate =
+      typeof obj.suggestedCastDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(obj.suggestedCastDate.trim())
+        ? obj.suggestedCastDate.trim()
+        : matchedLast?.lastReportDate || digest.snapshotDate;
+
+    const actionPlan = sanitizeStringArray(obj.actionPlan, 5, 220);
+    const engineerDirective =
+      typeof obj.engineerDirective === 'string'
+        ? obj.engineerDirective.trim().slice(0, 320)
+        : '';
+
+    if (actionPlan.length === 0 && !engineerDirective) continue;
+
+    out.push({
+      id: `sp-${i}-${normalizeNameForMatch(project).slice(0, 16) || 'x'}`,
+      project,
+      siteId,
+      engineer:
+        (typeof obj.engineer === 'string' && obj.engineer.trim().slice(0, 60)) ||
+        matchedLast?.engineer ||
+        '',
+      lastReportDate:
+        (typeof obj.lastReportDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.lastReportDate.trim())
+          ? obj.lastReportDate.trim()
+          : matchedLast?.lastReportDate) || digest.snapshotDate,
+      daysSinceLastReport: matchedLast?.daysSinceLastReport ?? null,
+      stageSummary:
+        typeof obj.stageSummary === 'string'
+          ? obj.stageSummary.trim().slice(0, 140)
+          : '',
+      matchedSopCodes: sanitizeStringArray(obj.matchedSopCodes, 6, 32),
+      actionPlan,
+      engineerDirective,
+      nextChecks: sanitizeStringArray(obj.nextChecks, 4, 180),
+      suggestedActionType,
+      suggestedTitle:
+        typeof obj.suggestedTitle === 'string' && obj.suggestedTitle.trim()
+          ? obj.suggestedTitle.trim().slice(0, 120)
+          : engineerDirective.slice(0, 110) || `SOP check: ${project}`,
+      ...(blockerCategory ? { blockerCategory } : {}),
+      ...(suggestedElementType ? { suggestedElementType } : {}),
+      ...(typeof obj.suggestedElementLabel === 'string' && obj.suggestedElementLabel.trim()
+        ? { suggestedElementLabel: obj.suggestedElementLabel.trim().slice(0, 80) }
+        : {}),
+      ...(suggestedActionType === 'timer' ? { suggestedCastDate } : {}),
+    });
+  }
+  return out;
+}
+
 function sanitizeEngineerDirectives(raw: unknown): ErpEngineerDirective[] {
   if (!Array.isArray(raw)) return [];
   const out: ErpEngineerDirective[] = [];
@@ -718,12 +891,16 @@ function sanitizeEngineerDirectives(raw: unknown): ErpEngineerDirective[] {
     if (!engineer) continue;
     const whatsappMessage =
       typeof obj.whatsappMessage === 'string' ? obj.whatsappMessage.trim().slice(0, 1800) : '';
+    const sopRefs = sanitizeStringArray(obj.sopRefs, 8, 32);
+    const sopPlan = sanitizeStringArray(obj.sopPlan, 6, 220);
     out.push({
       engineer,
       sites: sanitizeStringArray(obj.sites, 10, 60),
       missingReports: sanitizeStringArray(obj.missingReports, 10, 80),
       priorities: sanitizeStringArray(obj.priorities, 8, 220),
       watchOuts: sanitizeStringArray(obj.watchOuts, 6, 220),
+      ...(sopRefs.length > 0 ? { sopRefs } : {}),
+      ...(sopPlan.length > 0 ? { sopPlan } : {}),
       whatsappMessage,
     });
   }
@@ -828,9 +1005,11 @@ export function sanitizePmBriefing(
     fallbackBriefing.procurementList
   );
   const crossCheckFindings = sanitizeCrossCheckFindings(parsed.cross_check_findings);
+  const sitePlans = sanitizeSitePlans(parsed.site_plans, digest, pmSites);
 
   return {
     redFlags: redFlags.length > 0 ? redFlags : fallbackBriefing.redFlags,
+    sitePlans: sitePlans.length > 0 ? sitePlans : fallbackBriefing.sitePlans,
     engineerDirectives:
       engineerDirectives.length > 0
         ? engineerDirectives
@@ -838,6 +1017,119 @@ export function sanitizePmBriefing(
     simonBrief,
     procurementList,
     crossCheckFindings,
+  };
+}
+
+function inferSopGuidanceFromReport(
+  rep: ErpDigestLastSiteReport,
+  digest: ErpCompactDigest,
+  pmSites: PmSiteRef[]
+): ErpSitePlan {
+  const text = `${rep.workItems.join(' ')} ${rep.problems} ${rep.requirementItems.join(' ')} ${rep.decisions}`.toLowerCase();
+  const codes: string[] = [];
+  const plan: string[] = [];
+  const checks: string[] = [];
+  let stage = rep.workItems[0] || 'Routine site activity';
+  let suggestedActionType: ErpSuggestedActionType = 'note';
+  let suggestedTitle = `Follow up ${rep.project} (${rep.lastReportDate})`;
+  let blockerCategory: ErpSitePlan['blockerCategory'];
+  let suggestedElementType: ErpSitePlan['suggestedElementType'];
+  let suggestedElementLabel: string | undefined;
+
+  if (/\b(slab|roof|roofing|dhalan|conduit|fan box|formwork|shuttering)\b/.test(text)) {
+    codes.push('HP-06', 'CURING-SLAB', 'RATIO-1:2:3');
+    stage = 'Slab / shuttering / dhalan stage';
+    plan.push('Verify slab/beam rebar spacing, crank, laps, cover blocks & electrical conduits before dhalan (HP-06).');
+    plan.push('Check OPC cement (Shivam/United 43G), 1:2:3 mix ratio, calibrated bucket, mixer & vibrator.');
+    plan.push('Track slab curing timer: 3d water ponding + 21d curing/de-shutter.');
+    checks.push('PPE helmets/jackets & tripal protection on neighbor property');
+    checks.push('75%+ water tank stock confirmed');
+    if (/\b(dhalan|cast|casting|pour|pouring)\b/.test(text)) {
+      suggestedActionType = 'timer';
+      suggestedElementType = 'Slab';
+      suggestedElementLabel = `${rep.project} Slab`;
+      suggestedTitle = `Start slab curing timer (${rep.lastReportDate})`;
+    }
+  } else if (/\b(footing|excavat\w*|pcc|soling|foundation|layout|setback)\b/.test(text)) {
+    codes.push(/\b(footing|rebar)\b/.test(text) ? 'HP-03' : 'HP-01/HP-02', 'RATIO-1:2:3');
+    stage = 'Layout / excavation / footing stage';
+    plan.push('Confirm ROW, setbacks, diagonal & benchmark level against approved naksha (HP-01/HP-02).');
+    plan.push('Verify loose soil removed, dewatering done, cover blocks placed & 1:2:3 mix ratio before PCC/footing.');
+    checks.push('Overall excavation/footing photo captured');
+  } else if (/\b(tie beam|dpc|column|beam)\b/.test(text)) {
+    codes.push(/\b(dpc|upper)\b/.test(text) ? 'HP-05' : 'HP-04', 'CURING-COL');
+    stage = 'Column / tie beam / DPC stage';
+    plan.push('Check shuttering plumb/tightness, cover blocks & rebar size before concreting (HP-04/HP-05).');
+    plan.push('De-shutter column/tie beam after 24 hrs and cure 10 days with gunny bag.');
+    checks.push('1:2:3 mix ratio & before/after photos');
+    suggestedActionType = 'timer';
+    suggestedElementType = 'Column/Beam';
+    suggestedElementLabel = `${rep.project} Column/Beam`;
+    suggestedTitle = `Column/Beam curing timer (${rep.lastReportDate})`;
+  } else if (/\b(plumb\w*|pressure test|pipe|pipes|cpvc|drain\w*)\b/.test(text)) {
+    codes.push('HP-08');
+    stage = 'Plumbing / pressure test stage';
+    plan.push('Run plumbing pressure test for leaks & check drainage slope before waterproofing (HP-08).');
+    plan.push('Ensure terrace metal stair/tank/cloth stands are installed BEFORE waterproofing.');
+    checks.push('Log pressure test date & photos');
+  } else if (/\b(waterproof\w*|membrane|ponding|bathroom|terrace)\b/.test(text)) {
+    codes.push('HP-09');
+    stage = 'Waterproofing stage';
+    plan.push('Verify 400 GSM membrane coverage (bath: full floor + 3 ft wall; terrace: 1 ft wall + 1 ft edge).');
+    plan.push('Complete ponding test & sign off before tiling (HP-09).');
+    checks.push('Terrace door level cross-verified');
+  } else if (/\b(brick|bricks|wall|walls|jodai|masonry|plaster\w*|chaukosh)\b/.test(text)) {
+    codes.push('HP-07', 'CURING-WALL');
+    stage = 'Masonry / plaster stage';
+    plan.push('Verify brick soaking, chaukosh alignment, plumb/line/level & mortar ratio (9"=1:5, 4"=1:4) (HP-07).');
+    plan.push('Apply fiber mesh before plaster & cure walls/plaster minimum 7 days.');
+    plan.push('Wait 10 days after wall curing before beam-wall joint packing.');
+    checks.push('PPC cement (Rajdhani/Huaxin 33G) & double-washed sand');
+  } else if (/\b(tile|tiles|tiling|granite|marble|floor\w*|epoxy|door|doors|window|windows|paint\w*|handover|snag)\b/.test(text)) {
+    codes.push(/\b(door|doors|window|windows|upvc)\b/.test(text) ? 'HP-11' : /\b(tile|tiles|tiling|granite|floor\w*)\b/.test(text) ? 'HP-10' : 'HP-12');
+    stage = 'Finishing / handover stage';
+    plan.push('Complete stage QC check (tile hollow test/epoxy grout, door primer coat before install, or snag list).');
+    checks.push('Surface protection & client walkthrough update');
+  } else {
+    codes.push('SOP-DAILY', 'ERP-DSR');
+    plan.push(`Verify aajako kaam, mistri/labor count & morning site photos for ${rep.project}.`);
+    plan.push('Cross-check material receipts/bills vs DSR & check inter-site reuse before new purchases.');
+    checks.push('PPE compliance & housekeeping');
+  }
+
+  if (rep.problems) {
+    suggestedActionType = 'blocker';
+    suggestedTitle = rep.problems.slice(0, 110);
+    blockerCategory = /cement|steel|rebar|sand|baluwa|gitti|brick|stock|material/.test(text)
+      ? 'Material'
+      : /drawing|design|map|naksha/.test(text)
+        ? 'Drawing'
+        : 'General';
+    plan.unshift(`Resolve reported issue first: ${rep.problems.slice(0, 120)}`);
+  } else if (rep.daysSinceLastReport !== null && rep.daysSinceLastReport >= 1) {
+    plan.unshift(`Submit missing ${digest.snapshotDate} DSR (last filed ${rep.lastReportDate}, ${rep.daysSinceLastReport}d ago).`);
+  }
+
+  const directive = `${rep.project} (${stage}): follow ${codes.join('/')} — ${plan[0]} Confirm pani halne/curing, mistri count & tomorrow's material order before 4 PM.`;
+
+  return {
+    id: `sp-fb-${normalizeNameForMatch(rep.project).slice(0, 16) || 'x'}`,
+    project: rep.project,
+    siteId: matchProjectToSiteId(rep.project, pmSites),
+    engineer: rep.engineer,
+    lastReportDate: rep.lastReportDate,
+    daysSinceLastReport: rep.daysSinceLastReport,
+    stageSummary: stage,
+    matchedSopCodes: codes.slice(0, 5),
+    actionPlan: plan.slice(0, 4),
+    engineerDirective: directive.slice(0, 320),
+    nextChecks: checks.slice(0, 3),
+    suggestedActionType,
+    suggestedTitle,
+    ...(blockerCategory ? { blockerCategory } : {}),
+    ...(suggestedElementType ? { suggestedElementType } : {}),
+    ...(suggestedElementLabel ? { suggestedElementLabel } : {}),
+    ...(suggestedActionType === 'timer' ? { suggestedCastDate: rep.lastReportDate } : {}),
   };
 }
 
@@ -1028,10 +1320,23 @@ export function buildFallbackErpInsights(
     }
   }
 
+  const sitePlans: ErpSitePlan[] = (digest.lastSiteReports ?? [])
+    .slice(0, 20)
+    .map((rep) => inferSopGuidanceFromReport(rep, digest, pmSites));
+
   const engineerDirectives: ErpEngineerDirective[] = Array.from(engMap.entries()).map(
     ([engineer, data]) => {
       const siteList = Array.from(data.sites);
       const missingList = Array.from(data.missing);
+      const engSitePlans = sitePlans.filter(
+        (sp) => normalizeNameForMatch(sp.engineer) === normalizeNameForMatch(engineer)
+      );
+      const sopRefs = Array.from(
+        new Set(engSitePlans.flatMap((sp) => sp.matchedSopCodes))
+      ).slice(0, 6);
+      const sopPlan = engSitePlans
+        .map((sp) => `${sp.project} [${sp.matchedSopCodes.join('/')}]: ${sp.actionPlan[0] || sp.engineerDirective}`)
+        .slice(0, 4);
       const priorities =
         data.priorities.length > 0
           ? data.priorities.slice(0, 5)
@@ -1039,12 +1344,16 @@ export function buildFallbackErpInsights(
       const watchOuts = data.watchOuts.slice(0, 4);
 
       const waLines = [
-        `Good morning ${engineer} ji — JCG update (${digest.snapshotDate}):`,
+        `Good morning ${engineer} ji — JCG SOP plan (${digest.snapshotDate}):`,
         ...(missingList.length > 0
-          ? [`• Please submit today's ERP DSR urgently for: ${missingList.join(', ')}.`]
+          ? [`• Submit today's ERP DSR urgently for: ${missingList.join(', ')}.`]
           : []),
-        ...priorities.slice(0, 4).map((p) => `• ${p}`),
-        `• Please verify pani halne/curing, farma/shuttering safety, and confirm tomorrow's saria/cement/baluwa/gitti stock before 4 PM.`,
+        ...sopPlan.slice(0, 3).map((line) => `• ${line}`),
+        ...priorities
+          .filter((p) => !p.includes('Submit '))
+          .slice(0, 2)
+          .map((p) => `• ${p}`),
+        `• Verify PPE, pani halne/curing, farma/shuttering safety, and confirm tomorrow's saria/cement/baluwa/gitti stock before 4 PM.`,
       ];
 
       return {
@@ -1053,6 +1362,8 @@ export function buildFallbackErpInsights(
         missingReports: missingList,
         priorities,
         watchOuts,
+        ...(sopRefs.length > 0 ? { sopRefs } : {}),
+        ...(sopPlan.length > 0 ? { sopPlan } : {}),
         whatsappMessage: waLines.join('\n'),
       };
     }
@@ -1138,6 +1449,7 @@ export function buildFallbackErpInsights(
     action_items: actionItems.slice(0, 15),
     pmBriefing: {
       redFlags: redFlags.slice(0, 14),
+      sitePlans,
       engineerDirectives,
       simonBrief,
       procurementList,
@@ -1293,6 +1605,8 @@ export async function handleErpSyncRequest(params: {
       const promptInput = [
         `SNAPSHOT_DATE: ${digest.snapshotDate}`,
         `COMPACT_ERP_DIGEST_JSON:\n${JSON.stringify(digest)}`,
+        `LAST_SITE_REPORTS_JSON:\n${JSON.stringify(digest.lastSiteReports ?? [])}`,
+        `JCG_SOP_REFERENCE:\n${buildJcgSopReferenceText()}`,
         `PM_COMMAND_SITES_JSON:\n${JSON.stringify(pmContext.sites)}`,
         `PM_OPEN_BLOCKERS_JSON:\n${JSON.stringify(pmContext.openBlockers)}`,
         `PM_ACTIVE_CURING_TIMERS_JSON:\n${JSON.stringify(pmContext.activeCuringTimers)}`,

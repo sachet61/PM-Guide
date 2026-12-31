@@ -33,6 +33,7 @@ import type { Site } from '../types/database';
 import type {
   ErpCompactDigest,
   ErpCrossCheckFinding,
+  ErpDigestLastSiteReport,
   ErpDigestLeave,
   ErpDigestLowStockItem,
   ErpDigestMissingReport,
@@ -48,6 +49,7 @@ import type {
   ErpRedFlag,
   ErpRedFlagSeverity,
   ErpSimonBrief,
+  ErpSitePlan,
 } from '../lib/jadan-erp';
 import type { ErpActionItem, ErpActionPriority, ErpSnapshotRow } from '../lib/erp-server';
 
@@ -249,6 +251,48 @@ function ExpandableSection({
 
 type ConvertActionKind = 'blocker' | 'timer' | 'note';
 
+function sitePlanToConvertibleFlag(plan: ErpSitePlan): ErpRedFlag {
+  return {
+    id: plan.id,
+    severity:
+      plan.daysSinceLastReport !== null && plan.daysSinceLastReport >= 3
+        ? 'High'
+        : 'Medium',
+    category: plan.suggestedActionType === 'timer' ? 'Quality / Curing' : 'Slow Progress / Manpower',
+    project: plan.project,
+    siteId: plan.siteId,
+    engineer: plan.engineer,
+    title: plan.suggestedTitle || plan.stageSummary || plan.project,
+    evidence: [
+      plan.lastReportDate ? `Last report ${plan.lastReportDate}` : '',
+      plan.stageSummary,
+      plan.matchedSopCodes.length > 0 ? `SOP: ${plan.matchedSopCodes.join(', ')}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    assumption: plan.engineerDirective,
+    suggestedActionType: plan.suggestedActionType,
+    suggestedTitle: plan.suggestedTitle || plan.stageSummary || plan.project,
+    ...(plan.blockerCategory ? { blockerCategory: plan.blockerCategory } : {}),
+    ...(plan.suggestedElementType ? { suggestedElementType: plan.suggestedElementType } : {}),
+    ...(plan.suggestedElementLabel ? { suggestedElementLabel: plan.suggestedElementLabel } : {}),
+    ...(plan.suggestedCastDate ? { suggestedCastDate: plan.suggestedCastDate } : {}),
+  };
+}
+
+function shouldOfferTimerForPlan(plan: ErpSitePlan): boolean {
+  if (plan.suggestedActionType === 'timer') return true;
+  return plan.matchedSopCodes.some((code) => {
+    const upper = code.toUpperCase();
+    return (
+      upper.includes('CURING') ||
+      upper === 'HP-04' ||
+      upper === 'HP-05' ||
+      upper === 'HP-06'
+    );
+  });
+}
+
 export function ErpInsightsTab({
   useSupabase,
   sites = [],
@@ -279,6 +323,7 @@ export function ErpInsightsTab({
     siteId: string;
   } | null>(null);
   const [actionErrorByFlag, setActionErrorByFlag] = useState<Record<string, string>>({});
+  const [showAllSitePlans, setShowAllSitePlans] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -557,11 +602,14 @@ export function ErpInsightsTab({
   const pmBriefing: ErpPmBriefing | null = digest?.pmBriefing ?? null;
   const missingReports: ErpDigestMissingReport[] = digest?.missingTodayReports ?? [];
   const sevenDayTrends: ErpDigestProjectTrend[] = digest?.sevenDayTrends ?? [];
+  const lastSiteReports: ErpDigestLastSiteReport[] = digest?.lastSiteReports ?? [];
   const redFlags: ErpRedFlag[] = pmBriefing?.redFlags ?? [];
+  const sitePlans: ErpSitePlan[] = pmBriefing?.sitePlans ?? [];
   const engineerDirectives: ErpEngineerDirective[] = pmBriefing?.engineerDirectives ?? [];
   const simonBrief: ErpSimonBrief | null = pmBriefing?.simonBrief ?? null;
   const procurementList: ErpProcurementList | null = pmBriefing?.procurementList ?? null;
   const crossCheckFindings: ErpCrossCheckFinding[] = pmBriefing?.crossCheckFindings ?? [];
+  const visibleSitePlans = showAllSitePlans ? sitePlans : sitePlans.slice(0, 6);
 
   const missingReportsCount =
     typeof metrics.missingReportsCount === 'number'
@@ -1031,6 +1079,238 @@ export function ErpInsightsTab({
             </section>
           )}
 
+          {/* Per-Site Last Report & SOP Action Plans */}
+          {sitePlans.length > 0 && (
+            <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-[#0F172A] shrink-0" aria-hidden="true" />
+                  <span>Per-Site Last Report &amp; SOP Action Plans</span>
+                </h3>
+                <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+                  {sitePlans.length} site{sitePlans.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              <ul className="divide-y divide-slate-100">
+                {visibleSitePlans.map((plan) => {
+                  const flagAdapter = sitePlanToConvertibleFlag(plan);
+                  const matchedSiteId = resolveFlagSiteId(flagAdapter);
+                  const matchedSite = matchedSiteId ? siteById.get(matchedSiteId) : undefined;
+                  const blockerKey = `${activeSnapshot.id}:${plan.id}:blocker`;
+                  const timerKey = `${activeSnapshot.id}:${plan.id}:timer`;
+                  const noteKey = `${activeSnapshot.id}:${plan.id}:note`;
+                  const showPicker = pickerState?.flagId === plan.id;
+                  const isStale =
+                    plan.daysSinceLastReport !== null && plan.daysSinceLastReport >= 2;
+                  const offerTimer = shouldOfferTimerForPlan(plan);
+
+                  return (
+                    <li key={plan.id} className="py-4 first:pt-0 last:pb-0 space-y-2.5">
+                      <div className="space-y-1">
+                        <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
+                          <p className="text-xs text-slate-500 font-medium">
+                            <span className="text-sm font-bold text-slate-900">{plan.project}</span>
+                            {plan.engineer ? ` · ${plan.engineer}` : ''}
+                            {plan.lastReportDate ? (
+                              <>
+                                {' · '}
+                                <span
+                                  className={`font-mono tabular-nums ${
+                                    isStale ? 'text-red-700 font-semibold' : 'text-slate-600'
+                                  }`}
+                                >
+                                  {plan.daysSinceLastReport === 0
+                                    ? 'Today'
+                                    : plan.daysSinceLastReport !== null
+                                      ? `${plan.daysSinceLastReport}d ago (${plan.lastReportDate})`
+                                      : plan.lastReportDate}
+                                </span>
+                              </>
+                            ) : null}
+                            {matchedSite ? ` · Linked: ${matchedSite.name}` : ''}
+                          </p>
+                          {plan.matchedSopCodes.length > 0 && (
+                            <p className="text-[11px] font-mono font-semibold text-[#C2410C] shrink-0">
+                              {plan.matchedSopCodes.join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                        {plan.stageSummary && (
+                          <p className="text-sm text-slate-800 leading-snug">{plan.stageSummary}</p>
+                        )}
+                      </div>
+
+                      {plan.actionPlan.length > 0 && (
+                        <div className="space-y-1">
+                          <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                            SOP Action Plan
+                          </p>
+                          <ol className="list-decimal pl-4 space-y-1 text-xs text-slate-700 leading-relaxed">
+                            {plan.actionPlan.map((step, idx) => (
+                              <li key={idx}>{step}</li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+
+                      {plan.engineerDirective && (
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          <span className="font-semibold text-slate-900">Directive:</span>{' '}
+                          {plan.engineerDirective}
+                        </p>
+                      )}
+
+                      {plan.nextChecks.length > 0 && (
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          <span className="font-semibold text-slate-800">QC checks:</span>{' '}
+                          {plan.nextChecks.join(' · ')}
+                        </p>
+                      )}
+
+                      {onApplyActions && (
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={pendingActionKey === blockerKey || addedKeys[blockerKey]}
+                            onClick={() => void executeFlagConversion(flagAdapter, 'blocker')}
+                            className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                              addedKeys[blockerKey]
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : plan.suggestedActionType === 'blocker'
+                                  ? 'bg-[#EA580C] border-[#EA580C] text-white hover:bg-[#C2410C]'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {pendingActionKey === blockerKey ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : addedKeys[blockerKey] ? (
+                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            <span>{addedKeys[blockerKey] ? 'Added Blocker' : 'Add Blocker'}</span>
+                          </button>
+
+                          {offerTimer && (
+                            <button
+                              type="button"
+                              disabled={pendingActionKey === timerKey || addedKeys[timerKey]}
+                              onClick={() => void executeFlagConversion(flagAdapter, 'timer')}
+                              className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                                addedKeys[timerKey]
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                  : plan.suggestedActionType === 'timer'
+                                    ? 'bg-[#0F172A] border-[#0F172A] text-white hover:bg-slate-800'
+                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              {pendingActionKey === timerKey ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : addedKeys[timerKey] ? (
+                                <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <Timer className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>{addedKeys[timerKey] ? 'Added Timer' : 'Add Timer'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={pendingActionKey === noteKey || addedKeys[noteKey]}
+                            onClick={() => void executeFlagConversion(flagAdapter, 'note')}
+                            className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                              addedKeys[noteKey]
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {pendingActionKey === noteKey ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : addedKeys[noteKey] ? (
+                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <StickyNote className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            <span>{addedKeys[noteKey] ? 'Added Note' : 'Add Site Note'}</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {actionErrorByFlag[plan.id] && (
+                        <p className="text-xs text-amber-800">{actionErrorByFlag[plan.id]}</p>
+                      )}
+
+                      {showPicker && pickerState && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <select
+                            aria-label="Choose PM Command site"
+                            value={pickerState.siteId}
+                            onChange={(e) =>
+                              setPickerState((prev) =>
+                                prev ? { ...prev, siteId: e.target.value } : null
+                              )
+                            }
+                            className="min-h-[44px] sm:min-h-[36px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                          >
+                            {activeSites.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name} ({s.engineer_name})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void executeFlagConversion(
+                                flagAdapter,
+                                pickerState.kind,
+                                pickerState.siteId
+                              )
+                            }
+                            className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg bg-[#0F172A] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Confirm {pickerState.kind}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPickerState(null)}
+                            className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border border-slate-200 text-xs text-slate-600 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {sitePlans.length > 6 && (
+                <div className="border-t border-slate-100 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSitePlans((v) => !v)}
+                    className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {showAllSitePlans ? (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Show fewer</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Show all {sitePlans.length} sites</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Per-Engineer Directive Cards (1-col mobile, 2-col lg) */}
           {engineerDirectives.length > 0 && (
             <section className="space-y-3">
@@ -1062,6 +1342,11 @@ export function ErpInsightsTab({
                                 {dir.sites.join(' · ')}
                               </p>
                             )}
+                            {dir.sopRefs && dir.sopRefs.length > 0 && (
+                              <p className="text-[11px] font-mono font-semibold text-[#C2410C] leading-snug">
+                                {dir.sopRefs.join(' · ')}
+                              </p>
+                            )}
                           </div>
                           {dir.missingReports.length > 0 && (
                             <span className="text-xs font-semibold text-red-700 shrink-0 font-mono tabular-nums">
@@ -1075,6 +1360,19 @@ export function ErpInsightsTab({
                             <span className="font-semibold">Missing DSR:</span>{' '}
                             {dir.missingReports.join(', ')}
                           </p>
+                        )}
+
+                        {dir.sopPlan && dir.sopPlan.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                              SOP Plan
+                            </p>
+                            <ol className="list-decimal pl-4 space-y-1 text-xs text-slate-700 leading-relaxed">
+                              {dir.sopPlan.map((step, idx) => (
+                                <li key={idx}>{step}</li>
+                              ))}
+                            </ol>
+                          </div>
                         )}
 
                         {dir.priorities.length > 0 && (
@@ -1404,6 +1702,92 @@ export function ErpInsightsTab({
                 </ul>
               )}
             </ExpandableSection>
+
+            {lastSiteReports.length > 0 && (
+              <ExpandableSection
+                title="Last Saved Report Per Active Site"
+                count={lastSiteReports.length}
+                icon={<ClipboardCheck className="w-4 h-4" aria-hidden="true" />}
+              >
+                <ul className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-xl px-3.5">
+                  {lastSiteReports.map((rep) => {
+                    const isStale =
+                      rep.daysSinceLastReport !== null && rep.daysSinceLastReport >= 2;
+                    return (
+                      <li
+                        key={`${rep.code}-${rep.project}-${rep.lastReportDate}`}
+                        className="py-3 text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {rep.project}
+                            <span className="font-normal text-slate-500">
+                              {' · '}
+                              {[rep.code, rep.engineer || 'Unassigned', rep.status, rep.weather]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums text-[11px] ${
+                              isStale ? 'text-red-700 font-semibold' : 'text-slate-600'
+                            }`}
+                          >
+                            {rep.daysSinceLastReport === 0
+                              ? `Today (${rep.lastReportDate})`
+                              : rep.daysSinceLastReport !== null
+                                ? `${rep.daysSinceLastReport}d ago (${rep.lastReportDate})`
+                                : rep.lastReportDate}
+                          </span>
+                        </div>
+                        {rep.manpowerNote && (
+                          <p className="text-slate-600 font-mono text-[11px]">
+                            Manpower: {rep.manpowerNote}
+                          </p>
+                        )}
+                        {rep.workItems.length > 0 && (
+                          <p className="text-slate-700 leading-relaxed">
+                            <span className="font-semibold text-slate-900">Work done:</span>{' '}
+                            {rep.workItems.join(' · ')}
+                          </p>
+                        )}
+                        {rep.receivedSummary && (
+                          <p className="text-emerald-800 leading-relaxed">
+                            <span className="font-semibold">Received:</span> {rep.receivedSummary}
+                          </p>
+                        )}
+                        {rep.consumedSummary && (
+                          <p className="text-slate-700 leading-relaxed">
+                            <span className="font-semibold text-slate-900">Consumed:</span>{' '}
+                            {rep.consumedSummary}
+                          </p>
+                        )}
+                        {rep.requirementItems.length > 0 && (
+                          <p className="text-[#C2410C] leading-relaxed">
+                            <span className="font-semibold">Requirements:</span>{' '}
+                            {rep.requirementItems.join(' · ')}
+                          </p>
+                        )}
+                        {rep.problems && (
+                          <p className="text-red-700 leading-relaxed">
+                            <span className="font-semibold">Problem:</span> {rep.problems}
+                          </p>
+                        )}
+                        {rep.decisions && (
+                          <p className="text-slate-600 leading-relaxed">
+                            <span className="font-semibold text-slate-800">Decision:</span>{' '}
+                            {rep.decisions}
+                          </p>
+                        )}
+                        {rep.reviewNote && (
+                          <p className="text-slate-500 italic">Review: {rep.reviewNote}</p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </ExpandableSection>
+            )}
 
             {sevenDayTrends.length > 0 && (
               <ExpandableSection

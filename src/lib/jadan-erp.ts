@@ -107,12 +107,52 @@ export interface ErpRedFlag {
   suggestedCastDate?: string;
 }
 
+export interface ErpDigestLastSiteReport {
+  project: string;
+  code: string;
+  engineer: string;
+  lastReportDate: string;
+  daysSinceLastReport: number | null;
+  status: string;
+  weather: string;
+  manpowerNote: string;
+  workItems: string[];
+  receivedSummary: string;
+  consumedSummary: string;
+  requirementItems: string[];
+  problems: string;
+  decisions: string;
+  reviewNote: string;
+}
+
+export interface ErpSitePlan {
+  id: string;
+  project: string;
+  siteId: string;
+  engineer: string;
+  lastReportDate: string;
+  daysSinceLastReport: number | null;
+  stageSummary: string;
+  matchedSopCodes: string[];
+  actionPlan: string[];
+  engineerDirective: string;
+  nextChecks: string[];
+  suggestedActionType: ErpSuggestedActionType;
+  suggestedTitle: string;
+  blockerCategory?: 'Drawing' | 'Material' | 'Machine' | 'Safety' | 'Client' | 'Neighbor' | 'General';
+  suggestedElementType?: 'Slab' | 'Staircase' | 'Column/Beam' | 'Wall/Plaster' | 'Beam-Wall Joint';
+  suggestedElementLabel?: string;
+  suggestedCastDate?: string;
+}
+
 export interface ErpEngineerDirective {
   engineer: string;
   sites: string[];
   missingReports: string[];
   priorities: string[];
   watchOuts: string[];
+  sopRefs?: string[];
+  sopPlan?: string[];
   whatsappMessage: string;
 }
 
@@ -153,6 +193,7 @@ export interface ErpPmCrossCheckSummary {
 
 export interface ErpPmBriefing {
   redFlags: ErpRedFlag[];
+  sitePlans?: ErpSitePlan[];
   engineerDirectives: ErpEngineerDirective[];
   simonBrief: ErpSimonBrief;
   procurementList: ErpProcurementList;
@@ -243,6 +284,7 @@ export interface ErpCompactDigest {
   metrics: ErpMetrics;
   activeProjects: ErpDigestProject[];
   reports: ErpDigestReport[];
+  lastSiteReports?: ErpDigestLastSiteReport[];
   missingTodayReports?: ErpDigestMissingReport[];
   sevenDayTrends?: ErpDigestProjectTrend[];
   pmCrossCheck?: ErpPmCrossCheckSummary;
@@ -628,6 +670,22 @@ export function buildCompactErpDigest(
   const candidateReports: Array<{ sortKey: string; report: ErpDigestReport }> = [];
   const todayReportedKeys = new Set<string>();
   const lastReportDateByKey = new Map<string, string>();
+  const latestReportByKey = new Map<
+    string,
+    {
+      date: string;
+      status: string;
+      weather: string;
+      manpowerNote: string;
+      workItems: string[];
+      receivedSummary: string;
+      consumedSummary: string;
+      requirementItems: string[];
+      problems: string;
+      decisions: string;
+      reviewNote: string;
+    }
+  >();
   const trendBuckets = new Map<string, { project: string; engineer: string; days: ErpDigestReportTrendDay[] }>();
 
   const recordProjectDate = (key: string, dateStr: string) => {
@@ -651,16 +709,6 @@ export function buildCompactErpDigest(
     const projectName = resolveProjectName(obj.projectId, obj.project || obj.projectName);
     const projectNorm = normalizeProjectKey(projectName);
 
-    if (dateStr) {
-      if (rawProjectId) recordProjectDate(rawProjectId, dateStr);
-      if (projectName) recordProjectDate(projectName, dateStr);
-      if (dateStr === snapshotDate) {
-        todayReportsCount++;
-        if (rawProjectId) todayReportedKeys.add(normalizeProjectKey(rawProjectId));
-        if (projectName) todayReportedKeys.add(projectNorm);
-      }
-    }
-
     const workItems = extractRowLabelList(obj.workItems ?? obj.works ?? obj.workDone, 8, 80);
     const receivedSummary = summarizeReportRows(obj.receivedRows ?? obj.materialsReceived, 6, 200);
     const consumedSummary = summarizeReportRows(obj.consumedRows ?? obj.materialsConsumed, 6, 200);
@@ -671,6 +719,50 @@ export function buildCompactErpDigest(
     const manpowerNote = asStr(obj.manpowerNote, 120);
     const reviewNote = asStr(obj.reviewNote, 140);
     const status = asStr(obj.status, 40);
+    const weather = asStr(obj.weather, 40);
+
+    if (dateStr) {
+      if (rawProjectId) recordProjectDate(rawProjectId, dateStr);
+      if (projectName) recordProjectDate(projectName, dateStr);
+      if (dateStr === snapshotDate) {
+        todayReportsCount++;
+        if (rawProjectId) todayReportedKeys.add(normalizeProjectKey(rawProjectId));
+        if (projectName) todayReportedKeys.add(projectNorm);
+      }
+
+      const snapshotEntry = {
+        date: dateStr,
+        status,
+        weather,
+        manpowerNote,
+        workItems: workItems.slice(0, 6),
+        receivedSummary: receivedSummary.slice(0, 140),
+        consumedSummary: consumedSummary.slice(0, 140),
+        requirementItems: requirementItems.slice(0, 6),
+        problems: problems.slice(0, 160),
+        decisions: decisions.slice(0, 140),
+        reviewNote: reviewNote.slice(0, 120),
+      };
+      const storeLatest = (key: string) => {
+        if (!key) return;
+        const norm = normalizeProjectKey(key);
+        const existing = latestReportByKey.get(norm);
+        if (!existing || dateStr >= existing.date) {
+          // On same-day ties prefer the entry with richer work/problem content
+          if (
+            existing &&
+            dateStr === existing.date &&
+            existing.workItems.length + (existing.problems ? 1 : 0) >
+              snapshotEntry.workItems.length + (snapshotEntry.problems ? 1 : 0)
+          ) {
+            return;
+          }
+          latestReportByKey.set(norm, snapshotEntry);
+        }
+      };
+      if (rawProjectId) storeLatest(rawProjectId);
+      if (projectName) storeLatest(projectName);
+    }
 
     const reportMs = dateStr ? Date.parse(`${dateStr}T23:59:59Z`) : NaN;
     const isRecent = Number.isFinite(reportMs) && reportMs >= cutoffMs;
@@ -742,11 +834,41 @@ export function buildCompactErpDigest(
     .slice(0, 30)
     .map((entry) => entry.report);
 
-  // Deterministic missing-today-report detection across active projects
+  // Deterministic missing-today-report detection & actual latest report per active project
   const missingTodayReports: ErpDigestMissingReport[] = [];
+  const lastSiteReports: ErpDigestLastSiteReport[] = [];
   for (const p of activeProjects) {
     const idKey = p.id ? normalizeProjectKey(p.id) : '';
     const nameKey = normalizeProjectKey(p.name);
+    const latestById = idKey ? latestReportByKey.get(idKey) : undefined;
+    const latestByName = latestReportByKey.get(nameKey);
+    const chosenLatest =
+      latestById && latestByName
+        ? latestById.date >= latestByName.date
+          ? latestById
+          : latestByName
+        : latestById || latestByName;
+
+    if (chosenLatest) {
+      lastSiteReports.push({
+        project: p.name,
+        code: p.code,
+        engineer: p.engineer,
+        lastReportDate: chosenLatest.date,
+        daysSinceLastReport: diffDaysISO(chosenLatest.date, snapshotDate),
+        status: chosenLatest.status,
+        weather: chosenLatest.weather,
+        manpowerNote: chosenLatest.manpowerNote,
+        workItems: chosenLatest.workItems,
+        receivedSummary: chosenLatest.receivedSummary,
+        consumedSummary: chosenLatest.consumedSummary,
+        requirementItems: chosenLatest.requirementItems,
+        problems: chosenLatest.problems,
+        decisions: chosenLatest.decisions,
+        reviewNote: chosenLatest.reviewNote,
+      });
+    }
+
     if (
       (idKey && todayReportedKeys.has(idKey)) ||
       todayReportedKeys.has(nameKey)
@@ -1013,6 +1135,14 @@ export function buildCompactErpDigest(
     },
     activeProjects: activeProjects.slice(0, 40),
     reports,
+    lastSiteReports: lastSiteReports
+      .sort((a, b) => {
+        const aProb = a.problems ? 1 : 0;
+        const bProb = b.problems ? 1 : 0;
+        if (bProb !== aProb) return bProb - aProb;
+        return (b.daysSinceLastReport ?? 0) - (a.daysSinceLastReport ?? 0);
+      })
+      .slice(0, 30),
     missingTodayReports: missingTodayReports.slice(0, 40),
     sevenDayTrends,
     awaitingPmRecords,

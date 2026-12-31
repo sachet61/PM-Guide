@@ -451,7 +451,16 @@ test('buildCompactErpDigest extracts workItems, receivedRows, consumedRows, requ
   assert.equal(kauTrend.days.length, 7); // capped at 7
   assert.equal(digest.sevenDayTrends.find((t) => t.project === 'Khumaltar Site'), undefined);
 
-  // Fallback PM briefing includes missing reports, engineer WhatsApp messages, Simon brief, and Procurement list
+  // Deterministic lastSiteReports captures actual latest report per active site even if >7 days old
+  assert.ok(digest.lastSiteReports);
+  assert.equal(digest.lastSiteReports.length, 3);
+  const khumLast = digest.lastSiteReports.find((r) => r.project === 'Khumaltar Site');
+  assert.ok(khumLast);
+  assert.equal(khumLast.lastReportDate, '2026-12-10');
+  assert.equal(khumLast.daysSinceLastReport, 20);
+  assert.deepEqual(khumLast.workItems, ['Excavation']);
+
+  // Fallback PM briefing includes missing reports, SOP-grounded sitePlans, engineer WhatsApp messages, Simon brief, and Procurement list
   const pmSites = [
     { id: 'site-kaushaltar', name: 'Kaushaltar', engineer_name: 'Prabin R.' },
     { id: 'site-gatthaghar', name: 'Gatthaghar', engineer_name: 'Rojal' },
@@ -460,6 +469,21 @@ test('buildCompactErpDigest extracts workItems, receivedRows, consumedRows, requ
   const fallback = buildFallbackErpInsights(digest, '503 overload', pmSites);
   assert.ok(fallback.pmBriefing.redFlags.some((f) => f.category === 'Missing Report' && f.siteId === 'site-khumaltar'));
   assert.ok(fallback.pmBriefing.redFlags.some((f) => f.category === 'Material Risk' && f.severity === 'Critical'));
+  assert.ok(fallback.pmBriefing.sitePlans && fallback.pmBriefing.sitePlans.length === 3);
+  const kauPlan = fallback.pmBriefing.sitePlans.find((p) => p.project === 'Kaushaltar Residence');
+  assert.ok(kauPlan);
+  assert.equal(kauPlan.siteId, 'site-kaushaltar');
+  assert.ok(kauPlan.matchedSopCodes.includes('HP-06'));
+  assert.ok(kauPlan.matchedSopCodes.includes('CURING-SLAB'));
+  assert.ok(kauPlan.matchedSopCodes.includes('RATIO-1:2:3'));
+  assert.ok(kauPlan.actionPlan.length >= 2);
+  const khumPlan = fallback.pmBriefing.sitePlans.find((p) => p.project === 'Khumaltar Site');
+  assert.ok(khumPlan);
+  assert.ok(khumPlan.matchedSopCodes.includes('HP-01/HP-02'));
+  const prabinDir = fallback.pmBriefing.engineerDirectives.find((d) => d.engineer === 'Prabin R.');
+  assert.ok(prabinDir);
+  assert.ok(prabinDir.sopRefs && prabinDir.sopRefs.includes('HP-06'));
+  assert.ok(prabinDir.sopPlan && prabinDir.sopPlan.length > 0);
   const rojalDir = fallback.pmBriefing.engineerDirectives.find((d) => d.engineer === 'Rojal');
   assert.ok(rojalDir);
   assert.match(rojalDir.whatsappMessage, /Gatthaghar Villa/);
@@ -468,7 +492,55 @@ test('buildCompactErpDigest extracts workItems, receivedRows, consumedRows, requ
   assert.match(fallback.pmBriefing.procurementList.copyText, /Baluwa/);
 });
 
-test('matchProjectToSiteId and sanitizePmBriefing validate site IDs, categories, and backward compatibility', async () => {
+test('lastSiteReports prefers richer same-day report and inferSopGuidance matches masonry, plumbing, and waterproofing', () => {
+  const now = new Date('2026-12-30T08:00:00.000Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            { id: 'p1', code: 'JCG-01', name: 'Wall Site', engineer: 'Basu', status: 'Active' },
+            { id: 'p2', code: 'JCG-02', name: 'Pipe Site', engineer: 'Rojal', status: 'Active' },
+            { id: 'p3', code: 'JCG-03', name: 'Bath Site', engineer: 'Milan', status: 'Active' },
+          ],
+        },
+        reports: [
+          { id: 'r1-empty', date: '2026-12-28', projectId: 'p1', workItems: [] },
+          {
+            id: 'r1-rich',
+            date: '2026-12-28',
+            projectId: 'p1',
+            workItems: ['9 inch brick jodai', 'Internal plaster'],
+            problems: 'Low brick count',
+          },
+          { id: 'r2', date: '2026-12-29', projectId: 'p2', workItems: ['CPVC plumbing pressure test'] },
+          { id: 'r3', date: '2026-12-20', projectId: 'p3', workItems: ['Bathroom waterproofing membrane'] },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2026-12-30', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  const wallLast = digest.lastSiteReports?.find((r) => r.project === 'Wall Site');
+  assert.ok(wallLast);
+  assert.deepEqual(wallLast.workItems, ['9 inch brick jodai', 'Internal plaster']);
+  assert.equal(wallLast.problems, 'Low brick count');
+
+  const fb = buildFallbackErpInsights(digest);
+  const plans = fb.pmBriefing.sitePlans ?? [];
+  assert.ok(plans.find((p) => p.project === 'Wall Site')?.matchedSopCodes.includes('HP-07'));
+  assert.ok(plans.find((p) => p.project === 'Pipe Site')?.matchedSopCodes.includes('HP-08'));
+  assert.ok(plans.find((p) => p.project === 'Bath Site')?.matchedSopCodes.includes('HP-09'));
+});
+
+test('matchProjectToSiteId and sanitizePmBriefing validate site IDs, site_plans, sopRefs/sopPlan, and backward compatibility', async () => {
   const { matchProjectToSiteId, sanitizePmBriefing } = await import('./erp-server.ts');
   const sites = [
     { id: 'site-kaushaltar', name: 'Kaushaltar', engineer_name: 'Prabin R.' },
@@ -525,6 +597,37 @@ test('matchProjectToSiteId and sanitizePmBriefing validate site IDs, categories,
           blockerCategory: 'Material',
         },
       ],
+      site_plans: [
+        {
+          project: 'Kaushaltar Residence',
+          siteId: 'wrong-id',
+          engineer: 'Prabin R.',
+          lastReportDate: '2026-12-30',
+          daysSinceLastReport: 0,
+          stageSummary: 'Slab dhalan prep',
+          matchedSopCodes: ['HP-06', 'CURING-SLAB'],
+          actionPlan: ['Verify crank & cover blocks', 'Start 21d curing timer after pour'],
+          engineerDirective: 'Check saria spacing before dhalan.',
+          nextChecks: ['75% water tank', 'PPE helmets'],
+          suggestedActionType: 'timer',
+          suggestedTitle: 'Kaushaltar 1st floor slab curing',
+          suggestedElementType: 'Slab',
+          suggestedElementLabel: '1st Floor Slab',
+          suggestedCastDate: '2026-12-30',
+        },
+      ],
+      engineer_directives: [
+        {
+          engineer: 'Prabin R.',
+          sites: ['Kaushaltar Residence'],
+          missingReports: [],
+          priorities: ['Verify HP-06 before dhalan'],
+          watchOuts: ['Rain forecast'],
+          sopRefs: ['HP-06', 'CURING-SLAB'],
+          sopPlan: ['Inspect rebar & conduits', 'Track 3d ponding after pour'],
+          whatsappMessage: 'Namaste Prabin ji, check HP-06 before dhalan.',
+        },
+      ],
       cross_check_findings: [
         { type: 'Mismatch', project: 'Kaushaltar', detail: 'Pour on WA missing in ERP' },
       ],
@@ -541,6 +644,14 @@ test('matchProjectToSiteId and sanitizePmBriefing validate site IDs, categories,
   assert.equal(sanitized.redFlags[1].severity, 'Medium'); // invalid clamped
   assert.equal(sanitized.redFlags[1].category, 'Slow Progress / Manpower'); // invalid clamped
   assert.equal(sanitized.redFlags[1].suggestedActionType, 'note'); // invalid clamped
+  assert.ok(sanitized.sitePlans && sanitized.sitePlans.length === 1);
+  assert.equal(sanitized.sitePlans[0].siteId, 'site-kaushaltar'); // bogus ID replaced
+  assert.deepEqual(sanitized.sitePlans[0].matchedSopCodes, ['HP-06', 'CURING-SLAB']);
+  assert.equal(sanitized.sitePlans[0].actionPlan.length, 2);
+  assert.equal(sanitized.sitePlans[0].nextChecks.length, 2);
+  assert.equal(sanitized.engineerDirectives.length, 1);
+  assert.deepEqual(sanitized.engineerDirectives[0].sopRefs, ['HP-06', 'CURING-SLAB']);
+  assert.equal(sanitized.engineerDirectives[0].sopPlan?.length, 2);
   assert.equal(sanitized.crossCheckFindings.length, 1);
   assert.equal(sanitized.crossCheckFindings[0].type, 'Mismatch');
 });
