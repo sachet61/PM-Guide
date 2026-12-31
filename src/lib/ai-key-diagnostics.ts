@@ -10,6 +10,7 @@ import {
   createGeminiClient,
   extractErrorStatus,
   getGeminiKeyRuntimeSnapshot,
+  parseGeminiApiKeySlots,
   parseGeminiApiKeys,
   recordGeminiKeyEvent,
   summarizeGeminiSlotError,
@@ -151,6 +152,7 @@ export async function handleAiKeyDiagnosticsRequest(params: {
   }
 
   const keys = parseGeminiApiKeys();
+  const slots = parseGeminiApiKeySlots();
   const sb = createServiceSupabaseClient();
   const [{ settings }, dbState] = await Promise.all([
     loadServerAppSettings(sb ?? undefined),
@@ -166,6 +168,7 @@ export async function handleAiKeyDiagnosticsRequest(params: {
       body: {
         keyPoolSize: keys.length,
         model,
+        slots,
         dbState: {
           source: dbState.source,
           activeIndex: dbState.activeIndex,
@@ -246,6 +249,7 @@ export async function handleAiKeyDiagnosticsRequest(params: {
     body: {
       keyPoolSize: keys.length,
       model,
+      slots,
       workingCount,
       modelOverloaded: overloadedCount >= Math.max(2, Math.ceil(results.length / 2)),
       summary: {
@@ -254,7 +258,11 @@ export async function handleAiKeyDiagnosticsRequest(params: {
         quota429: quotaCount,
         authErrors: authFailCount,
       },
-      results,
+      results: results.map((r) => ({
+        ...r,
+        source: slots[r.slotIndex]?.source ?? `Slot ${r.slotIndex}`,
+        maskedKey: slots[r.slotIndex]?.maskedKey ?? '••••',
+      })),
       dbState: {
         source: dbState.source,
         activeIndex: dbState.activeIndex,

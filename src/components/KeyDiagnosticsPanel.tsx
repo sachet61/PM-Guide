@@ -8,8 +8,16 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '../lib/supabase';
 
+interface KeySlotMeta {
+  slotIndex: number;
+  source: string;
+  maskedKey: string;
+}
+
 interface KeyProbeResult {
   slotIndex: number;
+  source?: string;
+  maskedKey?: string;
   ok: boolean;
   status: number | null;
   reason: string;
@@ -30,6 +38,7 @@ interface KeyEvent {
 interface DiagnosticsPayload {
   keyPoolSize: number;
   model: string;
+  slots?: KeySlotMeta[];
   workingCount?: number;
   modelOverloaded?: boolean;
   summary?: {
@@ -162,7 +171,7 @@ export function KeyDiagnosticsPanel() {
             <span>API Key Pool & Diagnostics</span>
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-            Tests slot status without ever showing key values.
+            Shows each slot&apos;s env var source and masked ending (last 4 chars only).
           </p>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -243,7 +252,7 @@ export function KeyDiagnosticsPanel() {
             </div>
           )}
 
-          {data.results && data.results.length > 0 && (
+          {data.results && data.results.length > 0 ? (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-semibold text-slate-700">Live Probe Results</span>
@@ -252,40 +261,77 @@ export function KeyDiagnosticsPanel() {
                 </span>
               </div>
               <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 overflow-hidden">
-                {data.results.map((r) => (
+                {data.results.map((r) => {
+                  const slotMeta = data.slots?.find((s) => s.slotIndex === r.slotIndex);
+                  const source = r.source ?? slotMeta?.source;
+                  const maskedKey = r.maskedKey ?? slotMeta?.maskedKey;
+                  return (
+                    <div
+                      key={r.slotIndex}
+                      className="px-2.5 py-2 text-[11px] flex items-center justify-between gap-2 bg-white"
+                    >
+                      <div className="min-w-0 shrink-0">
+                        <span className="font-mono font-semibold text-slate-900">
+                          Slot {r.slotIndex}
+                        </span>
+                        {(source || maskedKey) && (
+                          <span className="block font-mono text-[10px] text-slate-500">
+                            {source}
+                            {maskedKey ? ` · ${maskedKey}` : ''}
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className={`truncate font-medium ${
+                          r.ok
+                            ? 'text-emerald-700'
+                            : r.status === 503
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                        }`}
+                      >
+                        {r.ok ? (
+                          <span className="inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                            OK
+                          </span>
+                        ) : (
+                          r.reason
+                        )}
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-400 shrink-0">
+                        {r.latencyMs}ms
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : data.slots && data.slots.length > 0 ? (
+            <div className="space-y-1.5">
+              <span className="block text-[11px] font-semibold text-slate-700">
+                Loaded Slot Mapping
+              </span>
+              <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 overflow-hidden">
+                {data.slots.map((s) => (
                   <div
-                    key={r.slotIndex}
+                    key={s.slotIndex}
                     className="px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2 bg-white"
                   >
                     <span className="font-mono font-semibold text-slate-900 shrink-0">
-                      Slot {r.slotIndex}
+                      Slot {s.slotIndex}
                     </span>
-                    <span
-                      className={`truncate font-medium ${
-                        r.ok
-                          ? 'text-emerald-700'
-                          : r.status === 503
-                            ? 'text-amber-700'
-                            : 'text-red-700'
-                      }`}
-                    >
-                      {r.ok ? (
-                        <span className="inline-flex items-center gap-1">
-                          <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
-                          OK
-                        </span>
-                      ) : (
-                        r.reason
-                      )}
+                    <span className="font-mono text-[10px] text-slate-600 truncate">
+                      {s.source}
                     </span>
-                    <span className="font-mono tabular-nums text-slate-400 shrink-0">
-                      {r.latencyMs}ms
+                    <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                      {s.maskedKey}
                     </span>
                   </div>
                 ))}
               </div>
             </div>
-          )}
+          ) : null}
 
           {data.recentEvents.length > 0 && (
             <div className="space-y-1.5">

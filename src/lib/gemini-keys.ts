@@ -179,6 +179,58 @@ function extractTokensFromRaw(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+export interface GeminiKeySlotMeta {
+  slotIndex: number;
+  source: string;
+  maskedKey: string;
+}
+
+/**
+ * Masks an API key down to only its trailing 4 characters (e.g. `••••a1b2`)
+ * so the owner can match slots against Vercel/AI Studio without exposing a usable secret.
+ */
+export function maskApiKeyForDisplay(apiKey: string): string {
+  const clean = apiKey.trim();
+  if (clean.length <= 4) return '••••';
+  return `••••${clean.slice(-4)}`;
+}
+
+/**
+ * Returns redacted per-slot metadata showing which environment variable entry
+ * populated each slot index (`GEMINI_API_KEY` vs `GEMINI_API_KEYS[i]`).
+ */
+export function parseGeminiApiKeySlots(
+  primaryRaw = process.env.GEMINI_API_KEY,
+  extraRaw = process.env.GEMINI_API_KEYS
+): GeminiKeySlotMeta[] {
+  const seen = new Set<string>();
+  const out: GeminiKeySlotMeta[] = [];
+
+  const primaryTokens = extractTokensFromRaw(primaryRaw);
+  primaryTokens.forEach((token, idx) => {
+    if (seen.has(token)) return;
+    seen.add(token);
+    out.push({
+      slotIndex: out.length,
+      source: primaryTokens.length === 1 ? 'GEMINI_API_KEY' : `GEMINI_API_KEY[${idx}]`,
+      maskedKey: maskApiKeyForDisplay(token),
+    });
+  });
+
+  const extraTokens = extractTokensFromRaw(extraRaw);
+  extraTokens.forEach((token, idx) => {
+    if (seen.has(token)) return;
+    seen.add(token);
+    out.push({
+      slotIndex: out.length,
+      source: `GEMINI_API_KEYS[${idx}]`,
+      maskedKey: maskApiKeyForDisplay(token),
+    });
+  });
+
+  return out;
+}
+
 /**
  * Parses Gemini API keys strictly from server-side environment variables
  * (`GEMINI_API_KEY` + `GEMINI_API_KEYS`). Never reads any `VITE_` variable.

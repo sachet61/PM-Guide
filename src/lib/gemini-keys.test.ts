@@ -13,6 +13,8 @@ import {
   isRetryableGeminiError,
   markGeminiKeyCooldown,
   markGeminiSlotCooldown,
+  maskApiKeyForDisplay,
+  parseGeminiApiKeySlots,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
   resetGeminiKeyStateForTests,
@@ -337,6 +339,22 @@ test('parseGeminiApiKeys parses 7 total keys (1 in GEMINI_API_KEY + 6 in GEMINI_
     ])
   );
   assert.equal(keys.length, 7);
+
+  const slots = parseGeminiApiKeySlots(
+    'AIzaPrimaryKey000001',
+    JSON.stringify([
+      'AIzaExtraKey0000002',
+      'AIzaPrimaryKey000001',
+      'AIzaExtraKey0000003',
+    ])
+  );
+  assert.deepEqual(slots, [
+    { slotIndex: 0, source: 'GEMINI_API_KEY', maskedKey: '••••0001' },
+    { slotIndex: 1, source: 'GEMINI_API_KEYS[0]', maskedKey: '••••0002' },
+    { slotIndex: 2, source: 'GEMINI_API_KEYS[2]', maskedKey: '••••0003' },
+  ]);
+  assert.equal(maskApiKeyForDisplay('short'), '••••hort');
+  assert.equal(maskApiKeyForDisplay('abc'), '••••');
 
   const controller = new AbortController();
   const opts = buildGeminiInteractionRequestOptions(controller.signal, 10_000);
