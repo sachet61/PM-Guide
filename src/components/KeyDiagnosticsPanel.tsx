@@ -28,6 +28,7 @@ interface KeyProbeResult {
 interface KeyEvent {
   at: string;
   label: string;
+  model?: string;
   slotIndex: number;
   outcome: 'ok' | 'promoted' | 'error';
   status: number | null;
@@ -345,8 +346,9 @@ export function KeyDiagnosticsPanel() {
                     className="px-2.5 py-1.5 text-[10px] font-mono leading-snug space-y-0.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500">
-                        {formatShortTime(ev.at)} · {ev.label} · slot {ev.slotIndex}
+                      <span className="text-slate-500 truncate">
+                        {formatShortTime(ev.at)} · {ev.label}
+                        {ev.model ? ` (${ev.model})` : ''} · slot {ev.slotIndex}
                       </span>
                       <span
                         className={

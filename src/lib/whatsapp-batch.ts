@@ -20,10 +20,10 @@ export const WA_ALLOWED_MODELS = new Set<string>([
 export function getGenerationConfigForModel(
   model: string
 ): { thinking_level?: 'minimal' | 'low' } | undefined {
-  if (model === 'gemini-3.5-flash-lite') {
+  if (model === 'gemini-3.5-flash-lite' || model === 'gemini-helium') {
     return { thinking_level: 'minimal' };
   }
-  if (model === 'gemini-helium' || model === 'gemini-4-hydrogen') {
+  if (model === 'gemini-4-hydrogen') {
     return { thinking_level: 'low' };
   }
   // Omit thinking_level on dynamic -latest aliases so floating backends never 400

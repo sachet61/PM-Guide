@@ -24,6 +24,11 @@ export const DEFAULT_TRANSIENT_COOLDOWN_MS = 15_000;
 export const DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS = 10_000;
 export const DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS = 12_000;
 export const DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS = 2_500;
+export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_PRIMARY_MODEL_MAX_SLOTS = 2;
+export const DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS = 20_000;
+export const DEFAULT_FALLBACK_RESERVE_MS = 9_000;
+export const DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS = 8_000;
 export const MIN_RETRY_BUDGET_MS = 2_000;
 const MAX_KEY_SLOTS_TRACKED = 128;
 
@@ -32,6 +37,7 @@ const MAX_RECENT_KEY_EVENTS = 30;
 export interface GeminiKeyEvent {
   at: string;
   label: string;
+  model?: string;
   slotIndex: number;
   outcome: 'ok' | 'promoted' | 'error';
   status: number | null;
@@ -678,6 +684,13 @@ export async function executeWithGeminiKeyFailover<T>(params: {
   maxAttempts?: number;
   perAttemptTimeoutMs?: number;
   trackCooldowns?: boolean;
+  /**
+   * When true, only key/quota errors (429, 401, 403, API_KEY_INVALID) put a
+   * slot on cooldown. Model-level 503/timeout/500 failures still rotate to the
+   * next slot without penalizing healthy API keys.
+   */
+  coolDownOnlyKeyErrors?: boolean;
+  model?: string;
   label?: string;
   createClient?: (apiKey: string, attemptTimeoutMs: number) => GoogleGenAI;
   run: (
@@ -708,6 +721,8 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     maxAttempts = keys.length,
     perAttemptTimeoutMs = Math.min(DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS, totalTimeoutMs),
     trackCooldowns = true,
+    coolDownOnlyKeyErrors = false,
+    model,
     label = 'ai',
     createClient = createGeminiClient,
     run,
@@ -740,8 +755,9 @@ export async function executeWithGeminiKeyFailover<T>(params: {
   const attempts = Math.max(1, Math.min(orderedIndices.length, maxAttempts));
   const deadline = now + Math.max(MIN_RETRY_BUDGET_MS, totalTimeoutMs);
 
+  const modelTag = model ? ` [${model}]` : '';
   console.info(
-    `[gemini-keys][${label}] Pool loaded: ${keys.length} key(s), preferred start slot ${startIndex}${
+    `[gemini-keys][${label}]${modelTag} Pool loaded: ${keys.length} key(s), preferred start slot ${startIndex}${
       cooledCount > 0 ? ` (${cooledCount} cooling)` : ''
     }, budget ${totalTimeoutMs}ms (per-attempt ${perAttemptTimeoutMs}ms)`
   );
@@ -797,6 +813,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
         recordGeminiKeyEvent({
           at: new Date().toISOString(),
           label,
+          ...(model ? { model } : {}),
           slotIndex,
           outcome: 'promoted',
           status: 200,
@@ -813,12 +830,13 @@ export async function executeWithGeminiKeyFailover<T>(params: {
       } else {
         if (previousIndex !== slotIndex && previousIndex !== null) {
           console.info(
-            `[gemini-keys][${label}] Active working slot confirmed at ${slotIndex}`
+            `[gemini-keys][${label}]${modelTag} Active working slot confirmed at ${slotIndex}`
           );
         }
         recordGeminiKeyEvent({
           at: new Date().toISOString(),
           label,
+          ...(model ? { model } : {}),
           slotIndex,
           outcome: 'ok',
           status: 200,
@@ -839,11 +857,13 @@ export async function executeWithGeminiKeyFailover<T>(params: {
       const retryable = isRetryableGeminiError(err);
       const status = extractErrorStatus(err);
       const reason = summarizeGeminiSlotError(err, attemptTimeoutMs);
+      const isKeyError = isRateLimitOrAuthKeyError(err);
 
       slotErrors.push({ slotIndex, reason, status, retryable });
       recordGeminiKeyEvent({
         at: new Date().toISOString(),
         label,
+        ...(model ? { model } : {}),
         slotIndex,
         outcome: 'error',
         status,
@@ -852,24 +872,25 @@ export async function executeWithGeminiKeyFailover<T>(params: {
       });
 
       if (retryable) {
-        if (trackCooldowns) {
-          const cooldownMs = isRateLimitOrAuthKeyError(err)
+        const shouldCoolSlot = trackCooldowns && (!coolDownOnlyKeyErrors || isKeyError);
+        if (shouldCoolSlot) {
+          const cooldownMs = isKeyError
             ? DEFAULT_RATE_LIMIT_COOLDOWN_MS
             : DEFAULT_TRANSIENT_COOLDOWN_MS;
           markGeminiSlotCooldown(slotIndex, cooldownMs, Date.now(), key);
           console.warn(
-            `[gemini-keys][${label}] Slot ${slotIndex} failed (retryable): ${reason} — cooling ${Math.round(
+            `[gemini-keys][${label}]${modelTag} Slot ${slotIndex} failed (retryable): ${reason} — cooling ${Math.round(
               cooldownMs / 1000
             )}s`
           );
         } else {
           console.warn(
-            `[gemini-keys][${label}] Slot ${slotIndex} failed (retryable): ${reason} — cooldown skipped`
+            `[gemini-keys][${label}]${modelTag} Slot ${slotIndex} failed (retryable): ${reason} — cooldown skipped`
           );
         }
       } else {
         console.warn(
-          `[gemini-keys][${label}] Slot ${slotIndex} failed (non-retryable): ${reason}`
+          `[gemini-keys][${label}]${modelTag} Slot ${slotIndex} failed (non-retryable): ${reason}`
         );
         throw err;
       }
@@ -885,6 +906,200 @@ export async function executeWithGeminiKeyFailover<T>(params: {
   }
 
   throw new GeminiKeyPoolExhaustedError(slotErrors, keys.length);
+}
+
+/**
+ * Runs a Gemini request on `primaryModel`, and when `primaryModel` differs from
+ * `fallbackModel` (default `gemini-3.5-flash-lite`), limits the primary phase to
+ * `primaryMaxSlots` (2) at `primaryPerAttemptTimeoutMs` (20s) while reserving
+ * `fallbackReserveMs` (9s) so the automatic fallback always has time to finish
+ * cleanly within Vercel Hobby's 60s function limit.
+ *
+ * Model-level failures (503/timeout/500) during Phase 1 never cool down healthy
+ * API key slots so the fallback pass gets the full healthy pool immediately.
+ */
+export async function executeWithModelFallback<T>(params: {
+  primaryModel: string;
+  fallbackModel?: string;
+  keys: string[];
+  dbActiveIndex?: number;
+  dbCooldowns?: Record<string, number>;
+  onWorkingIndexChange?: (
+    newIndex: number,
+    cooldowns: Record<string, number>
+  ) => Promise<void> | void;
+  onCooldownChange?: (
+    cooldowns: Record<string, number>,
+    currentIndex: number
+  ) => Promise<void> | void;
+  totalTimeoutMs: number;
+  primaryMaxSlots?: number;
+  primaryPerAttemptTimeoutMs?: number;
+  fallbackReserveMs?: number;
+  fallbackPerAttemptTimeoutMs?: number;
+  label?: string;
+  createClient?: (apiKey: string, attemptTimeoutMs: number) => GoogleGenAI;
+  run: (
+    ai: GoogleGenAI,
+    signal: AbortSignal,
+    meta: {
+      model: string;
+      isFallback: boolean;
+      slot: number;
+      slotIndex: number;
+      totalKeys: number;
+      attempt: number;
+      attemptTimeoutMs: number;
+    }
+  ) => Promise<T>;
+}): Promise<{
+  result: T;
+  ai: GoogleGenAI;
+  slot: number;
+  slotIndex: number;
+  attemptsUsed: number;
+  modelUsed: string;
+  primaryModel: string;
+  fallbackUsed: boolean;
+}> {
+  const {
+    primaryModel,
+    fallbackModel = DEFAULT_FALLBACK_MODEL,
+    keys,
+    dbActiveIndex,
+    dbCooldowns,
+    onWorkingIndexChange,
+    onCooldownChange,
+    totalTimeoutMs,
+    primaryMaxSlots = DEFAULT_PRIMARY_MODEL_MAX_SLOTS,
+    primaryPerAttemptTimeoutMs = DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS,
+    fallbackReserveMs = DEFAULT_FALLBACK_RESERVE_MS,
+    fallbackPerAttemptTimeoutMs = DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS,
+    label = 'ai',
+    createClient,
+    run,
+  } = params;
+
+  const cleanPrimary = primaryModel.trim() || fallbackModel;
+  const cleanFallback = fallbackModel.trim() || DEFAULT_FALLBACK_MODEL;
+
+  // Already on fallback model: run single full-pool failover with standard timeout
+  if (cleanPrimary === cleanFallback) {
+    const res = await executeWithGeminiKeyFailover({
+      keys,
+      dbActiveIndex,
+      dbCooldowns,
+      onWorkingIndexChange,
+      onCooldownChange,
+      totalTimeoutMs,
+      perAttemptTimeoutMs: Math.min(DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS, totalTimeoutMs),
+      maxAttempts: keys.length,
+      model: cleanPrimary,
+      label,
+      createClient,
+      run: (ai, signal, meta) =>
+        run(ai, signal, { ...meta, model: cleanPrimary, isFallback: false }),
+    });
+    return {
+      ...res,
+      modelUsed: cleanPrimary,
+      primaryModel: cleanPrimary,
+      fallbackUsed: false,
+    };
+  }
+
+  const startMs = Date.now();
+  const safeTotalMs = Math.max(MIN_RETRY_BUDGET_MS, totalTimeoutMs);
+  const deadline = startMs + safeTotalMs;
+  const effectiveReserveMs =
+    safeTotalMs >= fallbackReserveMs + MIN_RETRY_BUDGET_MS
+      ? fallbackReserveMs
+      : Math.min(fallbackReserveMs, Math.floor(safeTotalMs * 0.35));
+  const primaryBudgetMs = Math.max(MIN_RETRY_BUDGET_MS, safeTotalMs - effectiveReserveMs);
+  const primaryAttempts = Math.max(1, Math.min(keys.length, primaryMaxSlots));
+
+  try {
+    const res = await executeWithGeminiKeyFailover({
+      keys,
+      dbActiveIndex,
+      dbCooldowns,
+      onWorkingIndexChange,
+      // Do not overwrite DB cooldowns during Phase 1 unless a key truly hit 429/401/403
+      totalTimeoutMs: primaryBudgetMs,
+      perAttemptTimeoutMs: Math.min(primaryPerAttemptTimeoutMs, primaryBudgetMs),
+      maxAttempts: primaryAttempts,
+      coolDownOnlyKeyErrors: true,
+      model: cleanPrimary,
+      label,
+      createClient,
+      run: (ai, signal, meta) =>
+        run(ai, signal, { ...meta, model: cleanPrimary, isFallback: false }),
+    });
+    return {
+      ...res,
+      modelUsed: cleanPrimary,
+      primaryModel: cleanPrimary,
+      fallbackUsed: false,
+    };
+  } catch (primaryErr) {
+    const primaryStatus = extractErrorStatus(primaryErr);
+    const shouldFallback =
+      primaryErr instanceof GeminiKeyPoolExhaustedError || primaryStatus === 404;
+
+    if (!shouldFallback) {
+      throw primaryErr;
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < MIN_RETRY_BUDGET_MS) {
+      throw primaryErr;
+    }
+
+    const reasonSummary =
+      primaryErr instanceof GeminiKeyPoolExhaustedError
+        ? primaryErr.slotErrors.map((e) => `slot ${e.slotIndex}: ${e.reason}`).join(', ')
+        : summarizeGeminiSlotError(primaryErr);
+
+    console.warn(
+      `[gemini-keys][${label}] Primary model ${cleanPrimary} failed (${reasonSummary}); falling back to ${cleanFallback} (${remainingMs}ms remaining)`
+    );
+    recordGeminiKeyEvent({
+      at: new Date().toISOString(),
+      label,
+      model: cleanFallback,
+      slotIndex:
+        typeof dbActiveIndex === 'number' && dbActiveIndex >= 0 && dbActiveIndex < keys.length
+          ? dbActiveIndex
+          : 0,
+      outcome: 'promoted',
+      status: null,
+      reason: `Fallback ${cleanPrimary} -> ${cleanFallback}`,
+    });
+
+    const fallbackRes = await executeWithGeminiKeyFailover({
+      keys,
+      dbActiveIndex,
+      dbCooldowns,
+      onWorkingIndexChange,
+      onCooldownChange,
+      totalTimeoutMs: remainingMs,
+      perAttemptTimeoutMs: Math.min(fallbackPerAttemptTimeoutMs, remainingMs),
+      maxAttempts: keys.length,
+      coolDownOnlyKeyErrors: false,
+      model: cleanFallback,
+      label: `${label}-fallback`,
+      createClient,
+      run: (ai, signal, meta) =>
+        run(ai, signal, { ...meta, model: cleanFallback, isFallback: true }),
+    });
+
+    return {
+      ...fallbackRes,
+      modelUsed: cleanFallback,
+      primaryModel: cleanPrimary,
+      fallbackUsed: true,
+    };
+  }
 }
 
 export function resetGeminiKeyStateForTests(seedCursor = 0) {

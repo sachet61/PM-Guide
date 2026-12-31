@@ -409,7 +409,7 @@ export function WhatsappInboxPanel({
     setErrorMessage(null);
     setStatusMessage(null);
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 55_000);
+    const timer = window.setTimeout(() => controller.abort(), 58_000);
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData.session?.access_token;

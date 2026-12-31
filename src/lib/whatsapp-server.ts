@@ -18,11 +18,10 @@ import {
 } from './ai-server.ts';
 import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
 import {
-  DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS,
   GeminiKeyPoolExhaustedError,
   MIN_RETRY_BUDGET_MS,
   buildGeminiInteractionRequestOptions,
-  executeWithGeminiKeyFailover,
+  executeWithModelFallback,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
 } from './gemini-keys.ts';
@@ -51,6 +50,7 @@ import {
   formatDateInTimeZone,
   getGenerationConfigForModel,
   isRecentDuplicateWhatsappMessage,
+  resolveCostEfficientModel,
   sanitizeWhatsappBatchResults,
   sanitizeWhatsappDailyContext,
   selectNextBatchRows,
@@ -68,7 +68,7 @@ import {
 
 const WA_INGEST_RATE_LIMIT_MAX = 30;
 const WA_INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
-const WA_BATCH_TIMEOUT_MS = 45_000;
+const WA_BATCH_TIMEOUT_MS = 50_000;
 
 const WA_BATCH_SYSTEM_INSTRUCTION = [
   'You analyze batched Android WhatsApp notifications for JCG PM Command (15 residential construction sites across 4 engineers: Prabin R., Rojal, Basu, Milan).',
@@ -434,7 +434,7 @@ export async function handleWhatsappProcessRequest(params: {
       .limit(60),
   ]);
   const intervalMinutes = appSettings.batchIntervalMinutes;
-  const model = appSettings.model;
+  const model = resolveCostEfficientModel(appSettings.model || process.env.AI_MODEL);
 
   if (pendingRes.error) {
     return {
@@ -847,7 +847,6 @@ export async function handleWhatsappProcessRequest(params: {
   ].join('\n\n');
 
   const nowISO = new Date().toISOString();
-  const generationConfig = getGenerationConfigForModel(model);
 
   const remainingBatchMs = Math.max(
     MIN_RETRY_BUDGET_MS + 1_000,
@@ -855,36 +854,43 @@ export async function handleWhatsappProcessRequest(params: {
   );
 
   try {
-    const { result: interaction, ai: winningAi, slotIndex: winningSlotIndex } =
-      await executeWithGeminiKeyFailover({
-        keys: apiKeys,
-        dbActiveIndex: keyState.activeIndex,
-        dbCooldowns: keyState.cooldowns,
-        onWorkingIndexChange: (newIdx, cooldowns) =>
-          persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
-        onCooldownChange: (cooldowns, curIdx) =>
-          persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
-        totalTimeoutMs: remainingBatchMs,
-        perAttemptTimeoutMs: DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS,
-        maxAttempts: apiKeys.length,
-        label: 'whatsapp-batch',
-        run: (ai, signal, meta) =>
-          ai.interactions.create(
-            {
-              model,
-              input: promptInput,
-              system_instruction: WA_BATCH_SYSTEM_INSTRUCTION,
-              ...(generationConfig ? { generation_config: generationConfig } : {}),
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: WA_BATCH_RESPONSE_SCHEMA as unknown as Record<string, unknown>,
-              },
-              store: false,
+    const {
+      result: interaction,
+      ai: winningAi,
+      slotIndex: winningSlotIndex,
+      modelUsed,
+      primaryModel,
+      fallbackUsed,
+    } = await executeWithModelFallback({
+      primaryModel: model,
+      keys: apiKeys,
+      dbActiveIndex: keyState.activeIndex,
+      dbCooldowns: keyState.cooldowns,
+      onWorkingIndexChange: (newIdx, cooldowns) =>
+        persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
+      onCooldownChange: (cooldowns, curIdx) =>
+        persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+      totalTimeoutMs: remainingBatchMs,
+      label: 'whatsapp-batch',
+      run: (ai, signal, meta) => {
+        const generationConfig = getGenerationConfigForModel(meta.model);
+        return ai.interactions.create(
+          {
+            model: meta.model,
+            input: promptInput,
+            system_instruction: WA_BATCH_SYSTEM_INSTRUCTION,
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: WA_BATCH_RESPONSE_SCHEMA as unknown as Record<string, unknown>,
             },
-            buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
-          ),
-      });
+            store: false,
+          },
+          buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
+        );
+      },
+    });
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -1121,7 +1127,10 @@ export async function handleWhatsappProcessRequest(params: {
         contextMessagesRead: contextHistoryPayload.length,
         dailyContextUpdated: Boolean(dailyContext),
         dailyContext,
-        model,
+        model: modelUsed,
+        modelUsed,
+        primaryModel,
+        fallbackUsed,
         intervalMinutes,
         nextEligibleAt: new Date(Date.now() + intervalMinutes * 60_000).toISOString(),
       },
@@ -1161,7 +1170,7 @@ export async function handleWhatsappProcessRequest(params: {
         error: isPoolError
           ? `${err.message} Pending messages remain queued.`
           : isTimeout
-            ? 'Batch timed out after 45s; pending messages remain queued and will retry in a smaller chunk.'
+            ? 'Batch timed out after 50s; pending messages remain queued and will retry in a smaller chunk.'
             : 'Batch processing failed; pending messages remain queued for the next interval.',
         ...(isPoolError ? { slotErrors: err.slotErrors } : {}),
         processed: 0,

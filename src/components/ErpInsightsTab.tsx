@@ -34,7 +34,7 @@ interface ErpInsightsTabProps {
   useSupabase: boolean;
 }
 
-const CLIENT_SYNC_TIMEOUT_MS = 55_000;
+const CLIENT_SYNC_TIMEOUT_MS = 58_000;
 const CLIENT_LOAD_TIMEOUT_MS = 12_000;
 
 function formatRelativeTime(iso: string): string {

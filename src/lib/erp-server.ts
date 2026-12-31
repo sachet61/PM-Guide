@@ -8,11 +8,10 @@ import {
   type AiHandlerResult,
 } from './ai-server.ts';
 import {
-  DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
   GeminiKeyPoolExhaustedError,
   MIN_RETRY_BUDGET_MS,
   buildGeminiInteractionRequestOptions,
-  executeWithGeminiKeyFailover,
+  executeWithModelFallback,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
 } from './gemini-keys.ts';
@@ -33,7 +32,7 @@ import {
   resolveCostEfficientModel,
 } from './whatsapp-batch.ts';
 
-export const ERP_SYNC_TOTAL_TIMEOUT_MS = 50_000;
+export const ERP_SYNC_TOTAL_TIMEOUT_MS = 52_000;
 const ERP_DB_QUERY_TIMEOUT_MS = 4_000;
 
 export type ErpActionPriority = 'Critical' | 'High' | 'Medium' | 'Low';
@@ -398,6 +397,9 @@ export async function handleErpSyncRequest(params: {
   let summaryMarkdown = fallback.summary_markdown;
   let actionItems: ErpActionItem[] = fallback.action_items;
   let aiWarning: string | undefined;
+  let modelUsed: string | undefined;
+  let primaryModel: string | undefined;
+  let fallbackUsed = false;
 
   const apiKeys = parseGeminiApiKeys();
   const remainingForAi = syncDeadline - Date.now();
@@ -419,13 +421,19 @@ export async function handleErpSyncRequest(params: {
         getWorkingAiKeyStateFromDb(sb, apiKeys.length),
       ]);
       const model = resolveCostEfficientModel(appSettings.model || process.env.AI_MODEL);
-      const generationConfig = getGenerationConfigForModel(model);
+      primaryModel = model;
       const promptInput = [
         `SNAPSHOT_DATE: ${digest.snapshotDate}`,
         `COMPACT_ERP_DIGEST_JSON:\n${JSON.stringify(digest)}`,
       ].join('\n\n');
 
-      const { result: interaction } = await executeWithGeminiKeyFailover({
+      const {
+        result: interaction,
+        modelUsed: resolvedModelUsed,
+        primaryModel: resolvedPrimary,
+        fallbackUsed: didFallback,
+      } = await executeWithModelFallback({
+        primaryModel: model,
         keys: apiKeys,
         dbActiveIndex: keyState.activeIndex,
         dbCooldowns: keyState.cooldowns,
@@ -434,13 +442,12 @@ export async function handleErpSyncRequest(params: {
         onCooldownChange: (cooldowns, curIdx) =>
           persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
         totalTimeoutMs: Math.max(MIN_RETRY_BUDGET_MS + 1_000, syncDeadline - Date.now() - 2_000),
-        perAttemptTimeoutMs: DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
-        maxAttempts: apiKeys.length,
         label: 'erp-sync',
-        run: (ai, signal, meta) =>
-          ai.interactions.create(
+        run: (ai, signal, meta) => {
+          const generationConfig = getGenerationConfigForModel(meta.model);
+          return ai.interactions.create(
             {
-              model,
+              model: meta.model,
               input: promptInput,
               system_instruction: ERP_SYSTEM_INSTRUCTION,
               ...(generationConfig ? { generation_config: generationConfig } : {}),
@@ -452,8 +459,12 @@ export async function handleErpSyncRequest(params: {
               store: false,
             },
             buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
-          ),
+          );
+        },
       });
+      modelUsed = resolvedModelUsed;
+      primaryModel = resolvedPrimary;
+      fallbackUsed = didFallback;
 
       const rawText = interaction.output_text?.trim();
       if (rawText) {
@@ -525,6 +536,7 @@ export async function handleErpSyncRequest(params: {
       body: {
         schemaReady: true,
         snapshot: insertRes.data,
+        ...(modelUsed ? { modelUsed, primaryModel, fallbackUsed } : {}),
         ...(aiWarning ? { aiWarning } : {}),
         ...(digest.warnings.length > 0 ? { erpWarnings: digest.warnings } : {}),
       },

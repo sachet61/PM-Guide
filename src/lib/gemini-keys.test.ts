@@ -7,6 +7,7 @@ import {
   buildGeminiInteractionRequestOptions,
   createGeminiClient,
   executeWithGeminiKeyFailover,
+  executeWithModelFallback,
   getGeminiKeyRuntimeSnapshot,
   getOrderedKeySlotIndices,
   getRotatedGeminiKeys,
@@ -25,6 +26,7 @@ import {
   getWorkingAiKeyStateFromDb,
   setWorkingAiKeyIndexInDb,
 } from './gemini-keys-db.ts';
+import { getGenerationConfigForModel } from './whatsapp-batch.ts';
 
 test('parseGeminiApiKeys merges GEMINI_API_KEY + JSON array GEMINI_API_KEYS, strips quotes, ignores placeholders, and dedupes', () => {
   assert.deepEqual(parseGeminiApiKeys('AIzaSingleKey123456', ''), [
@@ -421,3 +423,162 @@ test('executeWithGeminiKeyFailover reports X of Y tried when deadline stops earl
   resetGeminiKeyStateForTests(0);
 });
 
+test('getGenerationConfigForModel uses minimal for helium/lite, low for hydrogen, and omits for latest aliases', () => {
+  assert.deepEqual(getGenerationConfigForModel('gemini-3.5-flash-lite'), {
+    thinking_level: 'minimal',
+  });
+  assert.deepEqual(getGenerationConfigForModel('gemini-helium'), {
+    thinking_level: 'minimal',
+  });
+  assert.deepEqual(getGenerationConfigForModel('gemini-4-hydrogen'), {
+    thinking_level: 'low',
+  });
+  assert.equal(getGenerationConfigForModel('gemini-flash-lite-latest'), undefined);
+  assert.equal(getGenerationConfigForModel('gemini-flash-latest'), undefined);
+});
+
+test('executeWithModelFallback tries 2 primary slots with 20s cap, skips cooldown on 503/timeout, cools slot on 429, and falls back to gemini-3.5-flash-lite with reserved budget', async () => {
+  resetGeminiKeyStateForTests(0);
+  const calls: Array<{ model: string; slotIndex: number; attemptTimeoutMs: number; isFallback: boolean }> = [];
+  const pool = ['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6'];
+
+  const res = await executeWithModelFallback({
+    primaryModel: 'gemini-4-hydrogen',
+    keys: pool,
+    dbActiveIndex: 0,
+    totalTimeoutMs: 52_000,
+    label: 'chat',
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (_ai, _signal, meta) => {
+      calls.push({
+        model: meta.model,
+        slotIndex: meta.slotIndex,
+        attemptTimeoutMs: meta.attemptTimeoutMs,
+        isFallback: meta.isFallback,
+      });
+      if (!meta.isFallback) {
+        if (meta.slotIndex === 0) {
+          throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+        }
+        throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+      }
+      // On fallback, slot 0 MUST still be tried immediately (503 did NOT cool it down),
+      // while slot 1 MUST be skipped because 429 DID cool it down.
+      return `answered-by-${meta.model}-slot-${meta.slotIndex}`;
+    },
+  });
+
+  assert.equal(res.result, 'answered-by-gemini-3.5-flash-lite-slot-0');
+  assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(res.primaryModel, 'gemini-4-hydrogen');
+  assert.equal(res.fallbackUsed, true);
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].model, 'gemini-4-hydrogen');
+  assert.equal(calls[0].slotIndex, 0);
+  assert.equal(calls[0].attemptTimeoutMs, 20_000);
+  assert.equal(calls[1].model, 'gemini-4-hydrogen');
+  assert.equal(calls[1].slotIndex, 1);
+  assert.equal(calls[1].attemptTimeoutMs, 20_000);
+  assert.equal(calls[2].model, 'gemini-3.5-flash-lite');
+  assert.equal(calls[2].slotIndex, 0);
+  assert.equal(calls[2].isFallback, true);
+
+  // Only slot 1 (429) should be cooling; slot 0 (503) must remain healthy
+  const runtime = getGeminiKeyRuntimeSnapshot(pool.length);
+  assert.equal(runtime.activeCooldowns['0'], undefined);
+  assert.ok(typeof runtime.activeCooldowns['1'] === 'string' || typeof runtime.activeCooldowns['1'] === 'number');
+  assert.ok(runtime.recentEvents.some((e) => /Fallback gemini-4-hydrogen -> gemini-3\.5-flash-lite/.test(e.reason)));
+  assert.ok(runtime.recentEvents.some((e) => e.model === 'gemini-4-hydrogen'));
+  assert.ok(runtime.recentEvents.some((e) => e.model === 'gemini-3.5-flash-lite'));
+
+  resetGeminiKeyStateForTests(0);
+});
+
+test('executeWithModelFallback guarantees reserve time for fallback after two slow primary attempts and skips fallback when already on lite', async () => {
+  resetGeminiKeyStateForTests(0);
+  const calls: Array<{ model: string; isFallback: boolean; attemptTimeoutMs: number }> = [];
+
+  // 4500ms total - 2500ms fallback reserve = 2000ms primary budget cap
+  const res = await executeWithModelFallback({
+    primaryModel: 'gemini-helium',
+    keys: ['k0', 'k1', 'k2'],
+    dbActiveIndex: 0,
+    totalTimeoutMs: 4_500,
+    primaryPerAttemptTimeoutMs: 20_000,
+    fallbackReserveMs: 2_500,
+    label: 'erp-sync',
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (_ai, _signal, meta) => {
+      calls.push({
+        model: meta.model,
+        isFallback: meta.isFallback,
+        attemptTimeoutMs: meta.attemptTimeoutMs,
+      });
+      if (!meta.isFallback) {
+        const abortErr = new Error('timed out');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      return 'fallback-ok';
+    },
+  });
+
+  assert.equal(res.result, 'fallback-ok');
+  assert.equal(res.fallbackUsed, true);
+  assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
+  // Primary budget was capped to 4500 - 2500 = 2000ms
+  assert.ok(calls.filter((c) => !c.isFallback).every((c) => c.attemptTimeoutMs <= 2_000));
+  assert.ok(calls.some((c) => c.isFallback && c.attemptTimeoutMs >= 2_000));
+
+  // When primaryModel is already gemini-3.5-flash-lite, no fallback transition runs
+  const liteCalls: boolean[] = [];
+  const liteRes = await executeWithModelFallback({
+    primaryModel: 'gemini-3.5-flash-lite',
+    keys: ['k0', 'k1'],
+    totalTimeoutMs: 10_000,
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (_ai, _signal, meta) => {
+      liteCalls.push(meta.isFallback);
+      return 'lite-ok';
+    },
+  });
+  assert.equal(liteRes.result, 'lite-ok');
+  assert.equal(liteRes.fallbackUsed, false);
+  assert.equal(liteRes.modelUsed, 'gemini-3.5-flash-lite');
+  assert.deepEqual(liteCalls, [false]);
+
+  // 404 on primary model falls back; non-key 400 INVALID_ARGUMENT rethrows immediately
+  const res404 = await executeWithModelFallback({
+    primaryModel: 'gemini-4-hydrogen',
+    keys: ['k0', 'k1'],
+    totalTimeoutMs: 10_000,
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (_ai, _signal, meta) => {
+      if (!meta.isFallback) {
+        throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+      }
+      return 'recovered-404';
+    },
+  });
+  assert.equal(res404.result, 'recovered-404');
+  assert.equal(res404.fallbackUsed, true);
+
+  let badReqAttempts = 0;
+  await assert.rejects(
+    executeWithModelFallback({
+      primaryModel: 'gemini-4-hydrogen',
+      keys: ['k0', 'k1'],
+      totalTimeoutMs: 10_000,
+      createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+      run: async () => {
+        badReqAttempts++;
+        throw Object.assign(new Error('INVALID_ARGUMENT bad schema'), { status: 400 });
+      },
+    }),
+    /INVALID_ARGUMENT/
+  );
+  assert.equal(badReqAttempts, 1);
+
+  resetGeminiKeyStateForTests(0);
+});

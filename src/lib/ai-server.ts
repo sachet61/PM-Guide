@@ -11,11 +11,10 @@ import {
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
 import {
-  DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
   GeminiKeyPoolExhaustedError,
   MIN_RETRY_BUDGET_MS,
   buildGeminiInteractionRequestOptions,
-  executeWithGeminiKeyFailover,
+  executeWithModelFallback,
   parseGeminiApiKeys,
   redactPotentialApiKeys,
 } from './gemini-keys.ts';
@@ -43,7 +42,7 @@ import {
   resolveCostEfficientModel,
 } from './whatsapp-batch.ts';
 
-export const AI_SERVER_TIMEOUT_MS = 48_000;
+export const AI_SERVER_TIMEOUT_MS = 52_000;
 export const AI_AUTH_TIMEOUT_MS = 5_000;
 export const AI_RATE_LIMIT_WINDOW_MS = 60_000;
 export const AI_RATE_LIMIT_MAX_REQUESTS = 12;
@@ -596,7 +595,7 @@ export async function handleAiChatRequest(params: {
     3
   );
 
-  // Start overall 48s request deadline before DB/RAG lookups so we always finish cleanly before Vercel's 60s cap.
+  // Start overall 52s request deadline before DB/RAG lookups so we always finish cleanly before Vercel's 60s cap.
   const requestDeadline = Date.now() + AI_SERVER_TIMEOUT_MS;
   const sbChat = createServiceSupabaseClient();
   const keyState = await getWorkingAiKeyStateFromDb(sbChat, apiKeys.length);
@@ -632,14 +631,19 @@ export async function handleAiChatRequest(params: {
   ].join('\n\n');
 
   const model = resolveCostEfficientModel(settings?.model || process.env.AI_MODEL);
-  const generationConfig = getGenerationConfigForModel(model);
   const remainingBudgetMs = Math.max(
     MIN_RETRY_BUDGET_MS + 1_000,
     requestDeadline - Date.now()
   );
 
   try {
-    const { result: interaction } = await executeWithGeminiKeyFailover({
+    const {
+      result: interaction,
+      modelUsed,
+      primaryModel,
+      fallbackUsed,
+    } = await executeWithModelFallback({
+      primaryModel: model,
       keys: apiKeys,
       dbActiveIndex: keyState.activeIndex,
       dbCooldowns: keyState.cooldowns,
@@ -648,13 +652,12 @@ export async function handleAiChatRequest(params: {
       onCooldownChange: (cooldowns, curIdx) =>
         persistWorkingAiKeyIndexNonBlocking(sbChat, curIdx, apiKeys.length, cooldowns),
       totalTimeoutMs: remainingBudgetMs,
-      perAttemptTimeoutMs: DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
-      maxAttempts: apiKeys.length,
       label: 'chat',
-      run: (ai, signal, meta) =>
-        ai.interactions.create(
+      run: (ai, signal, meta) => {
+        const generationConfig = getGenerationConfigForModel(meta.model);
+        return ai.interactions.create(
           {
-            model,
+            model: meta.model,
             input: promptInput,
             system_instruction: SYSTEM_INSTRUCTION,
             ...(generationConfig ? { generation_config: generationConfig } : {}),
@@ -666,7 +669,8 @@ export async function handleAiChatRequest(params: {
             store: false,
           },
           buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
-        ),
+        );
+      },
     });
 
     const rawText = interaction.output_text?.trim();
@@ -699,7 +703,7 @@ export async function handleAiChatRequest(params: {
     return {
       status: 200,
       headers: baseHeaders,
-      body: { reply, actions },
+      body: { reply, actions, modelUsed, primaryModel, fallbackUsed },
     };
   } catch (err) {
     const mapped = getUpstreamErrorResponse(err);
