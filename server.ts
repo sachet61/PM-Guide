@@ -17,6 +17,10 @@ import {
   handleWhatsappProcessRequest,
 } from './src/lib/whatsapp-server.ts';
 import { handleRagSyncRequest } from './src/lib/rag-server.ts';
+import {
+  handleErpLatestRequest,
+  handleErpSyncRequest,
+} from './src/lib/erp-server.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -129,6 +133,36 @@ async function startServer() {
   };
   app.get('/api/ai/rag-sync', ragSyncHandler);
   app.post('/api/ai/rag-sync', ragSyncHandler);
+
+  const erpSyncHandler = async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleErpSyncRequest({
+      headers: req.headers,
+      clientIp,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  };
+  app.get('/api/erp/sync', erpSyncHandler);
+  app.post('/api/erp/sync', erpSyncHandler);
+
+  app.get('/api/erp/latest', async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleErpLatestRequest({
+      headers: req.headers,
+      clientIp,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
 
   if (!isProduction) {
     // Dynamically import Vite only in local development; production uses static dist/ or Vercel CDN + /api/* functions

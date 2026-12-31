@@ -1,0 +1,39 @@
+import { extractClientIp } from '../../src/lib/ai-server.ts';
+import { handleErpLatestRequest } from '../../src/lib/erp-server.ts';
+
+interface VercelLikeRequest {
+  method?: string;
+  headers: Record<string, string | string[] | undefined>;
+  socket?: { remoteAddress?: string };
+}
+
+interface VercelLikeResponse {
+  status: (code: number) => VercelLikeResponse;
+  setHeader: (name: string, value: string) => void;
+  json: (payload: Record<string, unknown>) => void;
+}
+
+export default async function handler(
+  req: VercelLikeRequest,
+  res: VercelLikeResponse
+) {
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
+    res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+
+  const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+  const result = await handleErpLatestRequest({
+    headers: req.headers,
+    clientIp,
+  });
+
+  if (result.headers) {
+    for (const [k, v] of Object.entries(result.headers)) {
+      res.setHeader(k, v);
+    }
+  }
+  res.status(result.status).json(result.body);
+}

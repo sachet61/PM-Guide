@@ -1,5 +1,6 @@
 import {
   AlertOctagon,
+  BarChart3,
   BookOpen,
   Building2,
   ClipboardCheck,
@@ -14,6 +15,7 @@ import { AiHelperDrawer } from './components/AiHelperDrawer';
 import { AuthGate } from './components/AuthGate';
 import { BlockerModal } from './components/BlockerModal';
 import { BlockersTab } from './components/BlockersTab';
+import { ErpInsightsTab } from './components/ErpInsightsTab';
 import { HistoryTab } from './components/HistoryTab';
 import { JcgSpecsDrawer } from './components/JcgSpecsDrawer';
 import { OfflineBanner } from './components/OfflineBanner';
@@ -72,6 +74,7 @@ const NAV_ITEMS: { id: AppTab; label: string; shortLabel: string; icon: typeof L
   { id: 'sites', label: 'Sites (15)', shortLabel: 'Sites', icon: Building2 },
   { id: 'sop', label: 'SOP & Timers', shortLabel: 'SOP', icon: ClipboardCheck },
   { id: 'blockers', label: 'Blockers', shortLabel: 'Blockers', icon: AlertOctagon },
+  { id: 'erp', label: 'ERP Insights', shortLabel: 'ERP', icon: BarChart3 },
   { id: 'history', label: 'History & Search', shortLabel: 'History', icon: History },
 ];
 
@@ -1103,6 +1106,8 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'erp' && <ErpInsightsTab useSupabase={useSupabase} />}
+
               {activeTab === 'history' && (
                 <HistoryTab
                   sites={workspace.sites}
@@ -1124,7 +1129,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
       >
-        <div className="grid grid-cols-5 h-16">
+        <div className="grid grid-cols-6 h-16">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

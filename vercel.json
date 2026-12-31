@@ -18,6 +18,15 @@
     },
     "api/ai/whatsapp-ingest.ts": {
       "maxDuration": 30
+    },
+    "api/erp/sync.ts": {
+      "maxDuration": 60
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/erp/sync",
+      "schedule": "30 2 * * *"
+    }
+  ]
 }
