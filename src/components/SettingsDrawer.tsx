@@ -21,6 +21,7 @@ import {
   WA_CONTACT_ROLES,
   type WhatsappContactRole,
 } from '../lib/whatsapp-context';
+import { KeyDiagnosticsPanel } from './KeyDiagnosticsPanel';
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -623,6 +624,8 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
                   </div>
                 </div>
               </section>
+
+              <KeyDiagnosticsPanel />
 
               {statusMessage && (
                 <div className="flex items-start gap-2 rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2.5 text-xs text-emerald-900">

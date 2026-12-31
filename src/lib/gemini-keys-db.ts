@@ -13,6 +13,7 @@ export interface KeyRotationDbState {
 export interface LoadedKeyRotationState {
   activeIndex: number;
   cooldowns: Record<string, number>;
+  lastRotatedAt: string | null;
   source: 'db' | 'fallback';
 }
 
@@ -89,7 +90,7 @@ export async function getWorkingAiKeyStateFromDb(
   timeoutMs = DB_LOOKUP_TIMEOUT_MS
 ): Promise<LoadedKeyRotationState> {
   if (!sb || totalKeys <= 1) {
-    return { activeIndex: 0, cooldowns: {}, source: 'fallback' };
+    return { activeIndex: 0, cooldowns: {}, lastRotatedAt: null, source: 'fallback' };
   }
 
   try {
@@ -130,11 +131,11 @@ export async function getWorkingAiKeyStateFromDb(
           (error as { message?: string }).message || String(error)
         );
       }
-      return { activeIndex: 0, cooldowns: {}, source: 'fallback' };
+      return { activeIndex: 0, cooldowns: {}, lastRotatedAt: null, source: 'fallback' };
     }
 
     if (!data || !data.setting_value) {
-      return { activeIndex: 0, cooldowns: {}, source: 'fallback' };
+      return { activeIndex: 0, cooldowns: {}, lastRotatedAt: null, source: 'fallback' };
     }
 
     const parsed =
@@ -146,14 +147,16 @@ export async function getWorkingAiKeyStateFromDb(
     const activeIndex =
       Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < totalKeys ? rawIdx : 0;
     const cooldowns = sanitizeCooldowns(parsed?.cooldowns, totalKeys);
+    const lastRotatedAt =
+      typeof parsed?.lastRotatedAt === 'string' ? parsed.lastRotatedAt : null;
 
-    return { activeIndex, cooldowns, source: 'db' };
+    return { activeIndex, cooldowns, lastRotatedAt, source: 'db' };
   } catch (err) {
     console.warn(
       '[gemini-keys-db] Read aborted/failed; falling back to slot 0:',
       err instanceof Error ? err.message : String(err)
     );
-    return { activeIndex: 0, cooldowns: {}, source: 'fallback' };
+    return { activeIndex: 0, cooldowns: {}, lastRotatedAt: null, source: 'fallback' };
   }
 }
 

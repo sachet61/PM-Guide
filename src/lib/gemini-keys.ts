@@ -27,10 +27,48 @@ export const DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS = 2_500;
 export const MIN_RETRY_BUDGET_MS = 2_000;
 const MAX_KEY_SLOTS_TRACKED = 128;
 
+const MAX_RECENT_KEY_EVENTS = 30;
+
+export interface GeminiKeyEvent {
+  at: string;
+  label: string;
+  slotIndex: number;
+  outcome: 'ok' | 'promoted' | 'error';
+  status: number | null;
+  reason: string;
+  durationMs?: number;
+}
+
 let rotationCursor = Math.floor(Math.random() * 10_000);
 let lastWorkingSlotIndex: number | null = null;
 const keyCooldownUntil = new Map<string, number>();
 const slotCooldownUntil = new Map<number, number>();
+const recentKeyEvents: GeminiKeyEvent[] = [];
+
+export function recordGeminiKeyEvent(event: GeminiKeyEvent) {
+  recentKeyEvents.unshift({
+    ...event,
+    reason: redactPotentialApiKeys(event.reason).slice(0, 140),
+  });
+  if (recentKeyEvents.length > MAX_RECENT_KEY_EVENTS) {
+    recentKeyEvents.length = MAX_RECENT_KEY_EVENTS;
+  }
+}
+
+export function getGeminiKeyRuntimeSnapshot(totalKeys: number, now = Date.now()) {
+  pruneCooldownMap(now);
+  const activeCooldowns: Record<string, number> = {};
+  for (const [idx, until] of slotCooldownUntil) {
+    if (idx >= 0 && idx < totalKeys && until > now) {
+      activeCooldowns[String(idx)] = until;
+    }
+  }
+  return {
+    lastWorkingSlotIndex,
+    activeCooldowns,
+    recentEvents: recentKeyEvents.slice(0, MAX_RECENT_KEY_EVENTS),
+  };
+}
 
 export interface GeminiSlotFailure {
   slotIndex: number;
@@ -681,6 +719,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     console.info(
       `[gemini-keys][${label}] Attempting slot ${slotIndex} (${i + 1}/${attempts}, timeout ${attemptTimeoutMs}ms)`
     );
+    const attemptStart = Date.now();
 
     try {
       const result = await runWithAbortTimeout(
@@ -694,6 +733,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
           }),
         attemptTimeoutMs
       );
+      const durationMs = Date.now() - attemptStart;
 
       const previousIndex = lastWorkingSlotIndex;
       lastWorkingSlotIndex = slotIndex;
@@ -702,6 +742,15 @@ export async function executeWithGeminiKeyFailover<T>(params: {
         console.info(
           `[gemini-keys][${label}] Promoted working slot ${startIndex} -> ${slotIndex}`
         );
+        recordGeminiKeyEvent({
+          at: new Date().toISOString(),
+          label,
+          slotIndex,
+          outcome: 'promoted',
+          status: 200,
+          reason: `Promoted from slot ${startIndex} -> ${slotIndex}`,
+          durationMs,
+        });
         if (onWorkingIndexChange) {
           const snapshotCooldowns = exportGeminiSlotCooldowns();
           invokeNonBlocking(
@@ -709,10 +758,21 @@ export async function executeWithGeminiKeyFailover<T>(params: {
             'persist working key index'
           );
         }
-      } else if (previousIndex !== slotIndex && previousIndex !== null) {
-        console.info(
-          `[gemini-keys][${label}] Active working slot confirmed at ${slotIndex}`
-        );
+      } else {
+        if (previousIndex !== slotIndex && previousIndex !== null) {
+          console.info(
+            `[gemini-keys][${label}] Active working slot confirmed at ${slotIndex}`
+          );
+        }
+        recordGeminiKeyEvent({
+          at: new Date().toISOString(),
+          label,
+          slotIndex,
+          outcome: 'ok',
+          status: 200,
+          reason: 'OK',
+          durationMs,
+        });
       }
 
       return {
@@ -723,11 +783,21 @@ export async function executeWithGeminiKeyFailover<T>(params: {
         attemptsUsed: i + 1,
       };
     } catch (err) {
+      const durationMs = Date.now() - attemptStart;
       const retryable = isRetryableGeminiError(err);
       const status = extractErrorStatus(err);
       const reason = summarizeGeminiSlotError(err, attemptTimeoutMs);
 
       slotErrors.push({ slotIndex, reason, status, retryable });
+      recordGeminiKeyEvent({
+        at: new Date().toISOString(),
+        label,
+        slotIndex,
+        outcome: 'error',
+        status,
+        reason,
+        durationMs,
+      });
 
       if (retryable) {
         if (trackCooldowns) {
@@ -768,6 +838,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
 export function resetGeminiKeyStateForTests(seedCursor = 0) {
   keyCooldownUntil.clear();
   slotCooldownUntil.clear();
+  recentKeyEvents.length = 0;
   lastWorkingSlotIndex = null;
   rotationCursor = seedCursor;
 }

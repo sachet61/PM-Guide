@@ -7,6 +7,7 @@ import {
   buildGeminiInteractionRequestOptions,
   createGeminiClient,
   executeWithGeminiKeyFailover,
+  getGeminiKeyRuntimeSnapshot,
   getOrderedKeySlotIndices,
   getRotatedGeminiKeys,
   isRetryableGeminiError,
@@ -393,6 +394,12 @@ test('executeWithGeminiKeyFailover reports X of Y tried when deadline stops earl
   assert.equal(seenTimeouts.length, 2);
   assert.ok(seenTimeouts[0] === 1_000);
   assert.equal(getOrderedKeySlotIndices(sevenKeys, 0).cooledCount, 0);
+
+  const snapshot = getGeminiKeyRuntimeSnapshot(sevenKeys.length);
+  assert.equal(snapshot.recentEvents.length, 2);
+  assert.equal(snapshot.recentEvents[0].outcome, 'error');
+  assert.equal(snapshot.recentEvents[1].slotIndex, 0);
+  assert.match(snapshot.recentEvents[1].reason, /429 quota/);
   resetGeminiKeyStateForTests(0);
 });
 

@@ -21,6 +21,7 @@ import {
   handleErpLatestRequest,
   handleErpSyncRequest,
 } from './src/lib/erp-server.ts';
+import { handleAiKeyDiagnosticsRequest } from './src/lib/ai-key-diagnostics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -163,6 +164,23 @@ async function startServer() {
     }
     res.status(result.status).json(result.body);
   });
+
+  const keyDiagHandler = async (req: Request, res: Response) => {
+    const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const result = await handleAiKeyDiagnosticsRequest({
+      method: req.method,
+      headers: req.headers,
+      clientIp,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  };
+  app.get('/api/ai/key-diagnostics', keyDiagHandler);
+  app.post('/api/ai/key-diagnostics', keyDiagHandler);
 
   if (!isProduction) {
     // Dynamically import Vite only in local development; production uses static dist/ or Vercel CDN + /api/* functions

@@ -21,6 +21,9 @@
     },
     "api/erp/sync.ts": {
       "maxDuration": 60
+    },
+    "api/ai/key-diagnostics.ts": {
+      "maxDuration": 60
     }
   },
   "crons": [
