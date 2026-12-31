@@ -24,6 +24,7 @@ export interface ErpMetrics {
   pendingLeaveCount: number;
   pendingVerificationsCount: number;
   unreadNotificationsCount: number;
+  missingReportsCount?: number;
 }
 
 export interface ErpDigestProject {
@@ -48,6 +49,114 @@ export interface ErpDigestReport {
   requirementCount: number;
   manpowerNote: string;
   reviewNote: string;
+  workItems?: string[];
+  receivedSummary?: string;
+  consumedSummary?: string;
+  requirementItems?: string[];
+}
+
+export interface ErpDigestMissingReport {
+  project: string;
+  code: string;
+  engineer: string;
+  lastReportDate: string | null;
+  daysSinceLastReport: number | null;
+}
+
+export interface ErpDigestReportTrendDay {
+  date: string;
+  status: string;
+  workSummary: string;
+  problems: string;
+  manpowerNote: string;
+  requirements: string[];
+}
+
+export interface ErpDigestProjectTrend {
+  project: string;
+  engineer: string;
+  reportCount7d: number;
+  problemDays7d: number;
+  days: ErpDigestReportTrendDay[];
+}
+
+export type ErpRedFlagSeverity = 'Critical' | 'High' | 'Medium' | 'Low';
+export type ErpRedFlagCategory =
+  | 'Missing Report'
+  | 'Material Risk'
+  | 'Quality / Curing'
+  | 'Slow Progress / Manpower'
+  | 'WhatsApp–ERP Mismatch';
+export type ErpSuggestedActionType = 'blocker' | 'timer' | 'note' | 'none';
+
+export interface ErpRedFlag {
+  id: string;
+  severity: ErpRedFlagSeverity;
+  category: ErpRedFlagCategory;
+  project: string;
+  siteId: string;
+  engineer: string;
+  title: string;
+  evidence: string;
+  assumption: string;
+  suggestedActionType: ErpSuggestedActionType;
+  suggestedTitle: string;
+  blockerCategory?: 'Drawing' | 'Material' | 'Machine' | 'Safety' | 'Client' | 'Neighbor' | 'General';
+  suggestedElementType?: 'Slab' | 'Staircase' | 'Column/Beam' | 'Wall/Plaster' | 'Beam-Wall Joint';
+  suggestedElementLabel?: string;
+  suggestedCastDate?: string;
+}
+
+export interface ErpEngineerDirective {
+  engineer: string;
+  sites: string[];
+  missingReports: string[];
+  priorities: string[];
+  watchOuts: string[];
+  whatsappMessage: string;
+}
+
+export interface ErpSimonBrief {
+  headline: string;
+  bullets: string[];
+  approvalsNeeded: string[];
+  escalations: string[];
+  copyText: string;
+}
+
+export interface ErpProcurementItem {
+  item: string;
+  project: string;
+  reason: string;
+  urgency: 'Critical' | 'High' | 'Medium';
+}
+
+export interface ErpProcurementList {
+  urgentItems: ErpProcurementItem[];
+  waitingTransfersNote: string;
+  copyText: string;
+}
+
+export interface ErpCrossCheckFinding {
+  type: 'Mismatch' | 'Confirmed' | 'Gap';
+  project: string;
+  detail: string;
+}
+
+export interface ErpPmCrossCheckSummary {
+  sitesCount: number;
+  openBlockersCount: number;
+  activeTimersCount: number;
+  whatsappMessagesCount: number;
+  warning?: string;
+}
+
+export interface ErpPmBriefing {
+  redFlags: ErpRedFlag[];
+  engineerDirectives: ErpEngineerDirective[];
+  simonBrief: ErpSimonBrief;
+  procurementList: ErpProcurementList;
+  crossCheckFindings: ErpCrossCheckFinding[];
 }
 
 export interface ErpDigestRecord {
@@ -134,6 +243,10 @@ export interface ErpCompactDigest {
   metrics: ErpMetrics;
   activeProjects: ErpDigestProject[];
   reports: ErpDigestReport[];
+  missingTodayReports?: ErpDigestMissingReport[];
+  sevenDayTrends?: ErpDigestProjectTrend[];
+  pmCrossCheck?: ErpPmCrossCheckSummary;
+  pmBriefing?: ErpPmBriefing;
   awaitingPmRecords: ErpDigestRecord[];
   lowStockMaterials: ErpDigestLowStockItem[];
   transfersWaiting: number;
@@ -386,6 +499,74 @@ function summarizeRecordLines(lines: unknown): { count: number; summary: string 
   return { count: arr.length, summary: `${preview}${suffix}`.slice(0, 180) };
 }
 
+function formatSingleReportRow(entry: unknown, maxLen = 72): string {
+  if (typeof entry === 'string') return entry.trim().slice(0, maxLen);
+  if (!entry || typeof entry !== 'object') return '';
+  const obj = asRecord(entry);
+  const label = asStr(
+    obj.item ||
+      obj.material ||
+      obj.work ||
+      obj.task ||
+      obj.activity ||
+      obj.description ||
+      obj.name ||
+      obj.title ||
+      obj.particulars ||
+      obj.note,
+    48
+  );
+  const qty = asStr(obj.qty ?? obj.quantity ?? obj.receivedQty ?? obj.consumedQty ?? obj.amount, 16);
+  const unit = asStr(obj.unit || obj.uom, 12);
+  const status = asStr(obj.status || obj.progress || obj.location, 24);
+  const parts: string[] = [];
+  if (label) parts.push(label);
+  if (qty) parts.push(`${qty}${unit ? ` ${unit}` : ''}`);
+  if (status && (!label || !label.toLowerCase().includes(status.toLowerCase()))) {
+    parts.push(`(${status})`);
+  }
+  return parts.join(' ').trim().slice(0, maxLen);
+}
+
+function extractRowLabelList(val: unknown, maxItems = 8, maxItemLen = 72): string[] {
+  if (!val) return [];
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed ? [trimmed.slice(0, maxItemLen)] : [];
+  }
+  if (!Array.isArray(val)) return [];
+  const items: string[] = [];
+  for (const entry of val) {
+    const formatted = formatSingleReportRow(entry, maxItemLen);
+    if (!formatted) continue;
+    items.push(formatted);
+    if (items.length >= maxItems) break;
+  }
+  return items;
+}
+
+function summarizeReportRows(val: unknown, maxItems = 6, maxTotalLen = 220): string {
+  if (!val) return '';
+  if (typeof val === 'string') return val.trim().slice(0, maxTotalLen);
+  const arr = asArray(val);
+  if (arr.length === 0) return '';
+  const items = extractRowLabelList(arr, maxItems, 60);
+  if (items.length === 0) return '';
+  const extra = arr.length > maxItems ? ` (+${arr.length - maxItems} more)` : '';
+  return `${items.join('; ')}${extra}`.slice(0, maxTotalLen);
+}
+
+function diffDaysISO(fromDateISO: string, toDateISO: string): number | null {
+  const fromMs = Date.parse(`${fromDateISO}T00:00:00Z`);
+  const toMs = Date.parse(`${toDateISO}T00:00:00Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return null;
+  return Math.max(0, Math.round((toMs - fromMs) / 86_400_000));
+}
+
+function normalizeProjectKey(val: string): string {
+  return val.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 /**
  * Filters raw Jadan ERP JSON payloads into a compact, high-signal digest
  * suitable for Gemini analysis and `erp_daily_snapshots.raw_digest`.
@@ -397,6 +578,7 @@ export function buildCompactErpDigest(
   const now = options?.now ?? new Date();
   const snapshotDate = getTodayISOInTimeZone(now, options?.timeZone);
   const cutoffMs = now.getTime() - 48 * 60 * 60 * 1000;
+  const cutoff7dMs = now.getTime() - 7 * 24 * 60 * 60 * 1000;
   const warnings = [...(raw.warnings ?? [])];
 
   // 1. Projects
@@ -404,6 +586,7 @@ export function buildCompactErpDigest(
   const workspace = asRecord(state.workspace);
   const rawProjects = asArray(workspace.projects ?? state.projects);
   const projectNameById = new Map<string, string>();
+  const projectEngineerByName = new Map<string, string>();
   const activeProjects: ErpDigestProject[] = [];
 
   for (const p of rawProjects) {
@@ -415,12 +598,16 @@ export function buildCompactErpDigest(
     const status = asStr(obj.status, 40) || 'Active';
     if (isClosedProjectStatus(status)) continue;
 
+    const resolvedName = name || id || 'Unnamed Project';
+    const engineer = asStr(obj.engineer || obj.engineerName, 60);
+    if (engineer) projectEngineerByName.set(normalizeProjectKey(resolvedName), engineer);
+
     activeProjects.push({
       id,
       code: asStr(obj.code, 30),
-      name: name || id || 'Unnamed Project',
+      name: resolvedName,
       location: asStr(obj.location, 80),
-      engineer: asStr(obj.engineer || obj.engineerName, 60),
+      engineer,
       manager: asStr(obj.manager || obj.managerName, 60),
       status,
       targetDate: extractDateISO(obj.targetDate),
@@ -435,10 +622,22 @@ export function buildCompactErpDigest(
     return projectNameById.get(pid) || pid;
   };
 
-  // 2. Daily Reports (last 48h OR containing problems / decisions / requirementRows)
+  // 2. Daily Reports (rich 48h + problems/decisions/req; plus 7-day trend + missing today detection)
   const rawReports = asArray(state.reports);
   let todayReportsCount = 0;
   const candidateReports: Array<{ sortKey: string; report: ErpDigestReport }> = [];
+  const todayReportedKeys = new Set<string>();
+  const lastReportDateByKey = new Map<string, string>();
+  const trendBuckets = new Map<string, { project: string; engineer: string; days: ErpDigestReportTrendDay[] }>();
+
+  const recordProjectDate = (key: string, dateStr: string) => {
+    if (!key || !dateStr) return;
+    const norm = normalizeProjectKey(key);
+    const prev = lastReportDateByKey.get(norm);
+    if (!prev || dateStr > prev) {
+      lastReportDateByKey.set(norm, dateStr);
+    }
+  };
 
   for (const r of rawReports) {
     const obj = asRecord(r);
@@ -448,15 +647,61 @@ export function buildCompactErpDigest(
       extractDateISO(obj.approvedAtPrecise) ||
       extractDateISO(obj.createdAt);
 
-    if (dateStr === snapshotDate) {
-      todayReportsCount++;
+    const rawProjectId = asStr(obj.projectId, 64);
+    const projectName = resolveProjectName(obj.projectId, obj.project || obj.projectName);
+    const projectNorm = normalizeProjectKey(projectName);
+
+    if (dateStr) {
+      if (rawProjectId) recordProjectDate(rawProjectId, dateStr);
+      if (projectName) recordProjectDate(projectName, dateStr);
+      if (dateStr === snapshotDate) {
+        todayReportsCount++;
+        if (rawProjectId) todayReportedKeys.add(normalizeProjectKey(rawProjectId));
+        if (projectName) todayReportedKeys.add(projectNorm);
+      }
     }
+
+    const workItems = extractRowLabelList(obj.workItems ?? obj.works ?? obj.workDone, 8, 80);
+    const receivedSummary = summarizeReportRows(obj.receivedRows ?? obj.materialsReceived, 6, 200);
+    const consumedSummary = summarizeReportRows(obj.consumedRows ?? obj.materialsConsumed, 6, 200);
+    const requirementItems = extractRowLabelList(obj.requirementRows, 8, 72);
+    const reqCount = asArray(obj.requirementRows).length;
+    const problems = compactValueToText(obj.problems, 200);
+    const decisions = compactValueToText(obj.decisions, 180);
+    const manpowerNote = asStr(obj.manpowerNote, 120);
+    const reviewNote = asStr(obj.reviewNote, 140);
+    const status = asStr(obj.status, 40);
 
     const reportMs = dateStr ? Date.parse(`${dateStr}T23:59:59Z`) : NaN;
     const isRecent = Number.isFinite(reportMs) && reportMs >= cutoffMs;
+    const isWithin7d = Number.isFinite(reportMs) && reportMs >= cutoff7dMs;
+
+    if (isWithin7d && projectName) {
+      const bucketKey = projectNorm;
+      let bucket = trendBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = {
+          project: projectName,
+          engineer:
+            asStr(obj.engineer || obj.engineerName, 60) ||
+            projectEngineerByName.get(projectNorm) ||
+            '',
+          days: [],
+        };
+        trendBuckets.set(bucketKey, bucket);
+      }
+      bucket.days.push({
+        date: dateStr,
+        status,
+        workSummary: workItems.slice(0, 3).join('; ').slice(0, 120),
+        problems: problems.slice(0, 120),
+        manpowerNote: manpowerNote.slice(0, 80),
+        requirements: requirementItems.slice(0, 4),
+      });
+    }
+
     const hasProblems = hasNonEmptyContent(obj.problems);
     const hasDecisions = hasNonEmptyContent(obj.decisions);
-    const reqCount = asArray(obj.requirementRows).length;
 
     if (!isRecent && !hasProblems && !hasDecisions && reqCount === 0) {
       continue;
@@ -467,14 +712,18 @@ export function buildCompactErpDigest(
       report: {
         id: asStr(obj.id, 64),
         date: dateStr,
-        project: resolveProjectName(obj.projectId, obj.project || obj.projectName),
+        project: projectName,
         weather: asStr(obj.weather, 40),
-        status: asStr(obj.status, 40),
-        problems: compactValueToText(obj.problems, 200),
-        decisions: compactValueToText(obj.decisions, 180),
+        status,
+        problems,
+        decisions,
         requirementCount: reqCount,
-        manpowerNote: asStr(obj.manpowerNote, 120),
-        reviewNote: asStr(obj.reviewNote, 140),
+        manpowerNote,
+        reviewNote,
+        ...(workItems.length > 0 ? { workItems } : {}),
+        ...(receivedSummary ? { receivedSummary } : {}),
+        ...(consumedSummary ? { consumedSummary } : {}),
+        ...(requirementItems.length > 0 ? { requirementItems } : {}),
       },
     });
   }
@@ -492,6 +741,65 @@ export function buildCompactErpDigest(
     })
     .slice(0, 30)
     .map((entry) => entry.report);
+
+  // Deterministic missing-today-report detection across active projects
+  const missingTodayReports: ErpDigestMissingReport[] = [];
+  for (const p of activeProjects) {
+    const idKey = p.id ? normalizeProjectKey(p.id) : '';
+    const nameKey = normalizeProjectKey(p.name);
+    if (
+      (idKey && todayReportedKeys.has(idKey)) ||
+      todayReportedKeys.has(nameKey)
+    ) {
+      continue;
+    }
+    const lastById = idKey ? lastReportDateByKey.get(idKey) : undefined;
+    const lastByName = lastReportDateByKey.get(nameKey);
+    const lastReportDate =
+      lastById && lastByName
+        ? lastById > lastByName
+          ? lastById
+          : lastByName
+        : lastById || lastByName || null;
+    const daysSinceLastReport = lastReportDate
+      ? diffDaysISO(lastReportDate, snapshotDate)
+      : null;
+
+    missingTodayReports.push({
+      project: p.name,
+      code: p.code,
+      engineer: p.engineer,
+      lastReportDate,
+      daysSinceLastReport,
+    });
+  }
+  missingTodayReports.sort((a, b) => {
+    const aRank = a.daysSinceLastReport === null ? 9999 : a.daysSinceLastReport;
+    const bRank = b.daysSinceLastReport === null ? 9999 : b.daysSinceLastReport;
+    if (bRank !== aRank) return bRank - aRank;
+    return a.project.localeCompare(b.project);
+  });
+
+  // Compact 7-day rolling trends per project (max 7 days/project, max 25 projects)
+  const sevenDayTrends: ErpDigestProjectTrend[] = Array.from(trendBuckets.values())
+    .map((bucket) => {
+      const sortedDays = bucket.days
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .slice(0, 7);
+      return {
+        project: bucket.project,
+        engineer: bucket.engineer,
+        reportCount7d: sortedDays.length,
+        problemDays7d: sortedDays.filter((d) => Boolean(d.problems)).length,
+        days: sortedDays,
+      };
+    })
+    .sort((a, b) => {
+      if (b.problemDays7d !== a.problemDays7d) return b.problemDays7d - a.problemDays7d;
+      if (a.reportCount7d !== b.reportCount7d) return a.reportCount7d - b.reportCount7d;
+      return a.project.localeCompare(b.project);
+    })
+    .slice(0, 25);
 
   // 3. Records awaiting PM approval or pending (exclude deleted: true; cap at 30)
   const rawRecords = asArray(state.records);
@@ -701,9 +1009,12 @@ export function buildCompactErpDigest(
       pendingLeaveCount: pendingLeaves.length,
       pendingVerificationsCount: pendingVerifications.length,
       unreadNotificationsCount,
+      missingReportsCount: missingTodayReports.length,
     },
     activeProjects: activeProjects.slice(0, 40),
     reports,
+    missingTodayReports: missingTodayReports.slice(0, 40),
+    sevenDayTrends,
     awaitingPmRecords,
     lowStockMaterials: lowStockMaterials.slice(0, 40),
     transfersWaiting,

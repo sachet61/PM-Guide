@@ -19,12 +19,24 @@ import {
   getWorkingAiKeyStateFromDb,
   persistWorkingAiKeyIndexNonBlocking,
 } from './gemini-keys-db.ts';
+import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
 import {
   buildCompactErpDigest,
   fetchJadanErpRawPayloads,
   getErpConfigFromEnv,
   isErpConfigured,
   type ErpCompactDigest,
+  type ErpCrossCheckFinding,
+  type ErpEngineerDirective,
+  type ErpPmBriefing,
+  type ErpPmCrossCheckSummary,
+  type ErpProcurementItem,
+  type ErpProcurementList,
+  type ErpRedFlag,
+  type ErpRedFlagCategory,
+  type ErpRedFlagSeverity,
+  type ErpSimonBrief,
+  type ErpSuggestedActionType,
 } from './jadan-erp.ts';
 import { loadServerAppSettings } from './settings-server.ts';
 import {
@@ -32,8 +44,24 @@ import {
   resolveCostEfficientModel,
 } from './whatsapp-batch.ts';
 
+export type {
+  ErpCompactDigest,
+  ErpCrossCheckFinding,
+  ErpEngineerDirective,
+  ErpPmBriefing,
+  ErpPmCrossCheckSummary,
+  ErpProcurementItem,
+  ErpProcurementList,
+  ErpRedFlag,
+  ErpRedFlagCategory,
+  ErpRedFlagSeverity,
+  ErpSimonBrief,
+  ErpSuggestedActionType,
+};
+
 export const ERP_SYNC_TOTAL_TIMEOUT_MS = 52_000;
 const ERP_DB_QUERY_TIMEOUT_MS = 4_000;
+const ERP_CROSS_CHECK_TIMEOUT_MS = 3_000;
 
 export type ErpActionPriority = 'Critical' | 'High' | 'Medium' | 'Low';
 export type ErpActionCategory =
@@ -64,10 +92,92 @@ export interface ErpSnapshotRow {
   raw_digest: ErpCompactDigest;
 }
 
+export interface PmSiteRef {
+  id: string;
+  name: string;
+  engineer_name: string;
+}
+
+export interface PmCrossCheckContext {
+  sites: PmSiteRef[];
+  openBlockers: Array<{
+    id: string;
+    site: string;
+    category: string;
+    title: string;
+    assignedTo: string;
+    dueDate: string | null;
+    status: string;
+  }>;
+  activeCuringTimers: Array<{
+    site: string;
+    elementType: string;
+    elementLabel: string;
+    castDate: string;
+    deshutterDays: number;
+    curingDays: number;
+  }>;
+  recentWhatsappMessages: Array<{
+    at: string;
+    sender: string;
+    group: string;
+    site: string;
+    summary: string;
+  }>;
+  summary: ErpPmCrossCheckSummary;
+}
+
+const VALID_BLOCKER_CATEGORIES = new Set<NonNullable<ErpRedFlag['blockerCategory']>>([
+  'Drawing',
+  'Material',
+  'Machine',
+  'Safety',
+  'Client',
+  'Neighbor',
+  'General',
+]);
+
+const VALID_ELEMENT_TYPES = new Set<NonNullable<ErpRedFlag['suggestedElementType']>>([
+  'Slab',
+  'Staircase',
+  'Column/Beam',
+  'Wall/Plaster',
+  'Beam-Wall Joint',
+]);
+
+const VALID_RED_FLAG_CATEGORIES = new Set<ErpRedFlagCategory>([
+  'Missing Report',
+  'Material Risk',
+  'Quality / Curing',
+  'Slow Progress / Manpower',
+  'WhatsApp–ERP Mismatch',
+]);
+
+const VALID_SUGGESTED_ACTION_TYPES = new Set<ErpSuggestedActionType>([
+  'blocker',
+  'timer',
+  'note',
+  'none',
+]);
+
+const VALID_CROSS_CHECK_TYPES = new Set<ErpCrossCheckFinding['type']>([
+  'Mismatch',
+  'Confirmed',
+  'Gap',
+]);
+
 const ERP_INSIGHTS_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary_markdown', 'action_items'],
+  required: [
+    'summary_markdown',
+    'action_items',
+    'red_flags',
+    'engineer_directives',
+    'simon_brief',
+    'procurement_list',
+    'cross_check_findings',
+  ],
   properties: {
     summary_markdown: {
       type: 'string',
@@ -104,19 +214,163 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
         },
       },
     },
+    red_flags: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'severity',
+          'category',
+          'project',
+          'siteId',
+          'engineer',
+          'title',
+          'evidence',
+          'assumption',
+          'suggestedActionType',
+          'suggestedTitle',
+        ],
+        properties: {
+          severity: {
+            type: 'string',
+            enum: ['Critical', 'High', 'Medium', 'Low'],
+          },
+          category: {
+            type: 'string',
+            enum: [
+              'Missing Report',
+              'Material Risk',
+              'Quality / Curing',
+              'Slow Progress / Manpower',
+              'WhatsApp–ERP Mismatch',
+            ],
+          },
+          project: { type: 'string' },
+          siteId: { type: 'string' },
+          engineer: { type: 'string' },
+          title: { type: 'string' },
+          evidence: { type: 'string' },
+          assumption: { type: 'string' },
+          suggestedActionType: {
+            type: 'string',
+            enum: ['blocker', 'timer', 'note', 'none'],
+          },
+          suggestedTitle: { type: 'string' },
+          blockerCategory: {
+            type: 'string',
+            enum: ['Drawing', 'Material', 'Machine', 'Safety', 'Client', 'Neighbor', 'General'],
+          },
+          suggestedElementType: {
+            type: 'string',
+            enum: ['Slab', 'Staircase', 'Column/Beam', 'Wall/Plaster', 'Beam-Wall Joint'],
+          },
+          suggestedElementLabel: { type: 'string' },
+          suggestedCastDate: { type: 'string' },
+        },
+      },
+    },
+    engineer_directives: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'engineer',
+          'sites',
+          'missingReports',
+          'priorities',
+          'watchOuts',
+          'whatsappMessage',
+        ],
+        properties: {
+          engineer: { type: 'string' },
+          sites: { type: 'array', items: { type: 'string' } },
+          missingReports: { type: 'array', items: { type: 'string' } },
+          priorities: { type: 'array', items: { type: 'string' } },
+          watchOuts: { type: 'array', items: { type: 'string' } },
+          whatsappMessage: { type: 'string' },
+        },
+      },
+    },
+    simon_brief: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['headline', 'bullets', 'approvalsNeeded', 'escalations', 'copyText'],
+      properties: {
+        headline: { type: 'string' },
+        bullets: { type: 'array', items: { type: 'string' } },
+        approvalsNeeded: { type: 'array', items: { type: 'string' } },
+        escalations: { type: 'array', items: { type: 'string' } },
+        copyText: { type: 'string' },
+      },
+    },
+    procurement_list: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['urgentItems', 'waitingTransfersNote', 'copyText'],
+      properties: {
+        urgentItems: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['item', 'project', 'reason', 'urgency'],
+            properties: {
+              item: { type: 'string' },
+              project: { type: 'string' },
+              reason: { type: 'string' },
+              urgency: { type: 'string', enum: ['Critical', 'High', 'Medium'] },
+            },
+          },
+        },
+        waitingTransfersNote: { type: 'string' },
+        copyText: { type: 'string' },
+      },
+    },
+    cross_check_findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['type', 'project', 'detail'],
+        properties: {
+          type: { type: 'string', enum: ['Mismatch', 'Confirmed', 'Gap'] },
+          project: { type: 'string' },
+          detail: { type: 'string' },
+        },
+      },
+    },
   },
 } as const;
 
 const ERP_SYSTEM_INSTRUCTION = [
-  'You are the executive operations analyst for JCG PM Command (Jadan Construction Group).',
-  'Analyze the provided compact read-only ERP digest and return strictly JSON matching the schema.',
-  'Be concrete, factual, and scannable—use exact project names, record references, material names, stock totals vs minimums, and staff names from the digest.',
-  'Never invent projects, numbers, approvals, or stock shortages.',
-  'In `summary_markdown`, produce three short markdown sections:',
+  'You are the senior operations analyst for JCG PM Command (Jadan Construction Group, Nepal).',
+  'Analyze the read-only Jadan ERP digest (full 48h daily reports including workItems, receivedSummary, consumedSummary, requirementItems; exact missingTodayReports; 7-day rolling trends; stock; approvals; leaves; verifications) AND the PM Command cross-check context (active sites with exact IDs, open blockers, active curing timers, last 48h WhatsApp messages).',
+  'Return strictly JSON matching the schema. Never invent projects, dates, numbers, stock quantities, approvals, or people not supported by the input.',
+  '',
+  '1) `summary_markdown`: Three short scannable sections:',
   '### Executive Daily Summary',
   '### Urgent Blockers & Approvals',
   '### Stock, Leave & Verification Alerts',
-  'In `action_items`, prioritize up to 15 highest-impact items (Critical first, then High, Medium, Low). Keep titles under 80 chars and details concise (1 sentence).',
+  '',
+  '2) `action_items`: Up to 12 highest-impact actions (Critical first). Concise titles (<80 chars) and 1-sentence details.',
+  '',
+  '3) `red_flags`: Proactively infer operational risks across up to 12 highest-value flags using categories:',
+  '- "Missing Report": active sites in `missingTodayReports` (note exact `daysSinceLastReport`).',
+  '- "Material Risk": low stock vs `requirementItems` or high consumption without delivery.',
+  '- "Quality / Curing": concrete pours (*dhalan*), plaster, shuttering/farma, slab/beam curing checks, or a pour mentioned in reports/WhatsApp with NO active curing timer.',
+  '- "Slow Progress / Manpower": repeated delays, idle manpower, zero-work days, or recurring problems across `sevenDayTrends`.',
+  '- "WhatsApp–ERP Mismatch": conflicting facts between WhatsApp and ERP (e.g. site blocker or delivery on WhatsApp missing in ERP DSR, or vice versa).',
+  'Set `siteId` to the exact matching `id` from `PM_COMMAND_SITES` (or "" if no match). Set `suggestedActionType` to "timer" if a new *dhalan*/pour needs a curing timer (include `suggestedElementType`, `suggestedElementLabel`, `suggestedCastDate` YYYY-MM-DD), "blocker" for actionable site impediments (include `blockerCategory`), "note" for follow-up observations, or "none" otherwise.',
+  '',
+  '4) `engineer_directives`: One grouped card per active site engineer (e.g., Prabin R., Rojal, Basu, Milan, or exact engineer names from ERP). Include their assigned `sites`, any `missingReports`, 2-5 crisp `priorities`, key `watchOuts`, and a copy-ready `whatsappMessage` written in **practical English with clear Nepali site terms where natural** (e.g., dhalan, mistri, saria, gitti, baluwa, farma/shuttering, pani halne/curing, jodai, masala, tala). Keep each WhatsApp message short, direct, respectful, and ready to paste into chat.',
+  '',
+  '5) `simon_brief`: Concise CEO update for Simon (`headline`, 3-5 `bullets`, `approvalsNeeded`, `escalations`, and a clean copy-ready `copyText`).',
+  '',
+  '6) `procurement_list`: Actionable list for Procurement/Store combining `lowStockMaterials`, `requirementItems`, and `transfersWaiting` (`urgentItems` up to 10, `waitingTransfersNote`, and copy-ready `copyText`).',
+  '',
+  '7) `cross_check_findings`: Up to 6 brief catches comparing ERP vs PM Command (WhatsApp, open blockers, curing timers).',
 ].join('\n');
 
 const VALID_PRIORITIES = new Set<ErpActionPriority>([
@@ -159,6 +413,182 @@ function isMissingErpTableError(err: unknown): boolean {
   );
 }
 
+function normalizeNameForMatch(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+export function matchProjectToSiteId(projectName: string, sites: PmSiteRef[]): string {
+  const target = normalizeNameForMatch(projectName);
+  if (!target || sites.length === 0) return '';
+
+  // 1. Exact normalized match
+  for (const s of sites) {
+    if (normalizeNameForMatch(s.name) === target) return s.id;
+  }
+
+  // 2. Unique substring match (e.g., "Kaushaltar" inside "Kaushaltar Residence")
+  const matches: PmSiteRef[] = [];
+  for (const s of sites) {
+    const sNorm = normalizeNameForMatch(s.name);
+    if (sNorm.length < 4) continue;
+    if (target.includes(sNorm) || (target.length >= 4 && sNorm.includes(target))) {
+      matches.push(s);
+    }
+  }
+  return matches.length === 1 ? matches[0].id : '';
+}
+
+export async function loadPmCrossCheckContext(
+  sb: SupabaseClient
+): Promise<PmCrossCheckContext> {
+  const since48hISO = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ERP_CROSS_CHECK_TIMEOUT_MS);
+
+  try {
+    const [sitesRes, blockersRes, timersRes, waRes] = await Promise.all([
+      sb
+        .from('sites')
+        .select('id, name, engineer_name')
+        .eq('is_active', true)
+        .abortSignal(controller.signal)
+        .limit(30),
+      sb
+        .from('blockers')
+        .select('id, site_id, category, title, assigned_to, due_date, status')
+        .in('status', ['Open', 'In Progress'])
+        .abortSignal(controller.signal)
+        .limit(40),
+      sb
+        .from('site_curing_timers')
+        .select('id, site_id, element_type, element_label, cast_or_start_date, deshutter_days, curing_days')
+        .eq('completed', false)
+        .abortSignal(controller.signal)
+        .limit(30),
+      sb
+        .from('whatsapp_inbox')
+        .select('sender, group_name, message_text, received_at, status, ai_site_name, ai_summary')
+        .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+        .gte('received_at', since48hISO)
+        .in('status', ['Pending', 'Processed', 'Applied'])
+        .order('received_at', { ascending: false })
+        .abortSignal(controller.signal)
+        .limit(35),
+    ]);
+
+    const warnings: string[] = [];
+    if (sitesRes.error) warnings.push('sites');
+    if (blockersRes.error) warnings.push('blockers');
+    if (timersRes.error) warnings.push('curing_timers');
+    if (waRes.error) warnings.push('whatsapp_inbox');
+
+    const sites = ((sitesRes.data ?? []) as PmSiteRef[]).map((s) => ({
+      id: String(s.id),
+      name: String(s.name),
+      engineer_name: String(s.engineer_name || ''),
+    }));
+    const siteNameById = new Map(sites.map((s) => [s.id, s.name]));
+
+    const openBlockers = (
+      (blockersRes.data ?? []) as Array<{
+        id: string;
+        site_id: string;
+        category: string;
+        title: string;
+        assigned_to: string;
+        due_date: string | null;
+        status: string;
+      }>
+    ).map((b) => ({
+      id: String(b.id),
+      site: siteNameById.get(b.site_id) || b.site_id,
+      category: String(b.category || 'General'),
+      title: String(b.title || '').slice(0, 120),
+      assignedTo: String(b.assigned_to || ''),
+      dueDate: b.due_date || null,
+      status: String(b.status || 'Open'),
+    }));
+
+    const activeCuringTimers = (
+      (timersRes.data ?? []) as Array<{
+        site_id: string;
+        element_type: string;
+        element_label: string;
+        cast_or_start_date: string;
+        deshutter_days: number;
+        curing_days: number;
+      }>
+    ).map((t) => ({
+      site: siteNameById.get(t.site_id) || t.site_id,
+      elementType: String(t.element_type || ''),
+      elementLabel: String(t.element_label || '').slice(0, 80),
+      castDate: String(t.cast_or_start_date || ''),
+      deshutterDays: Number(t.deshutter_days || 0),
+      curingDays: Number(t.curing_days || 0),
+    }));
+
+    const recentWhatsappMessages = (
+      (waRes.data ?? []) as Array<{
+        sender: string;
+        group_name: string | null;
+        message_text: string;
+        received_at: string;
+        ai_site_name: string | null;
+        ai_summary: string | null;
+      }>
+    ).map((w) => ({
+      at: String(w.received_at || '').slice(0, 16),
+      sender: String(w.sender || '').slice(0, 40),
+      group: String(w.group_name || '').slice(0, 40),
+      site: String(w.ai_site_name || '').slice(0, 60),
+      summary: String(w.ai_summary || w.message_text || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+    }));
+
+    return {
+      sites,
+      openBlockers,
+      activeCuringTimers,
+      recentWhatsappMessages,
+      summary: {
+        sitesCount: sites.length,
+        openBlockersCount: openBlockers.length,
+        activeTimersCount: activeCuringTimers.length,
+        whatsappMessagesCount: recentWhatsappMessages.length,
+        ...(warnings.length > 0
+          ? { warning: `Cross-check partial (${warnings.join(', ')})` }
+          : {}),
+      },
+    };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      sites: [],
+      openBlockers: [],
+      activeCuringTimers: [],
+      recentWhatsappMessages: [],
+      summary: {
+        sitesCount: 0,
+        openBlockersCount: 0,
+        activeTimersCount: 0,
+        whatsappMessagesCount: 0,
+        warning: isAbort
+          ? 'PM cross-check timed out (3s); proceeded with ERP data only.'
+          : 'PM cross-check unavailable; proceeded with ERP data only.',
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sanitizeStringArray(raw: unknown, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim().slice(0, maxLen))
+    .slice(0, maxItems);
+}
+
 function sanitizeActionItems(raw: unknown): ErpActionItem[] {
   if (!Array.isArray(raw)) return [];
   const out: ErpActionItem[] = [];
@@ -191,16 +621,267 @@ function sanitizeActionItems(raw: unknown): ErpActionItem[] {
   return out.sort((a, b) => rank[a.priority] - rank[b.priority]);
 }
 
+function sanitizeRedFlags(
+  raw: unknown,
+  digest: ErpCompactDigest,
+  pmSites: PmSiteRef[]
+): ErpRedFlag[] {
+  if (!Array.isArray(raw)) return [];
+  const validSiteIds = new Set(pmSites.map((s) => s.id));
+  const out: ErpRedFlag[] = [];
+
+  for (let i = 0; i < Math.min(raw.length, 16); i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 140) : '';
+    if (!title) continue;
+
+    const project =
+      typeof obj.project === 'string' ? obj.project.trim().slice(0, 100) : 'General';
+    const rawSiteId = typeof obj.siteId === 'string' ? obj.siteId.trim() : '';
+    const siteId =
+      rawSiteId && validSiteIds.has(rawSiteId)
+        ? rawSiteId
+        : matchProjectToSiteId(project, pmSites);
+
+    const severity = VALID_PRIORITIES.has(obj.severity as ErpRedFlagSeverity)
+      ? (obj.severity as ErpRedFlagSeverity)
+      : 'Medium';
+    const category = VALID_RED_FLAG_CATEGORIES.has(obj.category as ErpRedFlagCategory)
+      ? (obj.category as ErpRedFlagCategory)
+      : 'Slow Progress / Manpower';
+    const suggestedActionType = VALID_SUGGESTED_ACTION_TYPES.has(
+      obj.suggestedActionType as ErpSuggestedActionType
+    )
+      ? (obj.suggestedActionType as ErpSuggestedActionType)
+      : 'note';
+
+    const blockerCategory = VALID_BLOCKER_CATEGORIES.has(
+      obj.blockerCategory as NonNullable<ErpRedFlag['blockerCategory']>
+    )
+      ? (obj.blockerCategory as NonNullable<ErpRedFlag['blockerCategory']>)
+      : undefined;
+
+    const suggestedElementType = VALID_ELEMENT_TYPES.has(
+      obj.suggestedElementType as NonNullable<ErpRedFlag['suggestedElementType']>
+    )
+      ? (obj.suggestedElementType as NonNullable<ErpRedFlag['suggestedElementType']>)
+      : undefined;
+
+    const suggestedCastDate =
+      typeof obj.suggestedCastDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(obj.suggestedCastDate.trim())
+        ? obj.suggestedCastDate.trim()
+        : digest.snapshotDate;
+
+    out.push({
+      id: `rf-${i}-${normalizeNameForMatch(project || 'gen').slice(0, 16) || 'x'}`,
+      severity,
+      category,
+      project,
+      siteId,
+      engineer: typeof obj.engineer === 'string' ? obj.engineer.trim().slice(0, 60) : '',
+      title,
+      evidence: typeof obj.evidence === 'string' ? obj.evidence.trim().slice(0, 260) : '',
+      assumption: typeof obj.assumption === 'string' ? obj.assumption.trim().slice(0, 260) : '',
+      suggestedActionType,
+      suggestedTitle:
+        typeof obj.suggestedTitle === 'string' && obj.suggestedTitle.trim()
+          ? obj.suggestedTitle.trim().slice(0, 120)
+          : title,
+      ...(blockerCategory ? { blockerCategory } : {}),
+      ...(suggestedElementType ? { suggestedElementType } : {}),
+      ...(typeof obj.suggestedElementLabel === 'string' && obj.suggestedElementLabel.trim()
+        ? { suggestedElementLabel: obj.suggestedElementLabel.trim().slice(0, 80) }
+        : {}),
+      ...(suggestedActionType === 'timer' ? { suggestedCastDate } : {}),
+    });
+  }
+
+  const rank: Record<ErpRedFlagSeverity, number> = {
+    Critical: 0,
+    High: 1,
+    Medium: 2,
+    Low: 3,
+  };
+  return out.sort((a, b) => rank[a.severity] - rank[b.severity]);
+}
+
+function sanitizeEngineerDirectives(raw: unknown): ErpEngineerDirective[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ErpEngineerDirective[] = [];
+  for (const entry of raw.slice(0, 10)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const engineer = typeof obj.engineer === 'string' ? obj.engineer.trim().slice(0, 60) : '';
+    if (!engineer) continue;
+    const whatsappMessage =
+      typeof obj.whatsappMessage === 'string' ? obj.whatsappMessage.trim().slice(0, 1800) : '';
+    out.push({
+      engineer,
+      sites: sanitizeStringArray(obj.sites, 10, 60),
+      missingReports: sanitizeStringArray(obj.missingReports, 10, 80),
+      priorities: sanitizeStringArray(obj.priorities, 8, 220),
+      watchOuts: sanitizeStringArray(obj.watchOuts, 6, 220),
+      whatsappMessage,
+    });
+  }
+  return out;
+}
+
+function sanitizeSimonBrief(raw: unknown, fallback: ErpSimonBrief): ErpSimonBrief {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const obj = raw as Record<string, unknown>;
+  const headline =
+    typeof obj.headline === 'string' && obj.headline.trim()
+      ? obj.headline.trim().slice(0, 220)
+      : fallback.headline;
+  const bullets = sanitizeStringArray(obj.bullets, 8, 240);
+  const approvalsNeeded = sanitizeStringArray(obj.approvalsNeeded, 8, 200);
+  const escalations = sanitizeStringArray(obj.escalations, 8, 200);
+  const copyText =
+    typeof obj.copyText === 'string' && obj.copyText.trim()
+      ? obj.copyText.trim().slice(0, 2000)
+      : fallback.copyText;
+  return {
+    headline,
+    bullets: bullets.length > 0 ? bullets : fallback.bullets,
+    approvalsNeeded,
+    escalations,
+    copyText,
+  };
+}
+
+function sanitizeProcurementList(
+  raw: unknown,
+  fallback: ErpProcurementList
+): ErpProcurementList {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const obj = raw as Record<string, unknown>;
+  const urgentItems: ErpProcurementItem[] = [];
+  if (Array.isArray(obj.urgentItems)) {
+    for (const row of obj.urgentItems.slice(0, 15)) {
+      if (!row || typeof row !== 'object') continue;
+      const r = row as Record<string, unknown>;
+      const item = typeof r.item === 'string' ? r.item.trim().slice(0, 100) : '';
+      if (!item) continue;
+      const urgency =
+        r.urgency === 'Critical' || r.urgency === 'High' || r.urgency === 'Medium'
+          ? r.urgency
+          : 'Medium';
+      urgentItems.push({
+        item,
+        project: typeof r.project === 'string' ? r.project.trim().slice(0, 80) : 'Multiple Sites',
+        reason: typeof r.reason === 'string' ? r.reason.trim().slice(0, 200) : '',
+        urgency,
+      });
+    }
+  }
+  const waitingTransfersNote =
+    typeof obj.waitingTransfersNote === 'string'
+      ? obj.waitingTransfersNote.trim().slice(0, 260)
+      : fallback.waitingTransfersNote;
+  const copyText =
+    typeof obj.copyText === 'string' && obj.copyText.trim()
+      ? obj.copyText.trim().slice(0, 2000)
+      : fallback.copyText;
+
+  return {
+    urgentItems: urgentItems.length > 0 ? urgentItems : fallback.urgentItems,
+    waitingTransfersNote,
+    copyText,
+  };
+}
+
+function sanitizeCrossCheckFindings(raw: unknown): ErpCrossCheckFinding[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ErpCrossCheckFinding[] = [];
+  for (const entry of raw.slice(0, 10)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const detail = typeof obj.detail === 'string' ? obj.detail.trim().slice(0, 260) : '';
+    if (!detail) continue;
+    const type = VALID_CROSS_CHECK_TYPES.has(obj.type as ErpCrossCheckFinding['type'])
+      ? (obj.type as ErpCrossCheckFinding['type'])
+      : 'Gap';
+    out.push({
+      type,
+      project: typeof obj.project === 'string' ? obj.project.trim().slice(0, 80) : 'General',
+      detail,
+    });
+  }
+  return out;
+}
+
+export function sanitizePmBriefing(
+  parsed: Record<string, unknown>,
+  digest: ErpCompactDigest,
+  fallbackBriefing: ErpPmBriefing,
+  pmSites: PmSiteRef[] = []
+): ErpPmBriefing {
+  const redFlags = sanitizeRedFlags(parsed.red_flags, digest, pmSites);
+  const engineerDirectives = sanitizeEngineerDirectives(parsed.engineer_directives);
+  const simonBrief = sanitizeSimonBrief(parsed.simon_brief, fallbackBriefing.simonBrief);
+  const procurementList = sanitizeProcurementList(
+    parsed.procurement_list,
+    fallbackBriefing.procurementList
+  );
+  const crossCheckFindings = sanitizeCrossCheckFindings(parsed.cross_check_findings);
+
+  return {
+    redFlags: redFlags.length > 0 ? redFlags : fallbackBriefing.redFlags,
+    engineerDirectives:
+      engineerDirectives.length > 0
+        ? engineerDirectives
+        : fallbackBriefing.engineerDirectives,
+    simonBrief,
+    procurementList,
+    crossCheckFindings,
+  };
+}
+
 /**
- * Deterministic fallback summary & action list used if Gemini keys are temporarily
- * unavailable (e.g., 503 overload spike) so the live ERP snapshot is still saved.
+ * Deterministic fallback summary, action items & structured PM briefing used if
+ * Gemini keys are temporarily unavailable (e.g., 503 overload spike) so the live
+ * ERP snapshot is still actionable.
  */
 export function buildFallbackErpInsights(
   digest: ErpCompactDigest,
-  aiErrorReason?: string
-): { summary_markdown: string; action_items: ErpActionItem[] } {
+  aiErrorReason?: string,
+  pmSites: PmSiteRef[] = []
+): {
+  summary_markdown: string;
+  action_items: ErpActionItem[];
+  pmBriefing: ErpPmBriefing;
+} {
   const m = digest.metrics;
   const actionItems: ErpActionItem[] = [];
+  const redFlags: ErpRedFlag[] = [];
+  const missingToday = digest.missingTodayReports ?? [];
+
+  for (const miss of missingToday.slice(0, 8)) {
+    const gapText =
+      miss.daysSinceLastReport === null
+        ? 'No report found in ERP history.'
+        : `${miss.daysSinceLastReport}d since last report (${miss.lastReportDate}).`;
+    redFlags.push({
+      id: `rf-miss-${normalizeNameForMatch(miss.project).slice(0, 16)}`,
+      severity:
+        miss.daysSinceLastReport === null || miss.daysSinceLastReport >= 2
+          ? 'High'
+          : 'Medium',
+      category: 'Missing Report',
+      project: miss.project,
+      siteId: matchProjectToSiteId(miss.project, pmSites),
+      engineer: miss.engineer || 'Unassigned',
+      title: `Missing daily report: ${miss.project}`,
+      evidence: `${miss.project}${miss.engineer ? ` (${miss.engineer})` : ''} has not submitted ${digest.snapshotDate} DSR. ${gapText}`,
+      assumption: 'Progress, manpower, and site risks are unverified today.',
+      suggestedActionType: 'note',
+      suggestedTitle: `Follow up missing DSR for ${miss.project} (${digest.snapshotDate})`,
+    });
+  }
 
   for (const rec of digest.awaitingPmRecords.slice(0, 6)) {
     actionItems.push({
@@ -222,17 +903,67 @@ export function buildFallbackErpInsights(
       detail: rep.problems,
       owner: 'Site Engineer',
     });
+    redFlags.push({
+      id: `rf-prob-${normalizeNameForMatch(rep.project || 'site').slice(0, 16)}`,
+      severity: 'High',
+      category: /curing|dhalan|concrete|crack|seepage|quality|slump|cube|plaster/i.test(
+        rep.problems
+      )
+        ? 'Quality / Curing'
+        : 'Slow Progress / Manpower',
+      project: rep.project || 'General',
+      siteId: matchProjectToSiteId(rep.project || '', pmSites),
+      engineer: '',
+      title: `Reported issue: ${rep.problems.slice(0, 68)}`,
+      evidence: `DSR ${rep.date || digest.snapshotDate}: ${rep.problems}`,
+      assumption: 'Needs PM verification today to prevent schedule slippage.',
+      suggestedActionType: 'blocker',
+      suggestedTitle: rep.problems.slice(0, 110),
+      blockerCategory: /cement|steel|rebar|sand|aggregate|stock|material|pipe|brick/i.test(
+        rep.problems
+      )
+        ? 'Material'
+        : /drawing|design|map/i.test(rep.problems)
+          ? 'Drawing'
+          : 'General',
+    });
   }
 
-  for (const item of digest.lowStockMaterials.slice(0, 4)) {
+  const procurementUrgent: ErpProcurementItem[] = [];
+  for (const item of digest.lowStockMaterials.slice(0, 6)) {
+    const project = item.affectedSites[0] || 'Multiple Sites';
+    const urgency: ErpProcurementItem['urgency'] =
+      item.total <= 0 ? 'Critical' : 'High';
     actionItems.push({
-      priority: item.total <= 0 ? 'Critical' : 'High',
+      priority: urgency,
       category: 'Stock',
-      project: item.affectedSites[0] || 'Multiple Sites',
+      project,
       title: `Low stock: ${item.name}`,
       detail: `${item.total} ${item.unit} remaining (minimum ${item.minimum} ${item.unit}).`,
       owner: 'Procurement / Store',
     });
+    procurementUrgent.push({
+      item: item.name,
+      project,
+      reason: `${item.total} ${item.unit} left vs min ${item.minimum} ${item.unit}`,
+      urgency,
+    });
+    if (redFlags.length < 14) {
+      redFlags.push({
+        id: `rf-stk-${normalizeNameForMatch(item.name).slice(0, 14)}`,
+        severity: urgency,
+        category: 'Material Risk',
+        project,
+        siteId: matchProjectToSiteId(project, pmSites),
+        engineer: '',
+        title: `Low stock: ${item.name} (${item.total}/${item.minimum} ${item.unit})`,
+        evidence: `${item.total} ${item.unit} available across ${item.siteCount} site(s), minimum threshold is ${item.minimum} ${item.unit}.`,
+        assumption: 'Work stoppage risk if requirements arrive before replenishment.',
+        suggestedActionType: 'blocker',
+        suggestedTitle: `Order ${item.name} (low stock: ${item.total} ${item.unit})`,
+        blockerCategory: 'Material',
+      });
+    }
   }
 
   for (const v of digest.pendingVerifications.slice(0, 3)) {
@@ -257,9 +988,130 @@ export function buildFallbackErpInsights(
     });
   }
 
+  // Group per-engineer fallback directives with WhatsApp messages (English + Nepali site terms)
+  const engMap = new Map<
+    string,
+    { sites: Set<string>; missing: Set<string>; priorities: string[]; watchOuts: string[] }
+  >();
+  const ensureEng = (name: string) => {
+    const key = name.trim() || 'Unassigned';
+    let bucket = engMap.get(key);
+    if (!bucket) {
+      bucket = { sites: new Set(), missing: new Set(), priorities: [], watchOuts: [] };
+      engMap.set(key, bucket);
+    }
+    return bucket;
+  };
+
+  for (const p of digest.activeProjects) {
+    if (!p.engineer) continue;
+    ensureEng(p.engineer).sites.add(p.name);
+  }
+  for (const miss of missingToday) {
+    if (!miss.engineer) continue;
+    const b = ensureEng(miss.engineer);
+    b.sites.add(miss.project);
+    b.missing.add(miss.project);
+    b.priorities.push(`Submit ${digest.snapshotDate} DSR for ${miss.project} with aajako kaam & manpower.`);
+  }
+  for (const rep of digest.reports) {
+    const proj = digest.activeProjects.find(
+      (p) => normalizeNameForMatch(p.name) === normalizeNameForMatch(rep.project)
+    );
+    if (!proj?.engineer) continue;
+    const b = ensureEng(proj.engineer);
+    if (rep.problems) {
+      b.priorities.push(`${rep.project}: resolve "${rep.problems.slice(0, 80)}".`);
+    }
+    if (rep.requirementItems && rep.requirementItems.length > 0) {
+      b.watchOuts.push(`${rep.project} requirements: ${rep.requirementItems.slice(0, 3).join(', ')}.`);
+    }
+  }
+
+  const engineerDirectives: ErpEngineerDirective[] = Array.from(engMap.entries()).map(
+    ([engineer, data]) => {
+      const siteList = Array.from(data.sites);
+      const missingList = Array.from(data.missing);
+      const priorities =
+        data.priorities.length > 0
+          ? data.priorities.slice(0, 5)
+          : [`Confirm morning photos, mistri/labor count, and pani halne/curing status for all sites.`];
+      const watchOuts = data.watchOuts.slice(0, 4);
+
+      const waLines = [
+        `Good morning ${engineer} ji — JCG update (${digest.snapshotDate}):`,
+        ...(missingList.length > 0
+          ? [`• Please submit today's ERP DSR urgently for: ${missingList.join(', ')}.`]
+          : []),
+        ...priorities.slice(0, 4).map((p) => `• ${p}`),
+        `• Please verify pani halne/curing, farma/shuttering safety, and confirm tomorrow's saria/cement/baluwa/gitti stock before 4 PM.`,
+      ];
+
+      return {
+        engineer,
+        sites: siteList,
+        missingReports: missingList,
+        priorities,
+        watchOuts,
+        whatsappMessage: waLines.join('\n'),
+      };
+    }
+  );
+
+  const simonBullets = [
+    `${m.activeProjects} active projects tracked · ${m.todayReportsCount} DSR filed today · ${missingToday.length} missing.`,
+    `${m.awaitingPmCount} approvals/records awaiting PM review · ${m.lowStockCount} low-stock items · ${m.transfersWaiting} transfers waiting.`,
+    ...(digest.reports.some((r) => Boolean(r.problems))
+      ? [
+          `Site issues flagged: ${digest.reports
+            .filter((r) => Boolean(r.problems))
+            .slice(0, 3)
+            .map((r) => r.project)
+            .join(', ')}.`,
+        ]
+      : ['No critical site issues reported in the latest DSRs.']),
+  ];
+  const simonApprovals = digest.awaitingPmRecords
+    .slice(0, 4)
+    .map((r) => `${r.reference || 'Record'} (${r.project || 'General'}): ${r.approvalReason || r.status}`);
+  const simonEscalations = redFlags
+    .filter((f) => f.severity === 'Critical' || f.severity === 'High')
+    .slice(0, 4)
+    .map((f) => `${f.project}: ${f.title}`);
+
+  const simonBrief: ErpSimonBrief = {
+    headline: `JCG Daily Brief (${digest.snapshotDate}) — ${m.todayReportsCount}/${m.activeProjects} DSRs filed`,
+    bullets: simonBullets,
+    approvalsNeeded: simonApprovals,
+    escalations: simonEscalations,
+    copyText: [
+      `JCG Daily Update — ${digest.snapshotDate}`,
+      ...simonBullets.map((b) => `- ${b}`),
+      ...(simonApprovals.length > 0 ? ['Approvals pending:', ...simonApprovals.map((a) => `- ${a}`)] : []),
+      ...(simonEscalations.length > 0 ? ['Attention:', ...simonEscalations.map((e) => `- ${e}`)] : []),
+    ].join('\n'),
+  };
+
+  const waitingTransfersNote =
+    m.transfersWaiting > 0
+      ? `${m.transfersWaiting} inter-site stock transfer(s) waiting confirmation.`
+      : 'No inter-site transfers waiting.';
+
+  const procurementList: ErpProcurementList = {
+    urgentItems: procurementUrgent,
+    waitingTransfersNote,
+    copyText: [
+      `JCG Procurement / Store Follow-up — ${digest.snapshotDate}`,
+      ...(procurementUrgent.length > 0
+        ? procurementUrgent.map((i) => `- [${i.urgency}] ${i.item} (${i.project}): ${i.reason}`)
+        : ['- No materials currently below minimum threshold.']),
+      `- ${waitingTransfersNote}`,
+    ].join('\n'),
+  };
+
   const summaryLines = [
     '### Executive Daily Summary',
-    `- **${m.activeProjects}** active projects tracked on **${digest.snapshotDate}** with **${m.todayReportsCount}** daily reports filed today.`,
+    `- **${m.activeProjects}** active projects tracked on **${digest.snapshotDate}** with **${m.todayReportsCount}** daily reports filed today (**${missingToday.length}** missing).`,
     `- **${m.awaitingPmCount}** records awaiting PM approval/review, **${m.unreadNotificationsCount}** unread notifications, and **${digest.sentBackWeeklyReports.length}** sent-back weekly reports.`,
     ...(aiErrorReason
       ? [`- _Note: AI narrative skipped temporarily (${aiErrorReason}); showing live ERP summary._`]
@@ -284,6 +1136,13 @@ export function buildFallbackErpInsights(
   return {
     summary_markdown: summaryLines.join('\n'),
     action_items: actionItems.slice(0, 15),
+    pmBriefing: {
+      redFlags: redFlags.slice(0, 14),
+      engineerDirectives,
+      simonBrief,
+      procurementList,
+      crossCheckFindings: [],
+    },
   };
 }
 
@@ -306,7 +1165,7 @@ export async function handleErpSyncRequest(params: {
   const erpSyncSecret = (process.env.ERP_SYNC_SECRET || '').trim();
   const cronSecret = (process.env.CRON_SECRET || '').trim();
 
-  let authorizedBySecret = authorizeBearerSecret(authHeader, [
+  const authorizedBySecret = authorizeBearerSecret(authHeader, [
     erpSyncSecret,
     cronSecret,
   ]);
@@ -365,10 +1224,14 @@ export async function handleErpSyncRequest(params: {
 
   const syncDeadline = Date.now() + ERP_SYNC_TOTAL_TIMEOUT_MS;
 
-  // Steps A & B: Strictly read-only Sanctum login + parallel GETs
+  // Steps A & B: Parallel strictly read-only ERP fetch + fast PM Command cross-check (<=3s)
   let rawPayloads;
+  let pmContext: PmCrossCheckContext;
   try {
-    rawPayloads = await fetchJadanErpRawPayloads(erpConfig);
+    [rawPayloads, pmContext] = await Promise.all([
+      fetchJadanErpRawPayloads(erpConfig),
+      loadPmCrossCheckContext(sb),
+    ]);
   } catch (err) {
     const status =
       typeof err === 'object' &&
@@ -389,13 +1252,15 @@ export async function handleErpSyncRequest(params: {
     };
   }
 
-  // Step C: Build compact digest before calling Gemini
+  // Step C: Build compact 7-day digest + deterministic missing reports before calling Gemini
   const digest = buildCompactErpDigest(rawPayloads);
+  digest.pmCrossCheck = pmContext.summary;
 
-  // Step D: Call existing Gemini key rotation / timeout helper
-  const fallback = buildFallbackErpInsights(digest);
+  // Step D: Call existing Gemini key rotation / timeout + auto-fallback helper
+  const fallback = buildFallbackErpInsights(digest, undefined, pmContext.sites);
   let summaryMarkdown = fallback.summary_markdown;
   let actionItems: ErpActionItem[] = fallback.action_items;
+  let pmBriefing: ErpPmBriefing = fallback.pmBriefing;
   let aiWarning: string | undefined;
   let modelUsed: string | undefined;
   let primaryModel: string | undefined;
@@ -406,14 +1271,16 @@ export async function handleErpSyncRequest(params: {
 
   if (apiKeys.length === 0) {
     aiWarning = 'GEMINI_API_KEY is not configured; saved deterministic ERP summary.';
-    const fb = buildFallbackErpInsights(digest, aiWarning);
+    const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites);
     summaryMarkdown = fb.summary_markdown;
     actionItems = fb.action_items;
+    pmBriefing = fb.pmBriefing;
   } else if (remainingForAi < MIN_RETRY_BUDGET_MS + 1_000) {
     aiWarning = 'ERP fetch consumed most of the time budget; saved deterministic ERP summary.';
-    const fb = buildFallbackErpInsights(digest, aiWarning);
+    const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites);
     summaryMarkdown = fb.summary_markdown;
     actionItems = fb.action_items;
+    pmBriefing = fb.pmBriefing;
   } else {
     try {
       const [{ settings: appSettings }, keyState] = await Promise.all([
@@ -422,9 +1289,14 @@ export async function handleErpSyncRequest(params: {
       ]);
       const model = resolveCostEfficientModel(appSettings.model || process.env.AI_MODEL);
       primaryModel = model;
+
       const promptInput = [
         `SNAPSHOT_DATE: ${digest.snapshotDate}`,
         `COMPACT_ERP_DIGEST_JSON:\n${JSON.stringify(digest)}`,
+        `PM_COMMAND_SITES_JSON:\n${JSON.stringify(pmContext.sites)}`,
+        `PM_OPEN_BLOCKERS_JSON:\n${JSON.stringify(pmContext.openBlockers)}`,
+        `PM_ACTIVE_CURING_TIMERS_JSON:\n${JSON.stringify(pmContext.activeCuringTimers)}`,
+        `PM_RECENT_WHATSAPP_48H_JSON:\n${JSON.stringify(pmContext.recentWhatsappMessages)}`,
       ].join('\n\n');
 
       const {
@@ -476,6 +1348,7 @@ export async function handleErpSyncRequest(params: {
         if (sanitizedItems.length > 0) {
           actionItems = sanitizedItems;
         }
+        pmBriefing = sanitizePmBriefing(parsed, digest, fallback.pmBriefing, pmContext.sites);
       } else {
         aiWarning = 'Gemini returned an empty response; saved deterministic ERP summary.';
       }
@@ -486,11 +1359,18 @@ export async function handleErpSyncRequest(params: {
           : err instanceof Error
             ? redactPotentialApiKeys(err.message).slice(0, 220)
             : 'AI summary temporarily unavailable.';
-      const fb = buildFallbackErpInsights(digest, aiWarning);
+      const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites);
       summaryMarkdown = fb.summary_markdown;
       actionItems = fb.action_items;
+      pmBriefing = fb.pmBriefing;
     }
   }
+
+  // Persist structured PM briefing directly inside raw_digest (zero SQL migration)
+  const rawDigestToStore: ErpCompactDigest = {
+    ...digest,
+    pmBriefing,
+  };
 
   // Step E: Persist snapshot into Supabase `erp_daily_snapshots`
   const controller = new AbortController();
@@ -503,7 +1383,7 @@ export async function handleErpSyncRequest(params: {
         summary_markdown: summaryMarkdown,
         metrics: digest.metrics,
         action_items: actionItems,
-        raw_digest: digest,
+        raw_digest: rawDigestToStore,
       })
       .select('id, snapshot_date, created_at, summary_markdown, metrics, action_items, raw_digest')
       .abortSignal(controller.signal)
@@ -539,6 +1419,7 @@ export async function handleErpSyncRequest(params: {
         ...(modelUsed ? { modelUsed, primaryModel, fallbackUsed } : {}),
         ...(aiWarning ? { aiWarning } : {}),
         ...(digest.warnings.length > 0 ? { erpWarnings: digest.warnings } : {}),
+        ...(pmContext.summary.warning ? { crossCheckWarning: pmContext.summary.warning } : {}),
       },
     };
   } catch (err) {

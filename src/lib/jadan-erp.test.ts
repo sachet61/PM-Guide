@@ -340,3 +340,207 @@ test('fetchJadanErpRawPayloads runs Sanctum CSRF cookie handshake, sends decoded
     globalThis.fetch = origFetch;
   }
 });
+
+test('buildCompactErpDigest extracts workItems, receivedRows, consumedRows, requirementItems, missingTodayReports, and 7-day trends', () => {
+  const now = new Date('2026-12-30T08:00:00.000Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            { id: 'p1', code: 'JCG-01', name: 'Kaushaltar Residence', engineer: 'Prabin R.', status: 'Active' },
+            { id: 'p2', code: 'JCG-02', name: 'Gatthaghar Villa', engineer: 'Rojal', status: 'Active' },
+            { id: 'p3', code: 'JCG-03', name: 'Khumaltar Site', engineer: 'Milan', status: 'Active' },
+          ],
+        },
+        reports: [
+          {
+            id: 'r1',
+            date: '2026-12-30',
+            projectId: 'p1',
+            weather: 'Clear',
+            status: 'Submitted',
+            workItems: [{ work: '1st floor slab dhalan prep', status: 'In Progress' }, 'Rebar tying'],
+            receivedRows: [{ material: 'OPC Cement', qty: 100, unit: 'bags' }],
+            consumedRows: [{ material: 'TMT 12mm', qty: 1.5, unit: 'tons' }],
+            requirementRows: [{ item: 'Gitti', qty: 2, unit: 'tippers' }, { item: 'Baluwa', qty: 1, unit: 'tipper' }],
+            problems: 'Low baluwa stock before dhalan',
+            manpowerNote: '12 mistri/labor',
+          },
+          {
+            id: 'r2',
+            date: '2026-12-27',
+            projectId: 'p2',
+            workItems: ['Column shuttering'],
+            problems: 'Waiting for drawing',
+          },
+          {
+            id: 'r3',
+            date: '2026-12-26',
+            projectId: 'p2',
+            workItems: ['Starter concrete'],
+            problems: 'No cement',
+          },
+          // Older than 7 days — should NOT be in sevenDayTrends, but SHOULD still give lastReportDate for missingTodayReports
+          {
+            id: 'r4',
+            date: '2026-12-10',
+            projectId: 'p3',
+            workItems: ['Excavation'],
+          },
+          // Extra reports to verify max 7 days cap per project
+          ...Array.from({ length: 8 }, (_, idx) => ({
+            id: `r-cap-${idx}`,
+            date: `2026-12-${String(29 - idx).padStart(2, '0')}`,
+            projectId: 'p1',
+            workItems: [`Day task ${idx}`],
+          })),
+        ],
+        records: [],
+      },
+      stockAll: {
+        asOf: '2026-12-30T07:50:00Z',
+        transfersWaiting: 1,
+        materials: [
+          {
+            key: 'baluwa',
+            name: 'Baluwa',
+            unit: 'tippers',
+            category: 'Aggregate',
+            total: 0,
+            minimum: 2,
+            siteCount: 1,
+            sites: { p1: 0 },
+          },
+        ],
+      },
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2026-12-30', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  // Full 48h report extraction
+  const todayRep = digest.reports.find((r) => r.id === 'r1');
+  assert.ok(todayRep);
+  assert.deepEqual(todayRep.workItems, ['1st floor slab dhalan prep (In Progress)', 'Rebar tying']);
+  assert.equal(todayRep.receivedSummary, 'OPC Cement 100 bags');
+  assert.equal(todayRep.consumedSummary, 'TMT 12mm 1.5 tons');
+  assert.deepEqual(todayRep.requirementItems, ['Gitti 2 tippers', 'Baluwa 1 tipper']);
+
+  // Deterministic missingTodayReports + daysSinceLastReport
+  assert.equal(digest.metrics.missingReportsCount, 2);
+  assert.ok(digest.missingTodayReports);
+  assert.equal(digest.missingTodayReports.length, 2);
+  assert.equal(digest.missingTodayReports[0].project, 'Khumaltar Site');
+  assert.equal(digest.missingTodayReports[0].daysSinceLastReport, 20);
+  assert.equal(digest.missingTodayReports[1].project, 'Gatthaghar Villa');
+  assert.equal(digest.missingTodayReports[1].daysSinceLastReport, 3);
+
+  // 7-day trend compaction & bounds (max 7 days/project)
+  assert.ok(digest.sevenDayTrends);
+  const gatTrend = digest.sevenDayTrends.find((t) => t.project === 'Gatthaghar Villa');
+  assert.ok(gatTrend);
+  assert.equal(gatTrend.problemDays7d, 2);
+  assert.equal(gatTrend.reportCount7d, 2);
+  const kauTrend = digest.sevenDayTrends.find((t) => t.project === 'Kaushaltar Residence');
+  assert.ok(kauTrend);
+  assert.equal(kauTrend.days.length, 7); // capped at 7
+  assert.equal(digest.sevenDayTrends.find((t) => t.project === 'Khumaltar Site'), undefined);
+
+  // Fallback PM briefing includes missing reports, engineer WhatsApp messages, Simon brief, and Procurement list
+  const pmSites = [
+    { id: 'site-kaushaltar', name: 'Kaushaltar', engineer_name: 'Prabin R.' },
+    { id: 'site-gatthaghar', name: 'Gatthaghar', engineer_name: 'Rojal' },
+    { id: 'site-khumaltar', name: 'Khumaltar', engineer_name: 'Milan' },
+  ];
+  const fallback = buildFallbackErpInsights(digest, '503 overload', pmSites);
+  assert.ok(fallback.pmBriefing.redFlags.some((f) => f.category === 'Missing Report' && f.siteId === 'site-khumaltar'));
+  assert.ok(fallback.pmBriefing.redFlags.some((f) => f.category === 'Material Risk' && f.severity === 'Critical'));
+  const rojalDir = fallback.pmBriefing.engineerDirectives.find((d) => d.engineer === 'Rojal');
+  assert.ok(rojalDir);
+  assert.match(rojalDir.whatsappMessage, /Gatthaghar Villa/);
+  assert.match(rojalDir.whatsappMessage, /pani halne|saria|dhalan|mistri/i);
+  assert.match(fallback.pmBriefing.simonBrief.copyText, /JCG Daily Update/);
+  assert.match(fallback.pmBriefing.procurementList.copyText, /Baluwa/);
+});
+
+test('matchProjectToSiteId and sanitizePmBriefing validate site IDs, categories, and backward compatibility', async () => {
+  const { matchProjectToSiteId, sanitizePmBriefing } = await import('./erp-server.ts');
+  const sites = [
+    { id: 'site-kaushaltar', name: 'Kaushaltar', engineer_name: 'Prabin R.' },
+    { id: 'site-kapan', name: 'Kapan', engineer_name: 'Prabin R.' },
+  ];
+
+  assert.equal(matchProjectToSiteId('Kaushaltar Residence', sites), 'site-kaushaltar');
+  assert.equal(matchProjectToSiteId('kapan', sites), 'site-kapan');
+  assert.equal(matchProjectToSiteId('Unknown Site XYZ', sites), '');
+
+  const legacyDigest = buildCompactErpDigest(
+    {
+      state: { workspace: { projects: [] }, reports: [], records: [] },
+      stockAll: null,
+      notifications: null,
+      weeklyReports: null,
+      verification: null,
+      leave: null,
+      managerAttendance: null,
+    },
+    { now: new Date('2026-12-30T08:00:00Z'), timeZone: 'Asia/Kathmandu' }
+  );
+  const fb = buildFallbackErpInsights(legacyDigest, undefined, sites);
+
+  const sanitized = sanitizePmBriefing(
+    {
+      red_flags: [
+        {
+          severity: 'Critical',
+          category: 'Quality / Curing',
+          project: 'Kaushaltar Residence',
+          siteId: 'bogus-id',
+          engineer: 'Prabin R.',
+          title: '1st floor slab dhalan needs curing timer',
+          evidence: 'Reported in WhatsApp & DSR',
+          assumption: 'No active timer found',
+          suggestedActionType: 'timer',
+          suggestedTitle: '1st floor slab curing',
+          suggestedElementType: 'Slab',
+          suggestedElementLabel: '1st Floor Slab',
+          suggestedCastDate: '2026-12-30',
+        },
+        {
+          severity: 'INVALID_SEV',
+          category: 'INVALID_CAT',
+          project: 'Kapan',
+          siteId: '',
+          engineer: 'Prabin R.',
+          title: 'Low sand stock',
+          evidence: 'Only 1 tipper',
+          assumption: 'May halt jodai',
+          suggestedActionType: 'INVALID_ACTION',
+          suggestedTitle: 'Order sand',
+          blockerCategory: 'Material',
+        },
+      ],
+      cross_check_findings: [
+        { type: 'Mismatch', project: 'Kaushaltar', detail: 'Pour on WA missing in ERP' },
+      ],
+    },
+    legacyDigest,
+    fb.pmBriefing,
+    sites
+  );
+
+  assert.equal(sanitized.redFlags.length, 2);
+  assert.equal(sanitized.redFlags[0].siteId, 'site-kaushaltar'); // bogus ID replaced by matched site
+  assert.equal(sanitized.redFlags[0].suggestedElementType, 'Slab');
+  assert.equal(sanitized.redFlags[1].siteId, 'site-kapan');
+  assert.equal(sanitized.redFlags[1].severity, 'Medium'); // invalid clamped
+  assert.equal(sanitized.redFlags[1].category, 'Slow Progress / Manpower'); // invalid clamped
+  assert.equal(sanitized.redFlags[1].suggestedActionType, 'note'); // invalid clamped
+  assert.equal(sanitized.crossCheckFindings.length, 1);
+  assert.equal(sanitized.crossCheckFindings[0].type, 'Mismatch');
+});

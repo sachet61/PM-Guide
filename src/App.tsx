@@ -1106,7 +1106,14 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'erp' && <ErpInsightsTab useSupabase={useSupabase} />}
+              {activeTab === 'erp' && (
+                <ErpInsightsTab
+                  useSupabase={useSupabase}
+                  sites={workspace.sites}
+                  logDate={logDate}
+                  onApplyActions={handleApplyAiActions}
+                />
+              )}
 
               {activeTab === 'history' && (
                 <HistoryTab
