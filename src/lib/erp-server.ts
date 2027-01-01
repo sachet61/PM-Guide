@@ -55,7 +55,13 @@ import {
   type ErpSiteSuggestedAction,
   type ErpSuggestedActionType,
 } from './jadan-erp.ts';
+import {
+  buildAllErpSnapshotRagChunks,
+  buildErpSiteRagChunk,
+  trimAtWordBoundary,
+} from './erp-rag.ts';
 import { CURING_RULES, HOLD_POINTS, JCG_SPECS } from './jcg-standards.ts';
+import { upsertKnowledgeChunks } from './rag-server.ts';
 import { loadServerAppSettings } from './settings-server.ts';
 import {
   getGenerationConfigForModel,
@@ -2498,7 +2504,9 @@ export function sanitizeSiteAnalysis(
             ? { estimatedCastDate: fallback.latestReportDate }
             : {}),
         summary:
-          typeof rawConcrete.summary === 'string' ? rawConcrete.summary.trim().slice(0, 220) : '',
+          typeof rawConcrete.summary === 'string'
+            ? trimAtWordBoundary(rawConcrete.summary, 600)
+            : '',
       }
     : fallback.concreteDetected;
 
@@ -2519,18 +2527,18 @@ export function sanitizeSiteAnalysis(
         status: matStatus,
         summary:
           typeof rawMat.summary === 'string' && rawMat.summary.trim()
-            ? rawMat.summary.trim().slice(0, 240)
+            ? trimAtWordBoundary(rawMat.summary, 600)
             : fallback.materialCheck.summary,
-        keyQuantities: sanitizeStringArray(rawMat.keyQuantities, 8, 80),
+        keyQuantities: sanitizeStringArray(rawMat.keyQuantities, 12, 120),
       }
     : fallback.materialCheck;
 
   const checklist: ErpSiteAnalysisChecklistItem[] = [];
   if (Array.isArray(parsed.checklist)) {
-    for (const entry of parsed.checklist.slice(0, 6)) {
+    for (const entry of parsed.checklist.slice(0, 10)) {
       if (!entry || typeof entry !== 'object') continue;
       const o = entry as Record<string, unknown>;
-      const text = typeof o.text === 'string' ? o.text.trim().slice(0, 220) : '';
+      const text = typeof o.text === 'string' ? trimAtWordBoundary(o.text, 500) : '';
       if (!text) continue;
       checklist.push({
         source: o.source === 'SOP' ? 'SOP' : 'AI Advice',
@@ -2544,10 +2552,10 @@ export function sanitizeSiteAnalysis(
 
   const watchOuts: ErpSiteAnalysisWatchOut[] = [];
   if (Array.isArray(parsed.watchOuts)) {
-    for (const entry of parsed.watchOuts.slice(0, 5)) {
+    for (const entry of parsed.watchOuts.slice(0, 8)) {
       if (!entry || typeof entry !== 'object') continue;
       const o = entry as Record<string, unknown>;
-      const text = typeof o.text === 'string' ? o.text.trim().slice(0, 220) : '';
+      const text = typeof o.text === 'string' ? trimAtWordBoundary(o.text, 500) : '';
       if (!text) continue;
       watchOuts.push({
         source: o.source === 'SOP' ? 'SOP' : 'AI Advice',
@@ -2558,18 +2566,18 @@ export function sanitizeSiteAnalysis(
 
   const suggestedActions: ErpSiteSuggestedAction[] = [];
   if (Array.isArray(parsed.suggestedActions)) {
-    for (const entry of parsed.suggestedActions.slice(0, 4)) {
+    for (const entry of parsed.suggestedActions.slice(0, 6)) {
       if (!entry || typeof entry !== 'object') continue;
       const o = entry as Record<string, unknown>;
       const type =
         o.type === 'timer' || o.type === 'blocker' || o.type === 'note' ? o.type : 'note';
-      const title = typeof o.title === 'string' ? o.title.trim().slice(0, 120) : '';
+      const title = typeof o.title === 'string' ? trimAtWordBoundary(o.title, 180) : '';
       if (!title) continue;
       suggestedActions.push({
         type,
         title,
         ...(typeof o.reason === 'string' && o.reason.trim()
-          ? { reason: o.reason.trim().slice(0, 180) }
+          ? { reason: trimAtWordBoundary(o.reason, 400) }
           : {}),
         ...(VALID_BLOCKER_CATEGORIES.has(o.blockerCategory as NonNullable<ErpSiteSuggestedAction['blockerCategory']>)
           ? { blockerCategory: o.blockerCategory as ErpSiteSuggestedAction['blockerCategory'] }
@@ -2578,7 +2586,7 @@ export function sanitizeSiteAnalysis(
           ? { elementType: o.elementType as ErpSiteSuggestedAction['elementType'] }
           : {}),
         ...(typeof o.elementLabel === 'string' && o.elementLabel.trim()
-          ? { elementLabel: o.elementLabel.trim().slice(0, 80) }
+          ? { elementLabel: trimAtWordBoundary(o.elementLabel, 100) }
           : {}),
         ...(typeof o.castDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(o.castDate.trim())
           ? { castDate: o.castDate.trim() }
@@ -2593,20 +2601,20 @@ export function sanitizeSiteAnalysis(
     modelUsed,
     shiftedInterpretation:
       typeof parsed.shiftedInterpretation === 'string' && parsed.shiftedInterpretation.trim()
-        ? parsed.shiftedInterpretation.trim().slice(0, 280)
+        ? trimAtWordBoundary(parsed.shiftedInterpretation, 1600)
         : fallback.shiftedInterpretation,
     headline:
       typeof parsed.headline === 'string' && parsed.headline.trim()
-        ? parsed.headline.trim().slice(0, 110)
+        ? trimAtWordBoundary(parsed.headline, 200)
         : fallback.headline,
     priorityTag,
     stageSummary:
       typeof parsed.stageSummary === 'string' && parsed.stageSummary.trim()
-        ? parsed.stageSummary.trim().slice(0, 140)
+        ? trimAtWordBoundary(parsed.stageSummary, 300)
         : fallback.stageSummary,
     matchedSopCodes:
-      sanitizeStringArray(parsed.matchedSopCodes, 6, 28).length > 0
-        ? sanitizeStringArray(parsed.matchedSopCodes, 6, 28)
+      sanitizeStringArray(parsed.matchedSopCodes, 8, 28).length > 0
+        ? sanitizeStringArray(parsed.matchedSopCodes, 8, 28)
         : fallback.matchedSopCodes,
     concreteDetected,
     materialCheck,
@@ -2614,7 +2622,7 @@ export function sanitizeSiteAnalysis(
     watchOuts: watchOuts.length > 0 ? watchOuts : fallback.watchOuts,
     engineerDirective:
       typeof parsed.engineerDirective === 'string' && parsed.engineerDirective.trim()
-        ? parsed.engineerDirective.trim().slice(0, 340)
+        ? trimAtWordBoundary(parsed.engineerDirective, 1000)
         : fallback.engineerDirective,
     suggestedActions: suggestedActions.length > 0 ? suggestedActions : fallback.suggestedActions,
   };
@@ -3057,12 +3065,45 @@ export async function handleErpSyncRequest(params: {
       };
     }
 
+    // Non-fatal auto-sync into Hybrid RAG (erp source_type)
+    let ragIndexedCount = 0;
+    let ragEmbeddedCount = 0;
+    let ragSchemaReady = true;
+    try {
+      const keyState = await getWorkingAiKeyStateFromDb(sb, apiKeys.length);
+      const ragChunks = buildAllErpSnapshotRagChunks(
+        rawDigestToStore,
+        digest.snapshotDate,
+        pmContext.sites
+      );
+      const ragRes = await upsertKnowledgeChunks({
+        sb,
+        chunks: ragChunks,
+        failover: {
+          keys: apiKeys,
+          dbActiveIndex: keyState.activeIndex,
+          dbCooldowns: keyState.cooldowns,
+          deadlineMs: Date.now() + 8_000,
+          maxAttempts: Math.min(2, apiKeys.length),
+          trackCooldowns: false,
+        },
+      });
+      ragIndexedCount = ragRes.upserted;
+      ragEmbeddedCount = ragRes.embedded;
+      ragSchemaReady = ragRes.schemaReady;
+    } catch {
+      // Non-fatal: snapshot already saved
+    }
+
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
       body: {
         schemaReady: true,
         snapshot: insertRes.data,
+        ragIndexedCount,
+        ragEmbeddedCount,
+        ragSchemaReady,
         ...(modelUsed ? { modelUsed, primaryModel, fallbackUsed } : {}),
         ...(aiWarning ? { aiWarning } : {}),
         ...(digest.warnings.length > 0 ? { erpWarnings: digest.warnings } : {}),
@@ -3595,6 +3636,36 @@ async function handleErpAnalyzeSingleSite(params: {
     }
   }
 
+  // Non-fatal single-site upsert into Hybrid RAG (erp source_type)
+  let ragIndexedCount = 0;
+  let ragSchemaReady = true;
+  try {
+    const ragKeyState = await getWorkingAiKeyStateFromDb(sb, apiKeys.length);
+    const siteChunk = buildErpSiteRagChunk({
+      snapshotDate: digest.snapshotDate,
+      project,
+      analysis: siteAnalysis,
+      history: siteHistory,
+      pmSites: pmContext.sites,
+    });
+    const ragRes = await upsertKnowledgeChunks({
+      sb,
+      chunks: [siteChunk],
+      failover: {
+        keys: apiKeys,
+        dbActiveIndex: ragKeyState.activeIndex,
+        dbCooldowns: ragKeyState.cooldowns,
+        deadlineMs: Date.now() + 4_500,
+        maxAttempts: Math.min(2, apiKeys.length),
+        trackCooldowns: false,
+      },
+    });
+    ragIndexedCount = ragRes.upserted;
+    ragSchemaReady = ragRes.schemaReady;
+  } catch {
+    // Non-fatal: site analysis is already saved
+  }
+
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
@@ -3605,6 +3676,8 @@ async function handleErpAnalyzeSingleSite(params: {
       siteAnalysis,
       modelUsed,
       slotIndex,
+      ragIndexedCount,
+      ragSchemaReady,
       ...(aiWarning ? { aiWarning } : {}),
     },
   };
@@ -3762,11 +3835,13 @@ async function handleErpFinalizeDispatch(params: {
           daysAgo: a.daysSinceLastReport,
           todayMissing: a.isTodayDsrMissing,
           headline: a.headline,
-          shifted: a.shiftedInterpretation.slice(0, 140),
+          shifted: trimAtWordBoundary(a.shiftedInterpretation, 450),
           concrete: a.concreteDetected.detected ? a.concreteDetected.elementLabel || 'Yes' : 'No',
-          stock: `${a.materialCheck.status}: ${a.materialCheck.summary.slice(0, 90)}`,
-          sop: a.matchedSopCodes.slice(0, 3),
-          topChecks: a.checklist.slice(0, 2).map((c) => `[${c.source}] ${c.text.slice(0, 90)}`),
+          stock: `${a.materialCheck.status}: ${trimAtWordBoundary(a.materialCheck.summary, 200)}`,
+          sop: a.matchedSopCodes.slice(0, 5),
+          topChecks: a.checklist
+            .slice(0, 4)
+            .map((c) => `[${c.source}] ${trimAtWordBoundary(c.text, 200)}`),
         };
       });
 
@@ -3894,12 +3969,45 @@ async function handleErpFinalizeDispatch(params: {
       };
     }
 
+    // Non-fatal auto-sync into Hybrid RAG (overview + routes + all active sites)
+    let ragIndexedCount = 0;
+    let ragEmbeddedCount = 0;
+    let ragSchemaReady = true;
+    try {
+      const ragKeyState = await getWorkingAiKeyStateFromDb(sb, apiKeys.length);
+      const ragChunks = buildAllErpSnapshotRagChunks(
+        finalDigest,
+        digest.snapshotDate,
+        pmContext.sites
+      );
+      const ragRes = await upsertKnowledgeChunks({
+        sb,
+        chunks: ragChunks,
+        failover: {
+          keys: apiKeys,
+          dbActiveIndex: ragKeyState.activeIndex,
+          dbCooldowns: ragKeyState.cooldowns,
+          deadlineMs: Date.now() + 10_000,
+          maxAttempts: Math.min(2, apiKeys.length),
+          trackCooldowns: false,
+        },
+      });
+      ragIndexedCount = ragRes.upserted;
+      ragEmbeddedCount = ragRes.embedded;
+      ragSchemaReady = ragRes.schemaReady;
+    } catch {
+      // Non-fatal: finalized ERP snapshot is already saved
+    }
+
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
       body: {
         schemaReady: true,
         snapshot: updRes.data,
+        ragIndexedCount,
+        ragEmbeddedCount,
+        ragSchemaReady,
         ...(modelUsed ? { modelUsed, fallbackUsed } : {}),
         ...(aiWarning ? { aiWarning } : {}),
       },

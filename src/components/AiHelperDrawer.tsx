@@ -53,8 +53,8 @@ interface AiHelperDrawerProps {
 
 const QUICK_PROMPTS = [
   "What's incomplete today?",
-  'Mark morning launch PPE and photos done',
-  'Add tomorrow priority: inspect Sallaghari site',
+  'Summarize latest ERP reports, missing DSRs & low stock',
+  'Which sites had concrete pours or column work recently?',
   'Summarize today for Simon / WhatsApp',
 ];
 
@@ -454,8 +454,8 @@ export function AiHelperDrawer({
                       Update logs &amp; plan today in plain English
                     </p>
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      Ask what&apos;s left today, mark routine or site checks done, add
-                      notes, log blockers, or draft Simon&apos;s summary. Proposed edits
+                      Ask about today&apos;s workspace, the latest ERP snapshot, past DSRs,
+                      engineer routes, stock levels, or WhatsApp history. Proposed edits
                       always ask for your tap before saving.
                     </p>
                   </div>

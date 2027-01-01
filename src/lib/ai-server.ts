@@ -25,6 +25,10 @@ import {
 import { selectRelevantSkills } from './jcg-skills.ts';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
+  formatDirectErpBriefingForAi,
+  type ErpSnapshotLikeForAi,
+} from './erp-rag.ts';
+import {
   formatRagHitsForPrompt,
   retrieveRelevantPmContext,
 } from './rag-server.ts';
@@ -63,7 +67,9 @@ const SYSTEM_INSTRUCTION = [
   "- To add a blocker: emit create_blocker with exact siteId, category, concise title, assignedTo (default to that site's engineer), and optional dueDate (YYYY-MM-DD).",
   '- To resolve an existing blocker: emit resolve_blocker with the exact blockerId from openBlockers.',
   '- To start a curing/de-shuttering timer: emit create_curing_timer with exact siteId, elementType (Slab, Staircase, Column/Beam, Wall/Plaster, Beam-Wall Joint), elementLabel, and castDate (YYYY-MM-DD).',
-  'If the user is asking a question (e.g., what is incomplete today) or requesting a summary (e.g., WhatsApp/Simon draft), answer clearly in plain text inside `reply` and leave `actions` empty.',
+  'You have access to: (1) WORKSPACE_SNAPSHOT_JSON (active day routine, site checks, site notes `pmNote`/`auditNote`, daily summaries, open blockers, active curing timers, recent WhatsApp recap), (2) LATEST_ERP_SNAPSHOT (latest synced Jadan ERP metrics, engineer dispatch routes, active site statuses, concrete pours, stock levels, pending approvals), (3) HISTORICAL_RAG_CONTEXT (multi-week hybrid search matches labeled `erp`, `whatsapp`, `daily_summary`, `blocker`, or `sop`), and (4) ACTIVE_CONSTRUCTION_SKILLS (JCG SOPs).',
+  'When answering questions about ERP reports, engineer schedules, concrete pours, stock levels, approvals, or WhatsApp history, cite the exact report/snapshot date (e.g., "from 2026-12-31 DSR") and explicitly flag when today\'s DSR is missing/stale.',
+  'If the user is asking a question (e.g., what is incomplete today, Thimi cement stock, who visits what site) or requesting a summary (e.g., WhatsApp/Simon draft), answer clearly in plain text inside `reply` and leave `actions` empty.',
   'When proposing actions, keep `reply` brief (1-3 sentences) summarizing what you prepared for review. Do not claim edits are already saved because the user taps Apply to confirm.',
 ].join('\n');
 
@@ -375,28 +381,41 @@ export function normalizeAndValidateSnapshot(
       ? (s.dailySummary as Record<string, unknown>)
       : {};
 
+  const normalizedSites = sites.map((item) => {
+    const o = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    return {
+      ...(o as unknown as AiWorkspaceSnapshot['sites'][number]),
+      ...(typeof o.pmNote === 'string' && o.pmNote.trim()
+        ? { pmNote: o.pmNote.trim().slice(0, 260) }
+        : {}),
+      ...(typeof o.auditNote === 'string' && o.auditNote.trim()
+        ? { auditNote: o.auditNote.trim().slice(0, 200) }
+        : {}),
+    };
+  });
+
   return {
     tooLarge: false,
     snapshot: {
       logDate,
       routineItems: routineItems as AiWorkspaceSnapshot['routineItems'],
-      sites: sites as AiWorkspaceSnapshot['sites'],
+      sites: normalizedSites,
       dailySummary: {
         generalLog:
-          typeof summaryObj.generalLog === 'string' ? summaryObj.generalLog.slice(0, 350) : '',
+          typeof summaryObj.generalLog === 'string' ? summaryObj.generalLog.slice(0, 500) : '',
         ceoSimonNotes:
           typeof summaryObj.ceoSimonNotes === 'string'
-            ? summaryObj.ceoSimonNotes.slice(0, 350)
+            ? summaryObj.ceoSimonNotes.slice(0, 500)
             : '',
         tomorrowPriorities:
           typeof summaryObj.tomorrowPriorities === 'string'
-            ? summaryObj.tomorrowPriorities.slice(0, 350)
+            ? summaryObj.tomorrowPriorities.slice(0, 500)
             : '',
       },
       openBlockers: openBlockers as AiWorkspaceSnapshot['openBlockers'],
       activeTimers: activeTimers as AiWorkspaceSnapshot['activeTimers'],
       ...(typeof s.recentWhatsappContext === 'string' && s.recentWhatsappContext.trim()
-        ? { recentWhatsappContext: s.recentWhatsappContext.trim().slice(0, 1000) }
+        ? { recentWhatsappContext: s.recentWhatsappContext.trim().slice(0, 1800) }
         : {}),
     },
   };
@@ -598,14 +617,44 @@ export async function handleAiChatRequest(params: {
   // Start overall 52s request deadline before DB/RAG lookups so we always finish cleanly before Vercel's 60s cap.
   const requestDeadline = Date.now() + AI_SERVER_TIMEOUT_MS;
   const sbChat = createServiceSupabaseClient();
-  const keyState = await getWorkingAiKeyStateFromDb(sbChat, apiKeys.length);
+  // Load DB key state + latest ERP snapshot in parallel (bounded 2.5s timeout on ERP read)
+  const loadLatestErpSnapshot = async (): Promise<ErpSnapshotLikeForAi | null> => {
+    if (!sbChat) return null;
+    try {
+      const res = await withTimeout(
+        async (signal) => {
+          const q = sbChat
+            .from('erp_daily_snapshots')
+            .select('snapshot_date, created_at, raw_digest')
+            .order('created_at', { ascending: false })
+            .limit(1);
+          const maybeAbort =
+            typeof (q as { abortSignal?: (s: AbortSignal) => typeof q }).abortSignal === 'function'
+              ? (q as { abortSignal: (s: AbortSignal) => typeof q }).abortSignal(signal)
+              : q;
+          return maybeAbort;
+        },
+        2_500
+      );
+      if (res.error || !Array.isArray(res.data) || res.data.length === 0) return null;
+      return res.data[0] as ErpSnapshotLikeForAi;
+    } catch {
+      return null;
+    }
+  };
 
-  // Phase 3 Hybrid RAG: retrieve relevant past WhatsApp/summary/blocker/SOP chunks
+  const [keyState, latestErpRow] = await Promise.all([
+    getWorkingAiKeyStateFromDb(sbChat, apiKeys.length),
+    loadLatestErpSnapshot(),
+  ]);
+  const latestErpBlock = formatDirectErpBriefingForAi(latestErpRow, 4800);
+
+  // Expanded Hybrid RAG: retrieve up to 12 past ERP/WhatsApp/summary/blocker/SOP chunks
   // Tightly capped (4s, max 2 keys, trackCooldowns: false) so embedding latency/quotas never burn or cool down chat keys.
   const ragRes = await retrieveRelevantPmContext({
     sb: sbChat,
     queryText: message,
-    matchCount: 6,
+    matchCount: 12,
     failover: {
       keys: apiKeys,
       dbActiveIndex: keyState.activeIndex,
@@ -615,11 +664,12 @@ export async function handleAiChatRequest(params: {
       trackCooldowns: false,
     },
   }).catch(() => ({ hits: [], schemaReady: false, usedVector: false }));
-  const ragBlock = formatRagHitsForPrompt(ragRes.hits, 1400);
+  const ragBlock = formatRagHitsForPrompt(ragRes.hits, 3800);
 
   const promptInput = [
     `ACTIVE_LOG_DATE: ${snapshot.logDate}`,
     `WORKSPACE_SNAPSHOT_JSON: ${JSON.stringify(snapshot)}`,
+    ...(latestErpBlock ? [`LATEST_ERP_SNAPSHOT:\n${latestErpBlock}`] : []),
     ...(skills.promptBlock ? [`ACTIVE_CONSTRUCTION_SKILLS:\n${skills.promptBlock}`] : []),
     ...(ragBlock ? [`HISTORICAL_RAG_CONTEXT:\n${ragBlock}`] : []),
     `RECENT_CHAT:\n${

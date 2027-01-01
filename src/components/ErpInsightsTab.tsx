@@ -765,12 +765,15 @@ export function ErpInsightsTab({
           error?: string;
           snapshot?: ErpSnapshotRow;
           aiWarning?: string;
+          ragIndexedCount?: number;
+          ragEmbeddedCount?: number;
+          ragSchemaReady?: boolean;
         };
         if (!resp.ok) {
           setWarningMessage(
             json.error || 'Per-site analyses saved, but final schedule synthesis failed.'
           );
-          return false;
+          return { ok: false, ragNote: '' };
         }
         if (json.snapshot) {
           const saved = json.snapshot;
@@ -779,15 +782,29 @@ export function ErpInsightsTab({
           setPinsDirty(false);
           setHistory((prev) => [saved, ...prev.filter((row) => row.id !== saved.id)].slice(0, 20));
         }
+        let ragNote = '';
+        if (json.ragSchemaReady === false) {
+          setWarningMessage((prev) => {
+            const note =
+              'RAG sync needs one-time SQL update: run supabase/migrations/20261231_rag_erp_source_type.sql in Supabase SQL Editor.';
+            return prev ? `${prev} · ${note}` : note;
+          });
+        } else if (typeof json.ragIndexedCount === 'number' && json.ragIndexedCount > 0) {
+          ragNote = ` · Synced ${json.ragIndexedCount} ERP chunks to RAG${
+            typeof json.ragEmbeddedCount === 'number' && json.ragEmbeddedCount > 0
+              ? ` (${json.ragEmbeddedCount} embedded)`
+              : ''
+          }`;
+        }
         if (json.aiWarning) {
           setWarningMessage((prev) =>
             prev ? `${prev} · Schedule note: ${json.aiWarning}` : `Schedule note: ${json.aiWarning}`
           );
         }
-        return true;
+        return { ok: true, ragNote };
       } catch {
         setWarningMessage('Per-site analyses saved, but schedule rebuild timed out.');
-        return false;
+        return { ok: false, ragNote: '' };
       } finally {
         window.clearTimeout(timer);
         setFinalizing(false);
@@ -944,7 +961,7 @@ export function ErpInsightsTab({
         );
       }
 
-      await runFinalizeDispatch(snapshotId, manualPins);
+      const finalized = await runFinalizeDispatch(snapshotId, manualPins);
       setQueueState((prev) => ({
         ...prev,
         active: false,
@@ -952,9 +969,10 @@ export function ErpInsightsTab({
         currentSite: '',
       }));
       setSuccessMessage(
-        failedCount > 0
-          ? `Analyzed ${names.length - failedCount}/${names.length} sites and rebuilt engineer schedule.`
-          : `Analyzed all ${names.length} site(s) step-by-step and built today's engineer schedule.`
+        (failedCount > 0
+          ? `Analyzed ${names.length - failedCount}/${names.length} sites and rebuilt engineer schedule`
+          : `Analyzed all ${names.length} site(s) step-by-step and built today's engineer schedule`) +
+          `${finalized.ragNote}.`
       );
     },
     [analyzeOneSiteRequest, manualPins, runFinalizeDispatch]
@@ -1079,10 +1097,12 @@ export function ErpInsightsTab({
     if (!activeSnapshot || finalizing || queueState.active) return;
     setErrorMessage(null);
     setSuccessMessage(null);
-    const ok = await runFinalizeDispatch(activeSnapshot.id, manualPins);
+    const finalized = await runFinalizeDispatch(activeSnapshot.id, manualPins);
     setQueueState((prev) => ({ ...prev, active: false, stage: 'done', currentSite: '' }));
-    if (ok) {
-      setSuccessMessage("Rebuilt today's engineer schedule from saved per-site analyses.");
+    if (finalized.ok) {
+      setSuccessMessage(
+        `Rebuilt today's engineer schedule from saved per-site analyses${finalized.ragNote}.`
+      );
     }
   };
 
@@ -1989,11 +2009,16 @@ export function ErpInsightsTab({
                                 )}
 
                                 {slotAnalysis?.concreteDetected.detected && (
-                                  <p className="text-[11px] text-[#C2410C] font-semibold">
+                                  <p className="text-[11px] text-[#C2410C] font-semibold leading-relaxed">
                                     Concrete: {slotAnalysis.concreteDetected.elementLabel || 'Pour detected'}
                                     {slotAnalysis.concreteDetected.estimatedCastDate
                                       ? ` (est. ${slotAnalysis.concreteDetected.estimatedCastDate})`
                                       : ''}
+                                    {slotAnalysis.concreteDetected.summary ? (
+                                      <span className="font-normal text-slate-700">
+                                        {` — ${slotAnalysis.concreteDetected.summary}`}
+                                      </span>
+                                    ) : null}
                                   </p>
                                 )}
 
@@ -2012,8 +2037,8 @@ export function ErpInsightsTab({
                                 )}
 
                                 {slotAnalysis ? (
-                                  <ul className="space-y-0.5 text-xs text-slate-600 leading-relaxed pl-1">
-                                    {slotAnalysis.checklist.slice(0, 3).map((item, idx) => (
+                                  <ul className="space-y-1 text-xs text-slate-600 leading-relaxed pl-1">
+                                    {slotAnalysis.checklist.map((item, idx) => (
                                       <li key={idx}>
                                         <span
                                           className={`font-mono text-[10px] font-bold uppercase mr-1.5 ${
@@ -2040,6 +2065,30 @@ export function ErpInsightsTab({
                                       ))}
                                     </ul>
                                   )
+                                )}
+
+                                {slotAnalysis?.engineerDirective && (
+                                  <p className="text-[11px] text-slate-700 leading-relaxed">
+                                    <span className="font-semibold text-slate-900">Directive:</span>{' '}
+                                    {slotAnalysis.engineerDirective}
+                                  </p>
+                                )}
+
+                                {slotAnalysis && slotAnalysis.watchOuts.length > 0 && (
+                                  <ul className="space-y-0.5 text-[11px] text-slate-600 leading-relaxed pl-1 border-l-2 border-amber-300">
+                                    {slotAnalysis.watchOuts.map((w, idx) => (
+                                      <li key={idx} className="pl-2">
+                                        <span
+                                          className={`font-mono text-[10px] font-bold uppercase mr-1.5 ${
+                                            w.source === 'SOP' ? 'text-[#C2410C]' : 'text-amber-800'
+                                          }`}
+                                        >
+                                          {w.source}
+                                        </span>
+                                        {w.text}
+                                      </li>
+                                    ))}
+                                  </ul>
                                 )}
 
                                 {!slotAnalysis && slot.considerations.length > 0 && (

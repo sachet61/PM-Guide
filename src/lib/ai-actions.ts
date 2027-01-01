@@ -74,6 +74,8 @@ export interface AiWorkspaceSnapshot {
     engineer: string;
     focusTag: FocusTag;
     checks: Record<SiteToggleKey, boolean>;
+    pmNote?: string;
+    auditNote?: string;
   }[];
   dailySummary: {
     generalLog: string;
@@ -272,7 +274,7 @@ export function isNoteAlreadyInLogs(
 export const AI_MAX_MESSAGE_LEN = 1200;
 export const AI_MAX_HISTORY_TURNS = 6;
 export const AI_MAX_HISTORY_ITEM_LEN = 500;
-export const AI_MAX_SNAPSHOT_BYTES = 24_000;
+export const AI_MAX_SNAPSHOT_BYTES = 36_000;
 
 export function buildAiWorkspaceSnapshot(
   workspace: WorkspaceData,
@@ -305,6 +307,8 @@ export function buildAiWorkspaceSnapshot(
     ),
     sites: workspace.sites.slice(0, 20).map((site) => {
       const log = siteLogMap.get(site.id);
+      const pmNote = (log?.pm_log_note ?? '').trim().slice(0, 260);
+      const auditNote = (log?.audit_or_transfer_note ?? '').trim().slice(0, 200);
       return {
         id: site.id.slice(0, 64),
         name: site.name.slice(0, 50),
@@ -318,12 +322,14 @@ export function buildAiWorkspaceSnapshot(
           bill_stock_ok: log?.bill_stock_ok ?? false,
           tomorrow_ordered: log?.tomorrow_ordered ?? false,
         },
+        ...(pmNote ? { pmNote } : {}),
+        ...(auditNote ? { auditNote } : {}),
       };
     }),
     dailySummary: {
-      generalLog: (summary?.general_log ?? '').slice(0, 350),
-      ceoSimonNotes: (summary?.ceo_simon_sync_notes ?? '').slice(0, 350),
-      tomorrowPriorities: (summary?.tomorrow_priorities ?? '').slice(0, 350),
+      generalLog: (summary?.general_log ?? '').slice(0, 500),
+      ceoSimonNotes: (summary?.ceo_simon_sync_notes ?? '').slice(0, 500),
+      tomorrowPriorities: (summary?.tomorrow_priorities ?? '').slice(0, 500),
     },
     openBlockers: workspace.blockers
       .filter((b) => b.status === 'Open' || b.status === 'In Progress')
@@ -351,7 +357,7 @@ export function buildAiWorkspaceSnapshot(
         curingDays: t.curing_days,
       })),
     ...(extraWhatsappContext?.trim()
-      ? { recentWhatsappContext: extraWhatsappContext.trim().slice(0, 1000) }
+      ? { recentWhatsappContext: extraWhatsappContext.trim().slice(0, 1800) }
       : {}),
   };
 }

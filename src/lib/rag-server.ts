@@ -17,6 +17,8 @@ import {
   getWorkingAiKeyStateFromDb,
   persistWorkingAiKeyIndexNonBlocking,
 } from './gemini-keys-db.ts';
+import { buildAllErpSnapshotRagChunks, trimAtWordBoundary } from './erp-rag.ts';
+import type { ErpCompactDigest } from './jadan-erp.ts';
 import { CURING_RULES, HOLD_POINTS, ROUTINE_BLOCKS } from './jcg-standards.ts';
 
 export const RAG_EMBEDDING_MODEL = 'gemini-embedding-2';
@@ -25,9 +27,9 @@ export const RAG_EMBED_TIMEOUT_MS = DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS;
 export const RAG_RETRIEVE_TOTAL_TIMEOUT_MS = 4_000;
 export const RAG_RPC_TIMEOUT_MS = 3_000;
 export const RAG_SYNC_TIMEOUT_MS = 45_000;
-export const RAG_MAX_BACKFILL_BATCH = 12;
+export const RAG_MAX_BACKFILL_BATCH = 16;
 
-export type RagSourceType = 'whatsapp' | 'daily_summary' | 'blocker' | 'sop';
+export type RagSourceType = 'whatsapp' | 'daily_summary' | 'blocker' | 'sop' | 'erp';
 
 export interface RagChunkInput {
   sourceType: RagSourceType;
@@ -72,13 +74,16 @@ export function isMissingRagSchemaError(err: unknown): boolean {
     code === '42P01' ||
     code === '42883' ||
     code === 'PGRST205' ||
-    code === 'PGRST202'
+    code === 'PGRST202' ||
+    (code === '23514' && msg.includes('source_type'))
   ) {
     return true;
   }
   return (
     msg.includes('pm_knowledge_chunks') &&
-    (msg.includes('does not exist') || msg.includes('schema cache'))
+    (msg.includes('does not exist') ||
+      msg.includes('schema cache') ||
+      msg.includes('source_type_check'))
   ) || (
     msg.includes('match_pm_context') &&
     (msg.includes('does not exist') || msg.includes('schema cache'))
@@ -194,14 +199,15 @@ export function buildStaticSopChunks(): RagChunkInput[] {
 
 export function formatRagHitsForPrompt(
   hits: RagMatchHit[],
-  maxChars = 1500
+  maxChars = 3800
 ): string {
   if (!hits || hits.length === 0) return '';
   const lines: string[] = [];
   let total = 0;
   for (const hit of hits) {
     const tag = `[${hit.log_date || 'SOP'} | ${hit.source_type}]`;
-    const line = `${tag} ${hit.content.trim().slice(0, 320)}`;
+    const bodyLimit = hit.source_type === 'erp' ? 750 : 420;
+    const line = `${tag} ${trimAtWordBoundary(hit.content, bodyLimit)}`;
     if (total + line.length + 1 > maxChars) break;
     lines.push(line);
     total += line.length + 1;
@@ -224,7 +230,7 @@ export async function generateRagEmbedding(
   taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY',
   options?: { signal?: AbortSignal; rethrow?: boolean; timeoutMs?: number }
 ): Promise<string | null> {
-  const clean = text.trim().slice(0, 1200);
+  const clean = text.trim().slice(0, 1600);
   if (!clean) return null;
 
   const invoke = (signal?: AbortSignal) =>
@@ -283,7 +289,7 @@ async function generateRagEmbeddingWithFailover(params: {
     label = 'rag-embed',
   } = params;
 
-  const clean = text.trim().slice(0, 1200);
+  const clean = text.trim().slice(0, 1600);
   if (!clean) return null;
 
   if (failover?.keys && failover.keys.length > 0) {
@@ -367,7 +373,7 @@ export async function retrieveRelevantPmContext(params: {
           query_text: cleanQuery,
           query_embedding: queryEmbedding,
           filter_site_id: params.siteId ?? null,
-          match_count: Math.min(10, Math.max(1, params.matchCount ?? 6)),
+          match_count: Math.min(20, Math.max(1, params.matchCount ?? 8)),
         });
         const maybeAbort =
           typeof (rpc as { abortSignal?: (s: AbortSignal) => typeof rpc }).abortSignal ===
@@ -414,7 +420,7 @@ export async function upsertKnowledgeChunks(params: {
 }> {
   const cleanChunks = params.chunks
     .filter((c) => c.sourceId && c.content.trim().length > 0)
-    .slice(0, 15);
+    .slice(0, 25);
   if (cleanChunks.length === 0) {
     return { upserted: 0, embedded: 0, schemaReady: true };
   }
@@ -491,7 +497,7 @@ export async function upsertKnowledgeChunks(params: {
       source_id: chunk.sourceId,
       site_id: chunk.siteId ?? null,
       log_date: chunk.logDate ?? null,
-      content: chunk.content.trim().slice(0, 800),
+      content: trimAtWordBoundary(chunk.content, 1500),
       embedding,
       updated_at: new Date().toISOString(),
     });
@@ -613,7 +619,7 @@ export async function handleRagSyncRequest(params: {
     )
   );
 
-  const [sitesRes, waRes, sumRes, blockerRes] = await Promise.all([
+  const [sitesRes, waRes, sumRes, blockerRes, erpRes] = await Promise.all([
     sb.from('sites').select('id, name'),
     sb
       .from('whatsapp_inbox')
@@ -631,15 +637,22 @@ export async function handleRagSyncRequest(params: {
       .select('id, site_id, category, title, status, assigned_to, due_date, created_at')
       .order('created_at', { ascending: false })
       .limit(60),
+    sb
+      .from('erp_daily_snapshots')
+      .select('snapshot_date, raw_digest')
+      .order('created_at', { ascending: false })
+      .limit(14),
   ]);
 
   if (blockerRes.error) {
     console.warn('[rag-server][rag-sync] Failed to read blockers:', blockerRes.error.message);
   }
+  if (erpRes.error) {
+    console.warn('[rag-server][rag-sync] Failed to read ERP snapshots:', erpRes.error.message);
+  }
 
-  const siteNameMap = new Map(
-    ((sitesRes.data ?? []) as { id: string; name: string }[]).map((s) => [s.id, s.name])
-  );
+  const sitesList = (sitesRes.data ?? []) as { id: string; name: string }[];
+  const siteNameMap = new Map(sitesList.map((s) => [s.id, s.name]));
 
   const missing: RagChunkInput[] = [];
 
@@ -726,6 +739,28 @@ export async function handleRagSyncRequest(params: {
         aiWatchout: w.ai_watchout,
       }),
     });
+  }
+
+  // Deduplicate historical ERP snapshots by snapshot_date (newest created_at wins)
+  const seenErpDates = new Set<string>();
+  for (const snap of (erpRes.data ?? []) as {
+    snapshot_date: string;
+    raw_digest?: ErpCompactDigest | null;
+  }[]) {
+    if (!snap.snapshot_date || !snap.raw_digest || seenErpDates.has(snap.snapshot_date)) {
+      continue;
+    }
+    seenErpDates.add(snap.snapshot_date);
+    const erpChunks = buildAllErpSnapshotRagChunks(
+      snap.raw_digest,
+      snap.snapshot_date,
+      sitesList
+    );
+    for (const chunk of erpChunks) {
+      if (!existingKeys.has(`erp:${chunk.sourceId}`)) {
+        missing.push(chunk);
+      }
+    }
   }
 
   const batchToIndex = missing.slice(0, RAG_MAX_BACKFILL_BATCH);

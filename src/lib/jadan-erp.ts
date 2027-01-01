@@ -967,7 +967,7 @@ const KNOWN_SKIPPED_FALLBACK_KEYS = new Set([
   'photos', 'images', 'attachments', 'files', 'signature', 'signatures', 'token', 'cookie', 'password', 'secret', 'apiKey',
 ]);
 
-function extractRawFallbackText(obj: Record<string, unknown>, maxLen = 900): string {
+function extractRawFallbackText(obj: Record<string, unknown>, maxLen = 1400): string {
   const parts: string[] = [];
   for (const [k, v] of Object.entries(obj)) {
     if (KNOWN_SKIPPED_FALLBACK_KEYS.has(k)) continue;
@@ -982,12 +982,16 @@ function extractRawFallbackText(obj: Record<string, unknown>, maxLen = 900): str
     } else if (typeof v === 'number' || typeof v === 'boolean') {
       rendered = String(v);
     } else if (Array.isArray(v)) {
-      rendered = extractFlexibleLineItems(v, 8, 80).join('; ');
+      rendered = extractFlexibleLineItems(v, 10, 140).join('; ');
     } else if (typeof v === 'object') {
-      rendered = extractFlexibleLineItems(v, 8, 80).join('; ');
+      rendered = extractFlexibleLineItems(v, 10, 140).join('; ');
     }
     if (!rendered || rendered.length < 2) continue;
-    if (rendered.length > 260) rendered = `${rendered.slice(0, 260)}...`;
+    if (rendered.length > 600) {
+      const cut = rendered.slice(0, 599);
+      const sp = cut.lastIndexOf(' ');
+      rendered = `${(sp > 300 ? cut.slice(0, sp) : cut).trim()}…`;
+    }
     parts.push(`${k}: ${rendered}`);
     if (parts.join(' | ').length >= maxLen) break;
   }
@@ -1332,8 +1336,8 @@ export function buildCompactErpDigest(
         receivedItems,
         consumedItems,
         requirementItems,
-        receivedSummary: receivedSummary.slice(0, 180),
-        consumedSummary: consumedSummary.slice(0, 180),
+        receivedSummary: receivedSummary.slice(0, 400),
+        consumedSummary: consumedSummary.slice(0, 400),
         problems,
         decisions,
         reviewNote,
@@ -1383,10 +1387,10 @@ export function buildCompactErpDigest(
       bucket.days.push({
         date: dateStr,
         status: status || 'Unspecified',
-        workSummary: workItems.slice(0, 3).join('; ').slice(0, 120),
-        problems: problems.slice(0, 120),
-        manpowerNote: manpowerNote.slice(0, 80),
-        requirements: requirementItems.slice(0, 4),
+        workSummary: workItems.slice(0, 6).join('; ').slice(0, 320),
+        problems: problems.slice(0, 320),
+        manpowerNote: manpowerNote.slice(0, 160),
+        requirements: requirementItems.slice(0, 8),
       });
     }
 
