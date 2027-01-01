@@ -6,6 +6,7 @@ export const maxDuration = 60;
 interface VercelLikeRequest {
   method?: string;
   headers: Record<string, string | string[] | undefined>;
+  body?: unknown;
   socket?: { remoteAddress?: string };
 }
 
@@ -27,9 +28,14 @@ export default async function handler(
   }
 
   const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+  const bodyObj =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : undefined;
   const result = await handleErpSyncRequest({
     headers: req.headers,
     clientIp,
+    manualPins: bodyObj?.manualPins,
   });
 
   if (result.headers) {

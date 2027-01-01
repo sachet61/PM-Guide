@@ -137,9 +137,14 @@ async function startServer() {
 
   const erpSyncHandler = async (req: Request, res: Response) => {
     const clientIp = extractClientIp(req.headers, req.socket?.remoteAddress);
+    const bodyObj =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : undefined;
     const result = await handleErpSyncRequest({
       headers: req.headers,
       clientIp,
+      manualPins: bodyObj?.manualPins,
     });
     if (result.headers) {
       for (const [k, v] of Object.entries(result.headers)) {

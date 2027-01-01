@@ -110,9 +110,11 @@ export interface ErpRedFlag {
 export interface ErpDigestLastSiteReport {
   project: string;
   code: string;
+  location?: string;
   engineer: string;
   lastReportDate: string;
   daysSinceLastReport: number | null;
+  isTodayMissing?: boolean;
   status: string;
   weather: string;
   manpowerNote: string;
@@ -191,9 +193,76 @@ export interface ErpPmCrossCheckSummary {
   warning?: string;
 }
 
+export type ErpPinSource = 'Auto-ERP' | 'Auto-WhatsApp' | 'Manual';
+
+export interface ErpAppointmentPin {
+  id: string;
+  engineer: string;
+  project: string;
+  timeSlot: string;
+  startTime: string;
+  endTime: string;
+  reason: string;
+  source: ErpPinSource;
+}
+
+export type ErpDispatchPriority =
+  | 'Concrete Pour'
+  | 'Hold Point'
+  | 'Pinned'
+  | 'Blocker'
+  | 'Stale DSR'
+  | 'Routine QC';
+
+export interface ErpDispatchSlot {
+  id: string;
+  startTime: string;
+  endTime: string;
+  project: string;
+  siteId: string;
+  location: string;
+  visitReason: string;
+  priorityTag: ErpDispatchPriority;
+  sourceReportDate: string | null;
+  daysSinceLastReport: number | null;
+  isUsingStaleReport: boolean;
+  isTodayDsrMissing: boolean;
+  sopCodes: string[];
+  dutyChecklist: string[];
+  considerations: string[];
+  isPinned: boolean;
+  pinSource?: ErpPinSource;
+}
+
+export interface ErpEngineerDispatch {
+  engineer: string;
+  locationClusters: string[];
+  assignedSites: string[];
+  missingReports: string[];
+  pinnedCount: number;
+  slots: ErpDispatchSlot[];
+  whatsappSchedule: string;
+}
+
+export interface ErpReportDiagnostics {
+  reportSource: string;
+  stateTopLevelKeys: string[];
+  totalRawReports: number;
+  reportsWithDate: number;
+  reportsMatchedToday: number;
+  unmatchedReportCount: number;
+  unmatchedProjectLabels: string[];
+  statusCounts: Record<string, number>;
+  sampleReportKeys: string[];
+  fallbackEndpointUsed?: string;
+  latestReportDateSeen: string | null;
+}
+
 export interface ErpPmBriefing {
   redFlags: ErpRedFlag[];
   sitePlans?: ErpSitePlan[];
+  engineerDispatches?: ErpEngineerDispatch[];
+  pinnedAppointments?: ErpAppointmentPin[];
   engineerDirectives: ErpEngineerDirective[];
   simonBrief: ErpSimonBrief;
   procurementList: ErpProcurementList;
@@ -287,6 +356,8 @@ export interface ErpCompactDigest {
   lastSiteReports?: ErpDigestLastSiteReport[];
   missingTodayReports?: ErpDigestMissingReport[];
   sevenDayTrends?: ErpDigestProjectTrend[];
+  reportDiagnostics?: ErpReportDiagnostics;
+  pinnedAppointments?: ErpAppointmentPin[];
   pmCrossCheck?: ErpPmCrossCheckSummary;
   pmBriefing?: ErpPmBriefing;
   awaitingPmRecords: ErpDigestRecord[];
@@ -308,6 +379,8 @@ export interface ErpRawPayloads {
   verification: unknown[] | null;
   leave: Record<string, unknown> | null;
   managerAttendance: Record<string, unknown> | null;
+  fallbackReports?: unknown[] | null;
+  fallbackReportEndpoint?: string;
   warnings?: string[];
 }
 
@@ -503,9 +576,100 @@ function isHighPriorityNotification(n: Record<string, unknown>): boolean {
 }
 
 function extractDateISO(val: unknown): string {
-  const s = asStr(val, 40);
-  const match = /^(\d{4}-\d{2}-\d{2})/.exec(s);
-  return match ? match[1] : '';
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const ms = val > 1_000_000_000_000 ? val : val > 1_000_000_000 ? val * 1000 : NaN;
+    if (Number.isFinite(ms)) {
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+    }
+    return '';
+  }
+  const s = asStr(val, 60);
+  if (!s) return '';
+  // ISO YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD (with optional timestamp)
+  const ymd = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(s);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const m = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/.exec(s);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  // Fallback Date.parse for textual dates like "Dec 31, 2026"
+  if (/[a-zA-Z]/.test(s)) {
+    const parsedMs = Date.parse(s);
+    if (Number.isFinite(parsedMs)) {
+      return new Date(parsedMs).toISOString().slice(0, 10);
+    }
+  }
+  return '';
+}
+
+function extractArrayFromMaybeMap(val: unknown): unknown[] {
+  if (Array.isArray(val)) return val;
+  if (val && typeof val === 'object') {
+    const values = Object.values(val as Record<string, unknown>);
+    if (values.length > 0 && values.every((v) => v && typeof v === 'object')) {
+      return values;
+    }
+  }
+  return [];
+}
+
+function extractReportCandidates(
+  state: Record<string, unknown>,
+  workspace: Record<string, unknown>,
+  fallbackReports?: unknown[] | null,
+  fallbackEndpoint?: string
+): { source: string; items: unknown[] } {
+  const candidates: Array<{ source: string; val: unknown }> = [
+    { source: 'state.reports', val: state.reports },
+    { source: 'state.dailyReports', val: state.dailyReports },
+    { source: 'state.daily_reports', val: state.daily_reports },
+    { source: 'state.dsrs', val: state.dsrs },
+    { source: 'state.dsr', val: state.dsr },
+    { source: 'workspace.reports', val: workspace.reports },
+    { source: 'workspace.dailyReports', val: workspace.dailyReports },
+    { source: 'workspace.daily_reports', val: workspace.daily_reports },
+    { source: 'workspace.dsrs', val: workspace.dsrs },
+  ];
+  for (const c of candidates) {
+    const list = extractArrayFromMaybeMap(c.val);
+    if (list.length > 0) {
+      return { source: c.source, items: list };
+    }
+  }
+  if (Array.isArray(fallbackReports) && fallbackReports.length > 0) {
+    return { source: fallbackEndpoint || 'fallback-endpoint', items: fallbackReports };
+  }
+  return { source: 'none', items: [] };
+}
+
+function normalizeStatusBucket(rawStatus: string): string {
+  const s = rawStatus.trim().toLowerCase();
+  if (!s) return 'Unspecified';
+  if (/draft/.test(s)) return 'Draft';
+  if (/approv|verif/.test(s)) return 'Approved';
+  if (/sent.?back|return|reject|revis/.test(s)) return 'Sent Back';
+  if (/submit|pending|review|await|open/.test(s)) return 'Submitted';
+  return rawStatus.trim().slice(0, 24);
+}
+
+function isDeletedReport(obj: Record<string, unknown>): boolean {
+  if (obj.deleted === true || obj.isDeleted === true || obj.is_deleted === true) return true;
+  const st = asStr(obj.status, 40).toLowerCase();
+  return /^(deleted|cancelled|canceled|archived)$/.test(st);
 }
 
 export function getTodayISOInTimeZone(now = new Date(), timeZone?: string): string {
@@ -623,38 +787,83 @@ export function buildCompactErpDigest(
   const cutoff7dMs = now.getTime() - 7 * 24 * 60 * 60 * 1000;
   const warnings = [...(raw.warnings ?? [])];
 
-  // 1. Projects
+  // 1. Projects (retain all active sites — handles 14–15+ up to 40)
   const state = asRecord(raw.state);
   const workspace = asRecord(state.workspace);
-  const rawProjects = asArray(workspace.projects ?? state.projects);
+  const rawProjects = extractArrayFromMaybeMap(
+    workspace.projects ?? state.projects ?? workspace.sites ?? state.sites
+  );
   const projectNameById = new Map<string, string>();
+  const projectByNormKey = new Map<string, ErpDigestProject>();
   const projectEngineerByName = new Map<string, string>();
   const activeProjects: ErpDigestProject[] = [];
 
   for (const p of rawProjects) {
     const obj = asRecord(p);
-    const id = asStr(obj.id ?? obj.projectId, 64);
-    const name = asStr(obj.name || obj.title || obj.code, 100);
+    const id = asStr(obj.id ?? obj.projectId ?? obj.project_id ?? obj.siteId ?? obj.site_id, 64);
+    const code = asStr(obj.code ?? obj.projectCode ?? obj.project_code, 30);
+    const name = asStr(obj.name || obj.title || obj.projectName || obj.siteName || code, 100);
     if (id && name) projectNameById.set(id, name);
+    if (code && name) projectNameById.set(code, name);
 
     const status = asStr(obj.status, 40) || 'Active';
     if (isClosedProjectStatus(status)) continue;
 
     const resolvedName = name || id || 'Unnamed Project';
-    const engineer = asStr(obj.engineer || obj.engineerName, 60);
+    const engineer = asStr(obj.engineer || obj.engineerName || obj.engineer_name, 60);
     if (engineer) projectEngineerByName.set(normalizeProjectKey(resolvedName), engineer);
 
-    activeProjects.push({
+    const proj: ErpDigestProject = {
       id,
-      code: asStr(obj.code, 30),
+      code,
       name: resolvedName,
-      location: asStr(obj.location, 80),
+      location: asStr(obj.location || obj.address || obj.area || obj.zone, 80),
       engineer,
-      manager: asStr(obj.manager || obj.managerName, 60),
+      manager: asStr(obj.manager || obj.managerName || obj.manager_name, 60),
       status,
-      targetDate: extractDateISO(obj.targetDate),
-    });
+      targetDate: extractDateISO(obj.targetDate ?? obj.target_date),
+    };
+    activeProjects.push(proj);
+
+    if (id) projectByNormKey.set(normalizeProjectKey(id), proj);
+    if (code) projectByNormKey.set(normalizeProjectKey(code), proj);
+    projectByNormKey.set(normalizeProjectKey(resolvedName), proj);
   }
+
+  const resolveActiveProject = (obj: Record<string, unknown>): ErpDigestProject | null => {
+    const nestedProj = asRecord(obj.project);
+    const keys = [
+      asStr(obj.projectId ?? obj.project_id ?? obj.siteId ?? obj.site_id ?? nestedProj.id, 64),
+      asStr(obj.projectCode ?? obj.project_code ?? obj.code ?? nestedProj.code, 40),
+      asStr(
+        (typeof obj.project === 'string' ? obj.project : '') ||
+          obj.projectName ||
+          obj.project_name ||
+          obj.siteName ||
+          obj.site_name ||
+          (typeof obj.site === 'string' ? obj.site : '') ||
+          nestedProj.name,
+        100
+      ),
+    ].filter(Boolean);
+
+    for (const k of keys) {
+      const hit = projectByNormKey.get(normalizeProjectKey(k));
+      if (hit) return hit;
+    }
+
+    // Unique normalized substring fallback (e.g., "Kaushaltar" inside "Kaushaltar Residence")
+    for (const k of keys) {
+      const normK = normalizeProjectKey(k).replace(/[^a-z0-9]+/g, ' ').trim();
+      if (normK.length < 4) continue;
+      const matches = activeProjects.filter((p) => {
+        const normP = normalizeProjectKey(p.name).replace(/[^a-z0-9]+/g, ' ').trim();
+        return normP.length >= 4 && (normP.includes(normK) || normK.includes(normP));
+      });
+      if (matches.length === 1) return matches[0];
+    }
+    return null;
+  };
 
   const resolveProjectName = (projectId: unknown, fallbackName?: unknown): string => {
     const fb = asStr(fallbackName, 100);
@@ -664,9 +873,21 @@ export function buildCompactErpDigest(
     return projectNameById.get(pid) || pid;
   };
 
-  // 2. Daily Reports (rich 48h + problems/decisions/req; plus 7-day trend + missing today detection)
-  const rawReports = asArray(state.reports);
+  // 2. Daily Reports — auto-detect container, accept Draft/Submitted/Approved, parse diverse dates & keys
+  const detected = extractReportCandidates(
+    state,
+    workspace,
+    raw.fallbackReports,
+    raw.fallbackReportEndpoint
+  );
+  const rawReports = detected.items;
   let todayReportsCount = 0;
+  let reportsWithDate = 0;
+  let unmatchedReportCount = 0;
+  let latestReportDateSeen: string | null = null;
+  const unmatchedLabelsSet = new Set<string>();
+  const statusCounts: Record<string, number> = {};
+  const sampleReportKeysSet = new Set<string>();
   const candidateReports: Array<{ sortKey: string; report: ErpDigestReport }> = [];
   const todayReportedKeys = new Set<string>();
   const lastReportDateByKey = new Map<string, string>();
@@ -699,40 +920,113 @@ export function buildCompactErpDigest(
 
   for (const r of rawReports) {
     const obj = asRecord(r);
+    if (Object.keys(obj).length === 0) continue;
+    if (sampleReportKeysSet.size < 25) {
+      for (const k of Object.keys(obj)) {
+        if (sampleReportKeysSet.size >= 25) break;
+        sampleReportKeysSet.add(k);
+      }
+    }
+    if (isDeletedReport(obj)) continue;
+
+    const status = asStr(obj.status || obj.approvalStatus || obj.reportStatus, 40);
+    const statusBucket = normalizeStatusBucket(status);
+    statusCounts[statusBucket] = (statusCounts[statusBucket] ?? 0) + 1;
+
     const dateStr =
       extractDateISO(obj.date) ||
       extractDateISO(obj.reportDate) ||
+      extractDateISO(obj.report_date) ||
+      extractDateISO(obj.dsrDate) ||
+      extractDateISO(obj.dsr_date) ||
+      extractDateISO(obj.entryDate) ||
+      extractDateISO(obj.entry_date) ||
+      extractDateISO(obj.submittedAt) ||
+      extractDateISO(obj.submitted_at) ||
       extractDateISO(obj.approvedAtPrecise) ||
-      extractDateISO(obj.createdAt);
+      extractDateISO(obj.approved_at) ||
+      extractDateISO(obj.createdAt) ||
+      extractDateISO(obj.created_at) ||
+      extractDateISO(obj.updatedAt) ||
+      extractDateISO(obj.updated_at);
 
-    const rawProjectId = asStr(obj.projectId, 64);
-    const projectName = resolveProjectName(obj.projectId, obj.project || obj.projectName);
+    if (dateStr) {
+      reportsWithDate++;
+      if (!latestReportDateSeen || dateStr > latestReportDateSeen) {
+        latestReportDateSeen = dateStr;
+      }
+    }
+
+    const matchedProject = resolveActiveProject(obj);
+    const rawProjectId = asStr(
+      obj.projectId ?? obj.project_id ?? obj.siteId ?? obj.site_id,
+      64
+    );
+    const nestedProj = asRecord(obj.project);
+    const fallbackRawLabel = asStr(
+      (typeof obj.project === 'string' ? obj.project : '') ||
+        obj.projectName ||
+        obj.project_name ||
+        obj.siteName ||
+        obj.site_name ||
+        (typeof obj.site === 'string' ? obj.site : '') ||
+        nestedProj.name ||
+        obj.projectCode ||
+        obj.project_code ||
+        rawProjectId,
+      100
+    );
+    const projectName = matchedProject?.name || resolveProjectName(rawProjectId, fallbackRawLabel);
     const projectNorm = normalizeProjectKey(projectName);
 
-    const workItems = extractRowLabelList(obj.workItems ?? obj.works ?? obj.workDone, 8, 80);
-    const receivedSummary = summarizeReportRows(obj.receivedRows ?? obj.materialsReceived, 6, 200);
-    const consumedSummary = summarizeReportRows(obj.consumedRows ?? obj.materialsConsumed, 6, 200);
-    const requirementItems = extractRowLabelList(obj.requirementRows, 8, 72);
-    const reqCount = asArray(obj.requirementRows).length;
-    const problems = compactValueToText(obj.problems, 200);
-    const decisions = compactValueToText(obj.decisions, 180);
-    const manpowerNote = asStr(obj.manpowerNote, 120);
-    const reviewNote = asStr(obj.reviewNote, 140);
-    const status = asStr(obj.status, 40);
+    if (!matchedProject) {
+      unmatchedReportCount++;
+      if (fallbackRawLabel && unmatchedLabelsSet.size < 12) {
+        unmatchedLabelsSet.add(fallbackRawLabel.slice(0, 60));
+      }
+    }
+
+    const workItems = extractRowLabelList(
+      obj.workItems ?? obj.work_items ?? obj.works ?? obj.workDone ?? obj.work_done ?? obj.activities ?? obj.tasks,
+      8,
+      80
+    );
+    const receivedSummary = summarizeReportRows(
+      obj.receivedRows ?? obj.received_rows ?? obj.materialsReceived ?? obj.materials_received,
+      6,
+      200
+    );
+    const consumedSummary = summarizeReportRows(
+      obj.consumedRows ?? obj.consumed_rows ?? obj.materialsConsumed ?? obj.materials_consumed,
+      6,
+      200
+    );
+    const reqSource = obj.requirementRows ?? obj.requirement_rows ?? obj.requirements;
+    const requirementItems = extractRowLabelList(reqSource, 8, 72);
+    const reqCount = asArray(reqSource).length;
+    const problems = compactValueToText(obj.problems ?? obj.issues ?? obj.challenges ?? obj.blockers, 200);
+    const decisions = compactValueToText(obj.decisions ?? obj.remarks ?? obj.notes, 180);
+    const manpowerNote = asStr(obj.manpowerNote ?? obj.manpower_note ?? obj.manpower ?? obj.laborSummary, 120);
+    const reviewNote = asStr(obj.reviewNote ?? obj.review_note ?? obj.pmNote, 140);
     const weather = asStr(obj.weather, 40);
 
     if (dateStr) {
       if (rawProjectId) recordProjectDate(rawProjectId, dateStr);
+      if (matchedProject?.id) recordProjectDate(matchedProject.id, dateStr);
+      if (matchedProject?.name) recordProjectDate(matchedProject.name, dateStr);
       if (projectName) recordProjectDate(projectName, dateStr);
+
       if (dateStr === snapshotDate) {
         todayReportsCount++;
         if (rawProjectId) todayReportedKeys.add(normalizeProjectKey(rawProjectId));
+        if (matchedProject?.id) todayReportedKeys.add(normalizeProjectKey(matchedProject.id));
+        if (matchedProject?.name) todayReportedKeys.add(normalizeProjectKey(matchedProject.name));
         if (projectName) todayReportedKeys.add(projectNorm);
       }
 
       const snapshotEntry = {
         date: dateStr,
-        status,
+        status: status || 'Unspecified',
         weather,
         manpowerNote,
         workItems: workItems.slice(0, 6),
@@ -761,6 +1055,8 @@ export function buildCompactErpDigest(
         }
       };
       if (rawProjectId) storeLatest(rawProjectId);
+      if (matchedProject?.id) storeLatest(matchedProject.id);
+      if (matchedProject?.name) storeLatest(matchedProject.name);
       if (projectName) storeLatest(projectName);
     }
 
@@ -775,7 +1071,8 @@ export function buildCompactErpDigest(
         bucket = {
           project: projectName,
           engineer:
-            asStr(obj.engineer || obj.engineerName, 60) ||
+            asStr(obj.engineer || obj.engineerName || obj.engineer_name, 60) ||
+            matchedProject?.engineer ||
             projectEngineerByName.get(projectNorm) ||
             '',
           days: [],
@@ -784,7 +1081,7 @@ export function buildCompactErpDigest(
       }
       bucket.days.push({
         date: dateStr,
-        status,
+        status: status || 'Unspecified',
         workSummary: workItems.slice(0, 3).join('; ').slice(0, 120),
         problems: problems.slice(0, 120),
         manpowerNote: manpowerNote.slice(0, 80),
@@ -792,7 +1089,7 @@ export function buildCompactErpDigest(
       });
     }
 
-    const hasProblems = hasNonEmptyContent(obj.problems);
+    const hasProblems = hasNonEmptyContent(obj.problems ?? obj.issues);
     const hasDecisions = hasNonEmptyContent(obj.decisions);
 
     if (!isRecent && !hasProblems && !hasDecisions && reqCount === 0) {
@@ -805,8 +1102,8 @@ export function buildCompactErpDigest(
         id: asStr(obj.id, 64),
         date: dateStr,
         project: projectName,
-        weather: asStr(obj.weather, 40),
-        status,
+        weather,
+        status: status || 'Unspecified',
         problems,
         decisions,
         requirementCount: reqCount,
@@ -834,28 +1131,43 @@ export function buildCompactErpDigest(
     .slice(0, 30)
     .map((entry) => entry.report);
 
-  // Deterministic missing-today-report detection & actual latest report per active project
+  // Deterministic missing-today-report detection & actual latest report per active project (ALL 14-15+ sites)
   const missingTodayReports: ErpDigestMissingReport[] = [];
   const lastSiteReports: ErpDigestLastSiteReport[] = [];
   for (const p of activeProjects) {
     const idKey = p.id ? normalizeProjectKey(p.id) : '';
+    const codeKey = p.code ? normalizeProjectKey(p.code) : '';
     const nameKey = normalizeProjectKey(p.name);
-    const latestById = idKey ? latestReportByKey.get(idKey) : undefined;
-    const latestByName = latestReportByKey.get(nameKey);
-    const chosenLatest =
-      latestById && latestByName
-        ? latestById.date >= latestByName.date
-          ? latestById
-          : latestByName
-        : latestById || latestByName;
+
+    const isTodayReported =
+      (idKey && todayReportedKeys.has(idKey)) ||
+      (codeKey && todayReportedKeys.has(codeKey)) ||
+      todayReportedKeys.has(nameKey);
+
+    const latestCandidates = [
+      idKey ? latestReportByKey.get(idKey) : undefined,
+      codeKey ? latestReportByKey.get(codeKey) : undefined,
+      latestReportByKey.get(nameKey),
+    ].filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    const chosenLatest = latestCandidates.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      return (
+        b.workItems.length +
+        (b.problems ? 1 : 0) -
+        (a.workItems.length + (a.problems ? 1 : 0))
+      );
+    })[0];
 
     if (chosenLatest) {
       lastSiteReports.push({
         project: p.name,
         code: p.code,
+        ...(p.location ? { location: p.location } : {}),
         engineer: p.engineer,
         lastReportDate: chosenLatest.date,
         daysSinceLastReport: diffDaysISO(chosenLatest.date, snapshotDate),
+        isTodayMissing: !isTodayReported,
         status: chosenLatest.status,
         weather: chosenLatest.weather,
         manpowerNote: chosenLatest.manpowerNote,
@@ -869,20 +1181,16 @@ export function buildCompactErpDigest(
       });
     }
 
-    if (
-      (idKey && todayReportedKeys.has(idKey)) ||
-      todayReportedKeys.has(nameKey)
-    ) {
+    if (isTodayReported) {
       continue;
     }
-    const lastById = idKey ? lastReportDateByKey.get(idKey) : undefined;
-    const lastByName = lastReportDateByKey.get(nameKey);
-    const lastReportDate =
-      lastById && lastByName
-        ? lastById > lastByName
-          ? lastById
-          : lastByName
-        : lastById || lastByName || null;
+
+    const lastDateCandidates = [
+      idKey ? lastReportDateByKey.get(idKey) : undefined,
+      codeKey ? lastReportDateByKey.get(codeKey) : undefined,
+      lastReportDateByKey.get(nameKey),
+    ].filter((d): d is string => Boolean(d));
+    const lastReportDate = lastDateCandidates.sort((a, b) => b.localeCompare(a))[0] ?? null;
     const daysSinceLastReport = lastReportDate
       ? diffDaysISO(lastReportDate, snapshotDate)
       : null;
@@ -901,6 +1209,20 @@ export function buildCompactErpDigest(
     if (bRank !== aRank) return bRank - aRank;
     return a.project.localeCompare(b.project);
   });
+
+  const reportDiagnostics: ErpReportDiagnostics = {
+    reportSource: detected.source,
+    stateTopLevelKeys: Object.keys(state).slice(0, 25),
+    totalRawReports: rawReports.length,
+    reportsWithDate,
+    reportsMatchedToday: todayReportsCount,
+    unmatchedReportCount,
+    unmatchedProjectLabels: Array.from(unmatchedLabelsSet),
+    statusCounts,
+    sampleReportKeys: Array.from(sampleReportKeysSet),
+    ...(raw.fallbackReportEndpoint ? { fallbackEndpointUsed: raw.fallbackReportEndpoint } : {}),
+    latestReportDateSeen,
+  };
 
   // Compact 7-day rolling trends per project (max 7 days/project, max 25 projects)
   const sevenDayTrends: ErpDigestProjectTrend[] = Array.from(trendBuckets.values())
@@ -1142,9 +1464,10 @@ export function buildCompactErpDigest(
         if (bProb !== aProb) return bProb - aProb;
         return (b.daysSinceLastReport ?? 0) - (a.daysSinceLastReport ?? 0);
       })
-      .slice(0, 30),
+      .slice(0, 40),
     missingTodayReports: missingTodayReports.slice(0, 40),
     sevenDayTrends,
+    reportDiagnostics,
     awaitingPmRecords,
     lowStockMaterials: lowStockMaterials.slice(0, 40),
     transfersWaiting,
@@ -1393,6 +1716,41 @@ export async function fetchJadanErpRawPayloads(
   if (!leaveRes.ok) warnings.push(`/api/leave: ${leaveRes.error || leaveRes.status}`);
   if (!attendanceRes.ok) warnings.push(`/api/manager-attendance: ${attendanceRes.error || attendanceRes.status}`);
 
+  let fallbackReports: unknown[] | null = null;
+  let fallbackReportEndpoint: string | undefined;
+  const stateObj = asRecord(stateRes.data);
+  const wsObj = asRecord(stateObj.workspace);
+  const initialDetected = extractReportCandidates(stateObj, wsObj);
+  if (initialDetected.items.length === 0) {
+    // Strictly read-only fallback probes when /api/state contains no daily reports
+    const [dailyReportsRes, reportsRes] = await Promise.all([
+      fetchJsonWithTimeout<unknown>(
+        `${config.baseUrl}/api/daily-reports`,
+        { method: 'GET', headers: readHeaders },
+        5_000
+      ),
+      fetchJsonWithTimeout<unknown>(
+        `${config.baseUrl}/api/reports`,
+        { method: 'GET', headers: readHeaders },
+        5_000
+      ),
+    ]);
+    const unwrapList = (payload: unknown): unknown[] => {
+      if (Array.isArray(payload)) return payload;
+      const rec = asRecord(payload);
+      return extractArrayFromMaybeMap(rec.data ?? rec.reports ?? rec.rows ?? rec.items);
+    };
+    const dailyList = dailyReportsRes.ok ? unwrapList(dailyReportsRes.data) : [];
+    const repList = reportsRes.ok ? unwrapList(reportsRes.data) : [];
+    if (dailyList.length > 0) {
+      fallbackReports = dailyList;
+      fallbackReportEndpoint = '/api/daily-reports';
+    } else if (repList.length > 0) {
+      fallbackReports = repList;
+      fallbackReportEndpoint = '/api/reports';
+    }
+  }
+
   return {
     state: stateRes.data,
     stockAll: stockAllRes.ok ? stockAllRes.data : null,
@@ -1401,6 +1759,7 @@ export async function fetchJadanErpRawPayloads(
     verification: verificationRes.ok ? verificationRes.data : null,
     leave: leaveRes.ok ? leaveRes.data : null,
     managerAttendance: attendanceRes.ok ? attendanceRes.data : null,
+    ...(fallbackReports ? { fallbackReports, fallbackReportEndpoint } : {}),
     warnings,
   };
 }

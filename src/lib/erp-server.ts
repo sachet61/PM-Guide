@@ -25,10 +25,15 @@ import {
   fetchJadanErpRawPayloads,
   getErpConfigFromEnv,
   isErpConfigured,
+  type ErpAppointmentPin,
   type ErpCompactDigest,
   type ErpCrossCheckFinding,
   type ErpDigestLastSiteReport,
+  type ErpDispatchPriority,
+  type ErpDispatchSlot,
   type ErpEngineerDirective,
+  type ErpEngineerDispatch,
+  type ErpPinSource,
   type ErpPmBriefing,
   type ErpPmCrossCheckSummary,
   type ErpProcurementItem,
@@ -36,6 +41,7 @@ import {
   type ErpRedFlag,
   type ErpRedFlagCategory,
   type ErpRedFlagSeverity,
+  type ErpReportDiagnostics,
   type ErpSimonBrief,
   type ErpSitePlan,
   type ErpSuggestedActionType,
@@ -48,10 +54,15 @@ import {
 } from './whatsapp-batch.ts';
 
 export type {
+  ErpAppointmentPin,
   ErpCompactDigest,
   ErpCrossCheckFinding,
   ErpDigestLastSiteReport,
+  ErpDispatchPriority,
+  ErpDispatchSlot,
   ErpEngineerDirective,
+  ErpEngineerDispatch,
+  ErpPinSource,
   ErpPmBriefing,
   ErpPmCrossCheckSummary,
   ErpProcurementItem,
@@ -59,6 +70,7 @@ export type {
   ErpRedFlag,
   ErpRedFlagCategory,
   ErpRedFlagSeverity,
+  ErpReportDiagnostics,
   ErpSimonBrief,
   ErpSitePlan,
   ErpSuggestedActionType,
@@ -171,6 +183,15 @@ const VALID_CROSS_CHECK_TYPES = new Set<ErpCrossCheckFinding['type']>([
   'Gap',
 ]);
 
+const VALID_DISPATCH_PRIORITIES = new Set<ErpDispatchPriority>([
+  'Concrete Pour',
+  'Hold Point',
+  'Pinned',
+  'Blocker',
+  'Stale DSR',
+  'Routine QC',
+]);
+
 const ERP_INSIGHTS_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -179,6 +200,7 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
     'action_items',
     'red_flags',
     'site_plans',
+    'engineer_dispatches',
     'engineer_directives',
     'simon_brief',
     'procurement_list',
@@ -322,6 +344,70 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
         },
       },
     },
+    engineer_dispatches: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'engineer',
+          'locationClusters',
+          'assignedSites',
+          'missingReports',
+          'slots',
+          'whatsappSchedule',
+        ],
+        properties: {
+          engineer: { type: 'string' },
+          locationClusters: { type: 'array', items: { type: 'string' } },
+          assignedSites: { type: 'array', items: { type: 'string' } },
+          missingReports: { type: 'array', items: { type: 'string' } },
+          slots: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: [
+                'startTime',
+                'endTime',
+                'project',
+                'siteId',
+                'location',
+                'visitReason',
+                'priorityTag',
+                'sourceReportDate',
+                'isUsingStaleReport',
+                'isTodayDsrMissing',
+                'sopCodes',
+                'dutyChecklist',
+                'considerations',
+                'isPinned',
+              ],
+              properties: {
+                startTime: { type: 'string' },
+                endTime: { type: 'string' },
+                project: { type: 'string' },
+                siteId: { type: 'string' },
+                location: { type: 'string' },
+                visitReason: { type: 'string' },
+                priorityTag: {
+                  type: 'string',
+                  enum: ['Concrete Pour', 'Hold Point', 'Pinned', 'Blocker', 'Stale DSR', 'Routine QC'],
+                },
+                sourceReportDate: { type: 'string' },
+                isUsingStaleReport: { type: 'boolean' },
+                isTodayDsrMissing: { type: 'boolean' },
+                sopCodes: { type: 'array', items: { type: 'string' } },
+                dutyChecklist: { type: 'array', items: { type: 'string' } },
+                considerations: { type: 'array', items: { type: 'string' } },
+                isPinned: { type: 'boolean' },
+              },
+            },
+          },
+          whatsappSchedule: { type: 'string' },
+        },
+      },
+    },
     engineer_directives: {
       type: 'array',
       items: {
@@ -421,34 +507,34 @@ function buildJcgSopReferenceText(): string {
 }
 
 const ERP_SYSTEM_INSTRUCTION = [
-  'You are the senior operations & QA/QC analyst for JCG PM Command (Jadan Construction Group, Nepal).',
-  'Analyze the read-only Jadan ERP digest (full 48h daily reports, ACTUAL `lastSiteReports` for EVERY active site even if older than 7 days, exact `missingTodayReports`, 7-day rolling trends, stock, approvals, leaves, verifications), the PM Command cross-check context (active sites with exact IDs, open blockers, active curing timers, last 48h WhatsApp messages), AND `JCG_SOP_REFERENCE` (JCG Hold Points HP-01–HP-12, curing rules, mix ratios, material grades, PPE & sequencing SOPs).',
+  'You are the senior operations dispatcher & QA/QC chief for JCG PM Command (Jadan Construction Group, Nepal).',
+  'Your user is the Project Manager (PM), whose PRIMARY job is to manage, route, schedule, and direct ALL site engineers across ALL 14-15+ active sites for TODAY.',
+  'Read ALL inputs carefully: `ACTIVE_PROJECTS_BY_ENGINEER_JSON` (every active site & its ERP location), `LAST_SITE_REPORTS_JSON` (each site\'s actual latest saved report, EVEN IF posted Dec 28 or Dec 30), `PINNED_APPOINTMENTS_JSON` (locked times from ERP, WhatsApp, and manual PM pins), `COMPACT_ERP_DIGEST_JSON`, `JCG_SOP_REFERENCE` (Hold Points HP-01–HP-12, curing rules, mix ratios, PPE/sequencing), and PM Command context (open blockers, curing timers, 48h WhatsApp).',
   'Return strictly JSON matching the schema. Never invent projects, dates, numbers, stock quantities, approvals, or people not supported by the input.',
   '',
-  '1) `summary_markdown`: Three short scannable sections:',
-  '### Executive Daily Summary',
-  '### Urgent Blockers & Approvals',
-  '### Stock, Leave & Verification Alerts',
+  'CRITICAL LATEST-REPORT RULE:',
+  '- If a site\'s latest saved report is from an earlier day (e.g., Dec 28 or Dec 30 instead of today), STILL extract its stage, work items, manpower, materials, and problems to schedule today\'s duties — AND set `isUsingStaleReport: true`, `isTodayDsrMissing: true`, and `sourceReportDate` to that older date.',
   '',
-  '2) `action_items`: Up to 12 highest-impact actions (Critical first). Concise titles (<80 chars) and 1-sentence details.',
+  '1) `engineer_dispatches` (MOST IMPORTANT — PM\'s daily routing board):',
+  '- Create one card for EVERY engineer listed in `ACTIVE_PROJECTS_BY_ENGINEER_JSON` (never skip an engineer or active site).',
+  '- Working window: **09:00 to 17:00** NPT using **60–90 minute visit slots** (`startTime` and `endTime` in 24h `HH:MM`). No overlapping slots for the same engineer.',
+  '- Lock `PINNED_APPOINTMENTS_JSON` at their exact times first (`isPinned: true`, `priorityTag: "Pinned"`).',
+  '- **Travel clustering**: Group nearby sites using the ERP `location` field so engineers stay within a cluster before moving to another area (leave 15-30 min travel gaps when switching clusters).',
+  '- **Priority order** (beyond SOPs): 1) `Concrete Pour` (*dhalan*) & `Pinned`, 2) `Hold Point` sign-offs (`HP-01`–`HP-12`), 3) `Blocker` (active issue), 4) `Stale DSR` (missing today/overdue report), 5) `Routine QC`.',
+  '- For each slot provide: clear `visitReason`, exact `sopCodes`, 2-4 crisp `dutyChecklist` steps (what to execute/inspect on site), and 1-3 `considerations` (beyond SOP: manpower/mistri count, neighbor protection, water tank/mixer readiness, materials, weather, or missing DSR reminder).',
+  '- Draft `whatsappSchedule`: a ready-to-paste WhatsApp schedule for that engineer written in **practical English with clear Nepali site terms** (*dhalan*, *mistri*, *saria*, *farma*, *gitti/baluwa*, *pani halne/curing*, *jodai*), listing exact time slots, site names, duties, and missing DSR reminders.',
   '',
-  '3) `red_flags`: Proactively infer operational risks across up to 12 highest-value flags using categories:',
-  '- "Missing Report": active sites in `missingTodayReports` (note exact `daysSinceLastReport`).',
-  '- "Material Risk": low stock vs `requirementItems` or high consumption without delivery.',
-  '- "Quality / Curing": concrete pours (*dhalan*), plaster, shuttering/farma, slab/beam curing checks, or a pour mentioned in reports/WhatsApp with NO active curing timer.',
-  '- "Slow Progress / Manpower": repeated delays, idle manpower, zero-work days, or recurring problems across `sevenDayTrends`.',
-  '- "WhatsApp–ERP Mismatch": conflicting facts between WhatsApp and ERP.',
-  'Set `siteId` to exact matching `id` from `PM_COMMAND_SITES` (or "" if no match). Set `suggestedActionType` to "timer" if a new *dhalan*/pour needs a curing timer (include `suggestedElementType`, `suggestedElementLabel`, `suggestedCastDate` YYYY-MM-DD), "blocker" for actionable site impediments (include `blockerCategory`), "note" for follow-up observations, or "none".',
+  '2) `site_plans`: One SOP-grounded plan per active site in `LAST_SITE_REPORTS_JSON` (up to 25 sites, stale/issue sites first) with `stageSummary`, `matchedSopCodes`, 2-4 step `actionPlan`, `engineerDirective`, `nextChecks`, and 1-tap `suggestedActionType`.',
   '',
-  '4) `site_plans`: Produce one concrete, SOP-grounded plan per active site listed in `LAST_SITE_REPORTS_JSON` (up to 20 sites, prioritize sites with issues or stale reports first). Based on each site\'s last daily report (`workItems`, `manpowerNote`, `receivedSummary`, `consumedSummary`, `requirementItems`, `problems`), identify its current stage (`stageSummary`), list exact matching codes in `matchedSopCodes` (e.g. "HP-06", "CURING-SLAB", "RATIO-1:2:3", "HP-07", "HP-08", "HP-09", "PPE"), write a crisp 2-4 step ordered `actionPlan` anchored to JCG SOPs, a direct 1-2 sentence `engineerDirective` (English with clear Nepali site terms like dhalan, mistri, saria, gitti, baluwa, farma, pani halne/curing, jodai, masala), and 1-3 specific `nextChecks` to inspect/verify. Provide `siteId`, `suggestedActionType`, `suggestedTitle`, and optional `blockerCategory` or curing fields for 1-tap conversion.',
+  '3) `engineer_directives`: One concise summary card per active engineer aligned with their `engineer_dispatches` schedule.',
   '',
-  '5) `engineer_directives`: One grouped card per active site engineer (e.g., Prabin R., Rojal, Basu, Milan, or exact engineer names from ERP). Include their assigned `sites`, any `missingReports`, 2-5 crisp `priorities`, key `watchOuts`, relevant `sopRefs` (e.g. ["HP-06", "CURING-SLAB"]), an ordered 2-4 step `sopPlan` coordinating their sites today based on each site\'s last report & JCG SOPs, and a copy-ready `whatsappMessage` written in **practical English with clear Nepali site terms where natural**. Keep WhatsApp messages short, direct, respectful, and paste-ready.',
+  '4) `summary_markdown`: Short scannable sections: ### Executive Daily Summary, ### Urgent Blockers & Approvals, ### Stock, Leave & Verification Alerts.',
   '',
-  '6) `simon_brief`: Concise CEO update for Simon (`headline`, 3-5 `bullets`, `approvalsNeeded`, `escalations`, and clean copy-ready `copyText`).',
-  '',
-  '7) `procurement_list`: Actionable list for Procurement/Store combining `lowStockMaterials`, `requirementItems`, and `transfersWaiting` (`urgentItems` up to 10, `waitingTransfersNote`, and copy-ready `copyText`).',
-  '',
-  '8) `cross_check_findings`: Up to 6 brief catches comparing ERP vs PM Command (WhatsApp, open blockers, curing timers).',
+  '5) `action_items`: Up to 12 highest-impact actions (Critical first).',
+  '6) `red_flags`: Up to 12 proactive risks (`Missing Report`, `Material Risk`, `Quality / Curing`, `Slow Progress / Manpower`, `WhatsApp–ERP Mismatch`) with exact `siteId` from `PM_COMMAND_SITES_JSON` and 1-tap action suggestions.',
+  '7) `simon_brief`: Concise CEO update (`headline`, `bullets`, `approvalsNeeded`, `escalations`, `copyText`).',
+  '8) `procurement_list`: Actionable store/purchase list (`urgentItems`, `waitingTransfersNote`, `copyText`).',
+  '9) `cross_check_findings`: Up to 6 ERP vs PM Command catches.',
 ].join('\n');
 
 const VALID_PRIORITIES = new Set<ErpActionPriority>([
@@ -991,11 +1077,607 @@ function sanitizeCrossCheckFindings(raw: unknown): ErpCrossCheckFinding[] {
   return out;
 }
 
+function parseHHMMToMinutes(val: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(val.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return h * 60 + min;
+}
+
+function formatMinutesToHHMM(totalMins: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMins)));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function normalizeLocationCluster(location: string, projectName = ''): string {
+  const raw = (location || '').trim();
+  if (raw) {
+    // Use first comma/dash/slash segment (e.g. "Kaushaltar, Bhaktapur" -> "Kaushaltar")
+    const seg = raw.split(/[,/|–-]/)[0]?.trim() || raw;
+    if (seg.length >= 2) return seg.slice(0, 36);
+  }
+  const firstWord = (projectName || '').trim().split(/\s+/)[0] || '';
+  return firstWord.length >= 3 ? firstWord.slice(0, 30) : 'General';
+}
+
+export function sanitizeManualPins(raw: unknown): ErpAppointmentPin[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ErpAppointmentPin[] = [];
+  for (let i = 0; i < Math.min(raw.length, 20); i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const project = typeof obj.project === 'string' ? obj.project.trim().slice(0, 100) : '';
+    const engineer = typeof obj.engineer === 'string' ? obj.engineer.trim().slice(0, 60) : '';
+    if (!project || !engineer) continue;
+
+    let startMins = parseHHMMToMinutes(typeof obj.startTime === 'string' ? obj.startTime : '');
+    let endMins = parseHHMMToMinutes(typeof obj.endTime === 'string' ? obj.endTime : '');
+    if (startMins === null) startMins = 9 * 60;
+    startMins = Math.max(7 * 60, Math.min(18 * 60, startMins));
+    if (endMins === null || endMins <= startMins) {
+      endMins = Math.min(19 * 60, startMins + 90);
+    }
+    const startTime = formatMinutesToHHMM(startMins);
+    const endTime = formatMinutesToHHMM(endMins);
+    const reason =
+      typeof obj.reason === 'string' && obj.reason.trim()
+        ? obj.reason.trim().slice(0, 160)
+        : 'Pinned site visit';
+
+    out.push({
+      id:
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim().slice(0, 64)
+          : `pin-manual-${i}-${normalizeNameForMatch(project).slice(0, 12)}`,
+      engineer,
+      project,
+      timeSlot: `${startTime}–${endTime}`,
+      startTime,
+      endTime,
+      reason,
+      source: 'Manual',
+    });
+  }
+  return out;
+}
+
+function parseTimeFromFreeText(text: string): number | null {
+  const m = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(text);
+  if (!m) return null;
+  let hour = Number(m[1]);
+  const minute = m[2] ? Number(m[2]) : 0;
+  const ampm = m[3].toLowerCase();
+  if (!Number.isFinite(hour) || hour < 1 || hour > 12 || minute < 0 || minute > 59) return null;
+  if (ampm === 'pm' && hour < 12) hour += 12;
+  if (ampm === 'am' && hour === 12) hour = 0;
+  const mins = hour * 60 + minute;
+  return mins >= 7 * 60 && mins <= 18 * 60 ? mins : null;
+}
+
+export function extractAutoPinnedAppointments(
+  digest: ErpCompactDigest,
+  recentWhatsapp: PmCrossCheckContext['recentWhatsappMessages'] = [],
+  manualPins: ErpAppointmentPin[] = []
+): ErpAppointmentPin[] {
+  const out: ErpAppointmentPin[] = [...manualPins];
+  const seenKey = new Set(
+    manualPins.map(
+      (p) => `${normalizeNameForMatch(p.engineer)}::${normalizeNameForMatch(p.project)}`
+    )
+  );
+  const projectByNorm = new Map(
+    digest.activeProjects.map((p) => [normalizeNameForMatch(p.name), p])
+  );
+
+  const tryAddAutoPin = (
+    projectName: string,
+    engineerHint: string,
+    text: string,
+    source: 'Auto-ERP' | 'Auto-WhatsApp',
+    idx: number
+  ) => {
+    if (out.length >= 24) return;
+    if (!/(meeting|appointment|municipality|nagarpalika|client visit|inspection|dhalan|pour|cast)/i.test(text)) {
+      return;
+    }
+    const startMins = parseTimeFromFreeText(text);
+    if (startMins === null) return;
+    const matchedProj =
+      projectByNorm.get(normalizeNameForMatch(projectName)) ??
+      digest.activeProjects.find((p) => {
+        const pn = normalizeNameForMatch(p.name);
+        const tn = normalizeNameForMatch(projectName || text);
+        return pn.length >= 4 && tn.includes(pn);
+      });
+    const project = matchedProj?.name || projectName;
+    const engineer = matchedProj?.engineer || engineerHint;
+    if (!project || !engineer) return;
+
+    const dedupeKey = `${normalizeNameForMatch(engineer)}::${normalizeNameForMatch(project)}`;
+    if (seenKey.has(dedupeKey)) return;
+    seenKey.add(dedupeKey);
+
+    const isPour = /(dhalan|pour|cast)/i.test(text);
+    const clampedStart = Math.max(9 * 60, Math.min(16 * 60, startMins));
+    const endMins = Math.min(17 * 60, clampedStart + (isPour ? 90 : 60));
+    const startTime = formatMinutesToHHMM(clampedStart);
+    const endTime = formatMinutesToHHMM(endMins);
+
+    out.push({
+      id: `pin-${source === 'Auto-ERP' ? 'erp' : 'wa'}-${idx}`,
+      engineer,
+      project,
+      timeSlot: `${startTime}–${endTime}`,
+      startTime,
+      endTime,
+      reason: text.replace(/\s+/g, ' ').trim().slice(0, 140),
+      source,
+    });
+  };
+
+  (digest.lastSiteReports ?? []).forEach((rep, idx) => {
+    const combined = [rep.decisions, rep.problems, ...rep.workItems].filter(Boolean).join(' · ');
+    tryAddAutoPin(rep.project, rep.engineer, combined, 'Auto-ERP', idx);
+  });
+
+  recentWhatsapp.forEach((wa, idx) => {
+    tryAddAutoPin(wa.site || wa.group, wa.sender, wa.summary, 'Auto-WhatsApp', idx);
+  });
+
+  return out.sort((a, b) => a.startTime.localeCompare(b.startTime));
+}
+
+function classifyDispatchPriority(
+  rep: ErpDigestLastSiteReport | undefined,
+  plan: ErpSitePlan | undefined,
+  isPinned: boolean
+): ErpDispatchPriority {
+  if (isPinned) return 'Pinned';
+  const text = `${rep?.workItems.join(' ') ?? ''} ${rep?.problems ?? ''} ${rep?.decisions ?? ''} ${rep?.requirementItems.join(' ') ?? ''}`.toLowerCase();
+  if (/\b(dhalan|pour|pouring|casting|slab cast|concrete pour)\b/.test(text)) {
+    return 'Concrete Pour';
+  }
+  if (plan?.matchedSopCodes.some((c) => /^HP-\d{2}/.test(c))) {
+    return 'Hold Point';
+  }
+  if (rep?.problems) return 'Blocker';
+  if (!rep || (rep.isTodayMissing && (rep.daysSinceLastReport ?? 99) >= 2)) {
+    return 'Stale DSR';
+  }
+  return 'Routine QC';
+}
+
+const PRIORITY_RANK: Record<ErpDispatchPriority, number> = {
+  Pinned: 0,
+  'Concrete Pour': 1,
+  'Hold Point': 2,
+  Blocker: 3,
+  'Stale DSR': 4,
+  'Routine QC': 5,
+};
+
+export function buildDeterministicEngineerDispatches(
+  digest: ErpCompactDigest,
+  sitePlans: ErpSitePlan[],
+  pins: ErpAppointmentPin[],
+  pmSites: PmSiteRef[]
+): ErpEngineerDispatch[] {
+  const WORK_START = 9 * 60; // 09:00
+  const WORK_END = 17 * 60; // 17:00
+  const lastReportByProject = new Map(
+    (digest.lastSiteReports ?? []).map((r) => [normalizeNameForMatch(r.project), r])
+  );
+  const planByProject = new Map(
+    sitePlans.map((sp) => [normalizeNameForMatch(sp.project), sp])
+  );
+  const missingSet = new Set(
+    (digest.missingTodayReports ?? []).map((m) => normalizeNameForMatch(m.project))
+  );
+
+  // Group ALL active projects (14-15+) by engineer
+  const engProjects = new Map<string, typeof digest.activeProjects>();
+  for (const p of digest.activeProjects) {
+    const eng = p.engineer.trim() || 'Unassigned';
+    const list = engProjects.get(eng) ?? [];
+    list.push(p);
+    engProjects.set(eng, list);
+  }
+  // Ensure any pinned engineer appears even if not spelled identically on project
+  for (const pin of pins) {
+    if (!Array.from(engProjects.keys()).some((k) => normalizeNameForMatch(k) === normalizeNameForMatch(pin.engineer))) {
+      engProjects.set(pin.engineer, []);
+    }
+  }
+
+  const dispatches: ErpEngineerDispatch[] = [];
+
+  for (const [engineer, projects] of engProjects.entries()) {
+    const engPins = pins.filter(
+      (pin) => normalizeNameForMatch(pin.engineer) === normalizeNameForMatch(engineer)
+    );
+    const pinByProject = new Map<string, ErpAppointmentPin>();
+    for (const pin of engPins) {
+      pinByProject.set(normalizeNameForMatch(pin.project), pin);
+    }
+
+    type Candidate = {
+      project: string;
+      siteId: string;
+      location: string;
+      cluster: string;
+      rep?: ErpDigestLastSiteReport;
+      plan?: ErpSitePlan;
+      pin?: ErpAppointmentPin;
+      priority: ErpDispatchPriority;
+      isMissing: boolean;
+      isStale: boolean;
+    };
+
+    const candidates: Candidate[] = projects.map((proj) => {
+      const norm = normalizeNameForMatch(proj.name);
+      const rep = lastReportByProject.get(norm);
+      const plan = planByProject.get(norm);
+      const pin = pinByProject.get(norm);
+      const isMissing = missingSet.has(norm) || Boolean(rep?.isTodayMissing);
+      const isStale = Boolean(rep && rep.lastReportDate !== digest.snapshotDate);
+      const location = proj.location || rep?.location || '';
+      return {
+        project: proj.name,
+        siteId: matchProjectToSiteId(proj.name, pmSites),
+        location,
+        cluster: normalizeLocationCluster(location, proj.name),
+        rep,
+        plan,
+        pin,
+        priority: classifyDispatchPriority(rep, plan, Boolean(pin)),
+        isMissing,
+        isStale,
+      };
+    });
+
+    // Include manual pins targeting projects not in this engineer's default ERP list
+    for (const pin of engPins) {
+      const norm = normalizeNameForMatch(pin.project);
+      if (!candidates.some((c) => normalizeNameForMatch(c.project) === norm)) {
+        const rep = lastReportByProject.get(norm);
+        const plan = planByProject.get(norm);
+        candidates.push({
+          project: pin.project,
+          siteId: matchProjectToSiteId(pin.project, pmSites),
+          location: rep?.location || '',
+          cluster: normalizeLocationCluster(rep?.location || '', pin.project),
+          rep,
+          plan,
+          pin,
+          priority: 'Pinned',
+          isMissing: missingSet.has(norm) || Boolean(rep?.isTodayMissing),
+          isStale: Boolean(rep && rep.lastReportDate !== digest.snapshotDate),
+        });
+      }
+    }
+
+    // Track occupied intervals from pinned appointments
+    const occupied: Array<{ start: number; end: number; cluster: string }> = [];
+    const slotItems: ErpDispatchSlot[] = [];
+
+    for (const c of candidates.filter((x) => Boolean(x.pin))) {
+      const pin = c.pin!;
+      const startM = parseHHMMToMinutes(pin.startTime) ?? WORK_START;
+      const endM = parseHHMMToMinutes(pin.endTime) ?? Math.min(WORK_END, startM + 90);
+      occupied.push({ start: startM, end: endM, cluster: c.cluster });
+      slotItems.push(buildSlotFromCandidate(c, formatMinutesToHHMM(startM), formatMinutesToHHMM(endM), true));
+    }
+
+    // Cluster unpinned sites by ERP location, ordering clusters by highest-priority site first
+    const unpinned = candidates.filter((x) => !x.pin);
+    const clusterRank = new Map<string, number>();
+    for (const c of unpinned) {
+      const cur = clusterRank.get(c.cluster) ?? 99;
+      if (PRIORITY_RANK[c.priority] < cur) clusterRank.set(c.cluster, PRIORITY_RANK[c.priority]);
+    }
+    unpinned.sort((a, b) => {
+      const cA = clusterRank.get(a.cluster) ?? 99;
+      const cB = clusterRank.get(b.cluster) ?? 99;
+      if (cA !== cB) return cA - cB;
+      if (a.cluster !== b.cluster) return a.cluster.localeCompare(b.cluster);
+      return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+    });
+
+    // Place unpinned visits inside free 09:00-17:00 windows (60-90 min slots + transit gap)
+    const findNextSlot = (duration: number, cluster: string): { start: number; end: number } | null => {
+      occupied.sort((a, b) => a.start - b.start);
+      let cursor = WORK_START;
+      for (const occ of occupied) {
+        const bufferBefore = cursor > WORK_START ? 15 : 0;
+        const candidateStart = cursor + bufferBefore;
+        const bufferAfter = occ.cluster === cluster ? 0 : 15;
+        if (candidateStart + duration + bufferAfter <= occ.start) {
+          return { start: candidateStart, end: candidateStart + duration };
+        }
+        if (occ.end > cursor) cursor = occ.end;
+      }
+      const tailBuffer = cursor > WORK_START ? 15 : 0;
+      const tailStart = cursor + tailBuffer;
+      if (tailStart + duration <= WORK_END) {
+        return { start: tailStart, end: tailStart + duration };
+      }
+      // Tighten to 60 min if 90 min doesn't fit
+      if (duration > 60 && tailStart + 60 <= WORK_END) {
+        return { start: tailStart, end: tailStart + 60 };
+      }
+      return null;
+    };
+
+    for (const c of unpinned) {
+      const desiredDuration =
+        c.priority === 'Concrete Pour' || c.priority === 'Hold Point' ? 90 : 60;
+      const fit = findNextSlot(desiredDuration, c.cluster);
+      if (fit) {
+        occupied.push({ start: fit.start, end: fit.end, cluster: c.cluster });
+        slotItems.push(
+          buildSlotFromCandidate(c, formatMinutesToHHMM(fit.start), formatMinutesToHHMM(fit.end), false)
+        );
+      } else {
+        // Keep overflow sites visible as end-of-day remote check-in (never silently drop any of 14-15 sites)
+        slotItems.push(buildSlotFromCandidate(c, '16:30', '17:00', false));
+      }
+    }
+
+    slotItems.sort((a, b) => a.startTime.localeCompare(b.startTime));
+
+    const locationClusters = Array.from(
+      new Set(candidates.map((c) => c.cluster).filter(Boolean))
+    );
+    const assignedSites = candidates.map((c) => c.project);
+    const missingReports = candidates.filter((c) => c.isMissing).map((c) => c.project);
+    const pinnedCount = slotItems.filter((s) => s.isPinned).length;
+
+    const waLines = [
+      `Good morning ${engineer} ji — Today's JCG Site Route (${digest.snapshotDate}):`,
+      ...slotItems.map((s) => {
+        const loc = s.location ? ` (${s.location})` : '';
+        const sop = s.sopCodes.length > 0 ? ` [${s.sopCodes.slice(0, 2).join('/')}]` : '';
+        const staleNote = s.isTodayDsrMissing
+          ? s.sourceReportDate
+            ? ` (using ${s.sourceReportDate} DSR — submit today's DSR)`
+            : ' (no DSR yet — submit today)'
+          : '';
+        return `• ${s.startTime}–${s.endTime}: ${s.project}${loc} — ${s.visitReason}${sop}${staleNote}`;
+      }),
+      ...slotItems.slice(0, 3).flatMap((s) =>
+        s.dutyChecklist[0] ? [`  → ${s.project}: ${s.dutyChecklist[0]}`] : []
+      ),
+      ...(missingReports.length > 0
+        ? [`Please upload today's ERP DSR before 5 PM for: ${missingReports.join(', ')}.`]
+        : []),
+      `Confirm pani halne/curing, PPE, mistri count & tomorrow's saria/cement/baluwa/gitti order by 4 PM.`,
+    ];
+
+    dispatches.push({
+      engineer,
+      locationClusters,
+      assignedSites,
+      missingReports,
+      pinnedCount,
+      slots: slotItems,
+      whatsappSchedule: waLines.join('\n'),
+    });
+  }
+
+  return dispatches.sort((a, b) => {
+    const aUrg = a.slots.filter((s) => s.priorityTag === 'Concrete Pour' || s.priorityTag === 'Pinned').length;
+    const bUrg = b.slots.filter((s) => s.priorityTag === 'Concrete Pour' || s.priorityTag === 'Pinned').length;
+    if (bUrg !== aUrg) return bUrg - aUrg;
+    return b.slots.length - a.slots.length;
+  });
+
+  function buildSlotFromCandidate(
+    c: {
+      project: string;
+      siteId: string;
+      location: string;
+      rep?: ErpDigestLastSiteReport;
+      plan?: ErpSitePlan;
+      pin?: ErpAppointmentPin;
+      priority: ErpDispatchPriority;
+      isMissing: boolean;
+      isStale: boolean;
+    },
+    startTime: string,
+    endTime: string,
+    isPinned: boolean
+  ): ErpDispatchSlot {
+    const visitReason = isPinned && c.pin
+      ? c.pin.reason
+      : c.priority === 'Concrete Pour'
+        ? 'Concrete pour (dhalan) supervision'
+        : c.priority === 'Hold Point'
+          ? `${c.plan?.stageSummary || 'Hold Point inspection'}`
+          : c.priority === 'Blocker'
+            ? `Resolve blocker: ${(c.rep?.problems || '').slice(0, 72)}`
+            : c.priority === 'Stale DSR'
+              ? `Catch-up visit & DSR check (last ${c.rep?.lastReportDate || 'none'})`
+              : c.plan?.stageSummary || 'Routine QC & progress check';
+
+    const dutyChecklist = c.plan?.actionPlan.slice(0, 3) ?? [
+      `Inspect aajako kaam, mistri/labor count & morning photos.`,
+      `Verify curing (pani halne), safety PPE & material stock vs requirements.`,
+    ];
+    const considerations: string[] = [];
+    if (c.rep?.manpowerNote) considerations.push(`Last manpower: ${c.rep.manpowerNote}`);
+    if (c.rep?.requirementItems.length) {
+      considerations.push(`Materials needed: ${c.rep.requirementItems.slice(0, 2).join(', ')}`);
+    }
+    if (c.isMissing) {
+      considerations.push(
+        c.rep?.lastReportDate
+          ? `Using ${c.rep.lastReportDate} report (${c.rep.daysSinceLastReport ?? '?'}d old) — today's DSR missing.`
+          : 'No ERP report found yet — file initial DSR today.'
+      );
+    }
+    if (c.plan?.nextChecks[0]) considerations.push(c.plan.nextChecks[0]);
+
+    return {
+      id: `ds-${normalizeNameForMatch(c.project).slice(0, 14) || 'x'}-${startTime.replace(':', '')}`,
+      startTime,
+      endTime,
+      project: c.project,
+      siteId: c.siteId,
+      location: c.location,
+      visitReason: visitReason.slice(0, 140),
+      priorityTag: c.priority,
+      sourceReportDate: c.rep?.lastReportDate ?? null,
+      daysSinceLastReport: c.rep?.daysSinceLastReport ?? null,
+      isUsingStaleReport: c.isStale,
+      isTodayDsrMissing: c.isMissing,
+      sopCodes: c.plan?.matchedSopCodes.slice(0, 4) ?? ['SOP-DAILY'],
+      dutyChecklist,
+      considerations: considerations.slice(0, 3),
+      isPinned,
+      ...(isPinned && c.pin ? { pinSource: c.pin.source } : {}),
+    };
+  }
+}
+
+function sanitizeEngineerDispatches(
+  raw: unknown,
+  digest: ErpCompactDigest,
+  fallbackDispatches: ErpEngineerDispatch[],
+  pins: ErpAppointmentPin[],
+  pmSites: PmSiteRef[]
+): ErpEngineerDispatch[] {
+  if (!Array.isArray(raw) || raw.length === 0) return fallbackDispatches;
+  const lastReportByProject = new Map(
+    (digest.lastSiteReports ?? []).map((r) => [normalizeNameForMatch(r.project), r])
+  );
+  const projectByNorm = new Map(
+    digest.activeProjects.map((p) => [normalizeNameForMatch(p.name), p])
+  );
+  const missingSet = new Set(
+    (digest.missingTodayReports ?? []).map((m) => normalizeNameForMatch(m.project))
+  );
+  const out: ErpEngineerDispatch[] = [];
+  const seenEngineers = new Set<string>();
+
+  for (const entry of raw.slice(0, 15)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const engineer = typeof obj.engineer === 'string' ? obj.engineer.trim().slice(0, 60) : '';
+    if (!engineer) continue;
+    seenEngineers.add(normalizeNameForMatch(engineer));
+
+    const slots: ErpDispatchSlot[] = [];
+    if (Array.isArray(obj.slots)) {
+      for (let i = 0; i < Math.min(obj.slots.length, 10); i++) {
+        const s = obj.slots[i];
+        if (!s || typeof s !== 'object') continue;
+        const so = s as Record<string, unknown>;
+        const project = typeof so.project === 'string' ? so.project.trim().slice(0, 100) : '';
+        if (!project) continue;
+
+        const normProj = normalizeNameForMatch(project);
+        const rep = lastReportByProject.get(normProj);
+        const activeProj = projectByNorm.get(normProj);
+        const matchedPin = pins.find(
+          (p) =>
+            normalizeNameForMatch(p.engineer) === normalizeNameForMatch(engineer) &&
+            normalizeNameForMatch(p.project) === normProj
+        );
+
+        const startM = parseHHMMToMinutes(typeof so.startTime === 'string' ? so.startTime : '') ?? 9 * 60 + i * 60;
+        const endM = parseHHMMToMinutes(typeof so.endTime === 'string' ? so.endTime : '') ?? Math.min(17 * 60, startM + 60);
+        const startTime = formatMinutesToHHMM(Math.max(7 * 60, Math.min(17 * 60, startM)));
+        const endTime = formatMinutesToHHMM(Math.max(startM + 30, Math.min(18 * 60, endM)));
+
+        const priorityTag = VALID_DISPATCH_PRIORITIES.has(so.priorityTag as ErpDispatchPriority)
+          ? (so.priorityTag as ErpDispatchPriority)
+          : matchedPin
+            ? 'Pinned'
+            : 'Routine QC';
+
+        const sourceReportDate =
+          rep?.lastReportDate ||
+          (typeof so.sourceReportDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(so.sourceReportDate.trim())
+            ? so.sourceReportDate.trim()
+            : null);
+        const isTodayDsrMissing = missingSet.has(normProj) || Boolean(so.isTodayDsrMissing);
+        const isUsingStaleReport = Boolean(
+          sourceReportDate && sourceReportDate !== digest.snapshotDate
+        );
+
+        const rawSiteId = typeof so.siteId === 'string' ? so.siteId.trim() : '';
+        const siteId =
+          rawSiteId && pmSites.some((p) => p.id === rawSiteId)
+            ? rawSiteId
+            : matchProjectToSiteId(project, pmSites);
+
+        slots.push({
+          id: `ds-ai-${i}-${normProj.slice(0, 14) || 'x'}`,
+          startTime,
+          endTime,
+          project,
+          siteId,
+          location:
+            (typeof so.location === 'string' && so.location.trim().slice(0, 80)) ||
+            activeProj?.location ||
+            rep?.location ||
+            '',
+          visitReason:
+            typeof so.visitReason === 'string' ? so.visitReason.trim().slice(0, 140) : 'Site inspection',
+          priorityTag,
+          sourceReportDate,
+          daysSinceLastReport: rep?.daysSinceLastReport ?? null,
+          isUsingStaleReport,
+          isTodayDsrMissing,
+          sopCodes: sanitizeStringArray(so.sopCodes, 5, 24),
+          dutyChecklist: sanitizeStringArray(so.dutyChecklist, 5, 200),
+          considerations: sanitizeStringArray(so.considerations, 4, 200),
+          isPinned: Boolean(so.isPinned || matchedPin),
+          ...(matchedPin ? { pinSource: matchedPin.source } : {}),
+        });
+      }
+    }
+
+    if (slots.length === 0) continue;
+    slots.sort((a, b) => a.startTime.localeCompare(b.startTime));
+
+    out.push({
+      engineer,
+      locationClusters: sanitizeStringArray(obj.locationClusters, 6, 40),
+      assignedSites: sanitizeStringArray(obj.assignedSites, 15, 80),
+      missingReports: sanitizeStringArray(obj.missingReports, 15, 80),
+      pinnedCount: slots.filter((s) => s.isPinned).length,
+      slots,
+      whatsappSchedule:
+        typeof obj.whatsappSchedule === 'string'
+          ? obj.whatsappSchedule.trim().slice(0, 2200)
+          : '',
+    });
+  }
+
+  // Never silently lose an active engineer if Gemini omitted one
+  for (const fb of fallbackDispatches) {
+    if (!seenEngineers.has(normalizeNameForMatch(fb.engineer))) {
+      out.push(fb);
+    }
+  }
+
+  return out.length > 0 ? out : fallbackDispatches;
+}
+
 export function sanitizePmBriefing(
   parsed: Record<string, unknown>,
   digest: ErpCompactDigest,
   fallbackBriefing: ErpPmBriefing,
-  pmSites: PmSiteRef[] = []
+  pmSites: PmSiteRef[] = [],
+  pins: ErpAppointmentPin[] = []
 ): ErpPmBriefing {
   const redFlags = sanitizeRedFlags(parsed.red_flags, digest, pmSites);
   const engineerDirectives = sanitizeEngineerDirectives(parsed.engineer_directives);
@@ -1006,10 +1688,19 @@ export function sanitizePmBriefing(
   );
   const crossCheckFindings = sanitizeCrossCheckFindings(parsed.cross_check_findings);
   const sitePlans = sanitizeSitePlans(parsed.site_plans, digest, pmSites);
+  const engineerDispatches = sanitizeEngineerDispatches(
+    parsed.engineer_dispatches,
+    digest,
+    fallbackBriefing.engineerDispatches ?? [],
+    pins,
+    pmSites
+  );
 
   return {
     redFlags: redFlags.length > 0 ? redFlags : fallbackBriefing.redFlags,
     sitePlans: sitePlans.length > 0 ? sitePlans : fallbackBriefing.sitePlans,
+    engineerDispatches,
+    pinnedAppointments: pins.length > 0 ? pins : fallbackBriefing.pinnedAppointments ?? [],
     engineerDirectives:
       engineerDirectives.length > 0
         ? engineerDirectives
@@ -1141,7 +1832,8 @@ function inferSopGuidanceFromReport(
 export function buildFallbackErpInsights(
   digest: ErpCompactDigest,
   aiErrorReason?: string,
-  pmSites: PmSiteRef[] = []
+  pmSites: PmSiteRef[] = [],
+  pins: ErpAppointmentPin[] = []
 ): {
   summary_markdown: string;
   action_items: ErpActionItem[];
@@ -1321,8 +2013,15 @@ export function buildFallbackErpInsights(
   }
 
   const sitePlans: ErpSitePlan[] = (digest.lastSiteReports ?? [])
-    .slice(0, 20)
+    .slice(0, 25)
     .map((rep) => inferSopGuidanceFromReport(rep, digest, pmSites));
+
+  const engineerDispatches = buildDeterministicEngineerDispatches(
+    digest,
+    sitePlans,
+    pins,
+    pmSites
+  );
 
   const engineerDirectives: ErpEngineerDirective[] = Array.from(engMap.entries()).map(
     ([engineer, data]) => {
@@ -1450,6 +2149,8 @@ export function buildFallbackErpInsights(
     pmBriefing: {
       redFlags: redFlags.slice(0, 14),
       sitePlans,
+      engineerDispatches,
+      pinnedAppointments: pins,
       engineerDirectives,
       simonBrief,
       procurementList,
@@ -1471,8 +2172,9 @@ function authorizeBearerSecret(
 export async function handleErpSyncRequest(params: {
   headers: Record<string, string | string[] | undefined>;
   clientIp?: string;
+  manualPins?: unknown;
 }): Promise<AiHandlerResult> {
-  const { headers, clientIp = 'unknown' } = params;
+  const { headers, clientIp = 'unknown', manualPins: rawManualPins } = params;
   const authHeader = getHeaderValue(headers, 'authorization');
   const erpSyncSecret = (process.env.ERP_SYNC_SECRET || '').trim();
   const cronSecret = (process.env.CRON_SECRET || '').trim();
@@ -1564,12 +2266,19 @@ export async function handleErpSyncRequest(params: {
     };
   }
 
-  // Step C: Build compact 7-day digest + deterministic missing reports before calling Gemini
+  // Step C: Build compact digest (all 14-15+ sites + diagnostics + merged auto/manual pins)
   const digest = buildCompactErpDigest(rawPayloads);
   digest.pmCrossCheck = pmContext.summary;
+  const manualPins = sanitizeManualPins(rawManualPins);
+  const pinnedAppointments = extractAutoPinnedAppointments(
+    digest,
+    pmContext.recentWhatsappMessages,
+    manualPins
+  );
+  digest.pinnedAppointments = pinnedAppointments;
 
   // Step D: Call existing Gemini key rotation / timeout + auto-fallback helper
-  const fallback = buildFallbackErpInsights(digest, undefined, pmContext.sites);
+  const fallback = buildFallbackErpInsights(digest, undefined, pmContext.sites, pinnedAppointments);
   let summaryMarkdown = fallback.summary_markdown;
   let actionItems: ErpActionItem[] = fallback.action_items;
   let pmBriefing: ErpPmBriefing = fallback.pmBriefing;
@@ -1583,13 +2292,13 @@ export async function handleErpSyncRequest(params: {
 
   if (apiKeys.length === 0) {
     aiWarning = 'GEMINI_API_KEY is not configured; saved deterministic ERP summary.';
-    const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites);
+    const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites, pinnedAppointments);
     summaryMarkdown = fb.summary_markdown;
     actionItems = fb.action_items;
     pmBriefing = fb.pmBriefing;
   } else if (remainingForAi < MIN_RETRY_BUDGET_MS + 1_000) {
     aiWarning = 'ERP fetch consumed most of the time budget; saved deterministic ERP summary.';
-    const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites);
+    const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites, pinnedAppointments);
     summaryMarkdown = fb.summary_markdown;
     actionItems = fb.action_items;
     pmBriefing = fb.pmBriefing;
@@ -1602,10 +2311,26 @@ export async function handleErpSyncRequest(params: {
       const model = resolveCostEfficientModel(appSettings.model || process.env.AI_MODEL);
       primaryModel = model;
 
+      // Group active sites by engineer and by location cluster so Gemini routes all 14-15+ sites accurately
+      const projectsByEngineer: Record<string, Array<{ name: string; code: string; location: string; cluster: string }>> = {};
+      for (const p of digest.activeProjects) {
+        const eng = p.engineer.trim() || 'Unassigned';
+        if (!projectsByEngineer[eng]) projectsByEngineer[eng] = [];
+        projectsByEngineer[eng].push({
+          name: p.name,
+          code: p.code,
+          location: p.location,
+          cluster: normalizeLocationCluster(p.location, p.name),
+        });
+      }
+
       const promptInput = [
         `SNAPSHOT_DATE: ${digest.snapshotDate}`,
-        `COMPACT_ERP_DIGEST_JSON:\n${JSON.stringify(digest)}`,
+        `ACTIVE_PROJECTS_BY_ENGINEER_JSON:\n${JSON.stringify(projectsByEngineer)}`,
+        `PINNED_APPOINTMENTS_JSON:\n${JSON.stringify(pinnedAppointments)}`,
+        `REPORT_DIAGNOSTICS_JSON:\n${JSON.stringify(digest.reportDiagnostics ?? {})}`,
         `LAST_SITE_REPORTS_JSON:\n${JSON.stringify(digest.lastSiteReports ?? [])}`,
+        `COMPACT_ERP_DIGEST_JSON:\n${JSON.stringify(digest)}`,
         `JCG_SOP_REFERENCE:\n${buildJcgSopReferenceText()}`,
         `PM_COMMAND_SITES_JSON:\n${JSON.stringify(pmContext.sites)}`,
         `PM_OPEN_BLOCKERS_JSON:\n${JSON.stringify(pmContext.openBlockers)}`,
@@ -1662,7 +2387,13 @@ export async function handleErpSyncRequest(params: {
         if (sanitizedItems.length > 0) {
           actionItems = sanitizedItems;
         }
-        pmBriefing = sanitizePmBriefing(parsed, digest, fallback.pmBriefing, pmContext.sites);
+        pmBriefing = sanitizePmBriefing(
+          parsed,
+          digest,
+          fallback.pmBriefing,
+          pmContext.sites,
+          pinnedAppointments
+        );
       } else {
         aiWarning = 'Gemini returned an empty response; saved deterministic ERP summary.';
       }
@@ -1673,7 +2404,7 @@ export async function handleErpSyncRequest(params: {
           : err instanceof Error
             ? redactPotentialApiKeys(err.message).slice(0, 220)
             : 'AI summary temporarily unavailable.';
-      const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites);
+      const fb = buildFallbackErpInsights(digest, aiWarning, pmContext.sites, pinnedAppointments);
       summaryMarkdown = fb.summary_markdown;
       actionItems = fb.action_items;
       pmBriefing = fb.pmBriefing;

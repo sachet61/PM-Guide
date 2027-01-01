@@ -10,11 +10,13 @@ import {
   ChevronUp,
   ClipboardCheck,
   ClipboardCopy,
+  Clock,
   Database,
   FileText,
   FileWarning,
   Loader2,
   Lock,
+  MapPin,
   MessageSquare,
   Package,
   PackageX,
@@ -23,6 +25,7 @@ import {
   ShieldCheck,
   StickyNote,
   Timer,
+  Trash2,
   TrendingDown,
   Users,
 } from 'lucide-react';
@@ -31,6 +34,7 @@ import { supabase } from '../lib/supabase';
 import type { AiChatAction } from '../lib/ai-actions';
 import type { Site } from '../types/database';
 import type {
+  ErpAppointmentPin,
   ErpCompactDigest,
   ErpCrossCheckFinding,
   ErpDigestLastSiteReport,
@@ -43,11 +47,14 @@ import type {
   ErpDigestReport,
   ErpDigestVerification,
   ErpDigestWeeklyReport,
+  ErpDispatchPriority,
   ErpEngineerDirective,
+  ErpEngineerDispatch,
   ErpPmBriefing,
   ErpProcurementList,
   ErpRedFlag,
   ErpRedFlagSeverity,
+  ErpReportDiagnostics,
   ErpSimonBrief,
   ErpSitePlan,
 } from '../lib/jadan-erp';
@@ -195,6 +202,44 @@ function severityTextClass(severity: ErpActionPriority | ErpRedFlagSeverity): st
   }
 }
 
+function dispatchPriorityTextClass(priority: ErpDispatchPriority): string {
+  switch (priority) {
+    case 'Concrete Pour':
+      return 'text-[#EA580C]';
+    case 'Pinned':
+      return 'text-[#0F172A]';
+    case 'Hold Point':
+      return 'text-[#C2410C]';
+    case 'Blocker':
+      return 'text-red-700';
+    case 'Stale DSR':
+      return 'text-amber-700';
+    default:
+      return 'text-slate-600';
+  }
+}
+
+const MANUAL_PINS_STORAGE_PREFIX = 'jcg-erp-manual-pins-v1:';
+
+function readManualPinsFromStorage(dateKey: string): ErpAppointmentPin[] {
+  try {
+    const raw = window.localStorage.getItem(`${MANUAL_PINS_STORAGE_PREFIX}${dateKey}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ErpAppointmentPin[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeManualPinsToStorage(dateKey: string, pins: ErpAppointmentPin[]): void {
+  try {
+    window.localStorage.setItem(`${MANUAL_PINS_STORAGE_PREFIX}${dateKey}`, JSON.stringify(pins));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 async function buildAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -325,6 +370,26 @@ export function ErpInsightsTab({
   const [actionErrorByFlag, setActionErrorByFlag] = useState<Record<string, string>>({});
   const [showAllSitePlans, setShowAllSitePlans] = useState(false);
 
+  // Dispatch schedule filter, diagnostics drawer, and manual time-pinned appointments
+  const [selectedEngineer, setSelectedEngineer] = useState<string>('ALL');
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [showPinForm, setShowPinForm] = useState(false);
+  const pinDateKey = logDate || latest?.snapshot_date || new Date().toISOString().slice(0, 10);
+  const [manualPins, setManualPins] = useState<ErpAppointmentPin[]>(() =>
+    typeof window === 'undefined' ? [] : readManualPinsFromStorage(pinDateKey)
+  );
+  const [pinsDirty, setPinsDirty] = useState(false);
+  const [pinEngineer, setPinEngineer] = useState('');
+  const [pinProject, setPinProject] = useState('');
+  const [pinStart, setPinStart] = useState('10:00');
+  const [pinEnd, setPinEnd] = useState('11:30');
+  const [pinReason, setPinReason] = useState('');
+
+  useEffect(() => {
+    setManualPins(readManualPinsFromStorage(pinDateKey));
+    setPinsDirty(false);
+  }, [pinDateKey]);
+
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
@@ -410,10 +475,14 @@ export function ErpInsightsTab({
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), CLIENT_SYNC_TIMEOUT_MS);
     try {
-      const headers = await buildAuthHeaders();
+      const headers = {
+        ...(await buildAuthHeaders()),
+        'Content-Type': 'application/json',
+      };
       const resp = await fetch('/api/erp/sync', {
         method: 'POST',
         headers,
+        body: JSON.stringify({ manualPins }),
         signal: controller.signal,
       });
       const json = (await resp.json().catch(() => ({}))) as {
@@ -442,6 +511,7 @@ export function ErpInsightsTab({
         setLatest(saved);
         setSelectedId(saved.id);
         setAddedKeys({});
+        setPinsDirty(false);
         setHistory((prev) => [saved, ...prev.filter((row) => row.id !== saved.id)].slice(0, 20));
       }
 
@@ -454,7 +524,7 @@ export function ErpInsightsTab({
       if (warnings.length > 0) {
         setWarningMessage(warnings.join(' · '));
       }
-      setSuccessMessage('Synced fresh read-only snapshot from Jadan ERP.');
+      setSuccessMessage('Synced fresh read-only snapshot & updated engineer routes.');
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         setErrorMessage('ERP sync timed out after 58s. Please try again in a moment.');
@@ -600,16 +670,76 @@ export function ErpInsightsTab({
     : [];
 
   const pmBriefing: ErpPmBriefing | null = digest?.pmBriefing ?? null;
+  const reportDiagnostics: ErpReportDiagnostics | null = digest?.reportDiagnostics ?? null;
   const missingReports: ErpDigestMissingReport[] = digest?.missingTodayReports ?? [];
   const sevenDayTrends: ErpDigestProjectTrend[] = digest?.sevenDayTrends ?? [];
   const lastSiteReports: ErpDigestLastSiteReport[] = digest?.lastSiteReports ?? [];
   const redFlags: ErpRedFlag[] = pmBriefing?.redFlags ?? [];
   const sitePlans: ErpSitePlan[] = pmBriefing?.sitePlans ?? [];
+  const engineerDispatches: ErpEngineerDispatch[] = pmBriefing?.engineerDispatches ?? [];
+  const snapshotPins: ErpAppointmentPin[] =
+    pmBriefing?.pinnedAppointments ?? digest?.pinnedAppointments ?? [];
+  const autoPins = snapshotPins.filter((p) => p.source !== 'Manual');
+  const combinedPins: ErpAppointmentPin[] = [...manualPins, ...autoPins].sort((a, b) =>
+    a.startTime.localeCompare(b.startTime)
+  );
   const engineerDirectives: ErpEngineerDirective[] = pmBriefing?.engineerDirectives ?? [];
   const simonBrief: ErpSimonBrief | null = pmBriefing?.simonBrief ?? null;
   const procurementList: ErpProcurementList | null = pmBriefing?.procurementList ?? null;
   const crossCheckFindings: ErpCrossCheckFinding[] = pmBriefing?.crossCheckFindings ?? [];
   const visibleSitePlans = showAllSitePlans ? sitePlans : sitePlans.slice(0, 6);
+
+  const visibleDispatches = useMemo(() => {
+    if (selectedEngineer === 'ALL') return engineerDispatches;
+    return engineerDispatches.filter((d) => d.engineer === selectedEngineer);
+  }, [engineerDispatches, selectedEngineer]);
+
+  const erpEngineerNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const d of engineerDispatches) names.add(d.engineer);
+    for (const p of digest?.activeProjects ?? []) {
+      if (p.engineer.trim()) names.add(p.engineer.trim());
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [digest?.activeProjects, engineerDispatches]);
+
+  const erpProjectNames = useMemo(
+    () => (digest?.activeProjects ?? []).map((p) => p.name),
+    [digest?.activeProjects]
+  );
+
+  const handleAddManualPin = () => {
+    const eng = pinEngineer.trim();
+    const proj = pinProject.trim();
+    if (!eng || !proj) {
+      setErrorMessage('Enter both engineer and site to pin an appointment.');
+      return;
+    }
+    const nextPin: ErpAppointmentPin = {
+      id: `pin-manual-${Date.now()}`,
+      engineer: eng,
+      project: proj,
+      startTime: pinStart || '10:00',
+      endTime: pinEnd || '11:30',
+      timeSlot: `${pinStart || '10:00'}–${pinEnd || '11:30'}`,
+      reason: pinReason.trim() || 'Pinned site appointment',
+      source: 'Manual',
+    };
+    const next = [...manualPins, nextPin].sort((a, b) => a.startTime.localeCompare(b.startTime));
+    setManualPins(next);
+    writeManualPinsToStorage(pinDateKey, next);
+    setPinsDirty(true);
+    setPinReason('');
+    setShowPinForm(false);
+    setErrorMessage(null);
+  };
+
+  const handleRemoveManualPin = (id: string) => {
+    const next = manualPins.filter((p) => p.id !== id);
+    setManualPins(next);
+    writeManualPinsToStorage(pinDateKey, next);
+    setPinsDirty(true);
+  };
 
   const missingReportsCount =
     typeof metrics.missingReportsCount === 'number'
@@ -838,6 +968,416 @@ export function ErpInsightsTab({
         </div>
       ) : (
         <>
+          {/* Compact Collapsible Sync Diagnostics (zero secrets) */}
+          {reportDiagnostics && (
+            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                aria-expanded={showDiagnostics}
+                className="w-full min-h-[44px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                <span className="text-xs text-slate-600 font-mono tabular-nums truncate">
+                  <span className="font-semibold text-slate-900 font-sans">Sync Diagnostics</span>
+                  {' · '}
+                  Source: {reportDiagnostics.reportSource}
+                  {' · '}
+                  {reportDiagnostics.reportsMatchedToday} today / {reportDiagnostics.totalRawReports} raw
+                  {reportDiagnostics.unmatchedReportCount > 0 ? (
+                    <span className="text-[#C2410C] font-semibold">
+                      {' · '}
+                      {reportDiagnostics.unmatchedReportCount} unmatched
+                    </span>
+                  ) : null}
+                  {reportDiagnostics.latestReportDateSeen
+                    ? ` · Latest: ${reportDiagnostics.latestReportDateSeen}`
+                    : ''}
+                </span>
+                {showDiagnostics ? (
+                  <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                )}
+              </button>
+              {showDiagnostics && (
+                <div className="border-t border-slate-200 px-4 py-3 bg-slate-50/50 text-xs space-y-2">
+                  <p className="text-slate-700 font-mono tabular-nums">
+                    <span className="font-sans font-semibold text-slate-900">Status breakdown:</span>{' '}
+                    {Object.keys(reportDiagnostics.statusCounts).length > 0
+                      ? Object.entries(reportDiagnostics.statusCounts)
+                          .map(([k, v]) => `${k}: ${v}`)
+                          .join(' · ')
+                      : 'No reports detected'}
+                  </p>
+                  {reportDiagnostics.unmatchedProjectLabels.length > 0 && (
+                    <p className="text-[#C2410C]">
+                      <span className="font-semibold">Unmatched project labels:</span>{' '}
+                      {reportDiagnostics.unmatchedProjectLabels.join(', ')}
+                    </p>
+                  )}
+                  {reportDiagnostics.sampleReportKeys.length > 0 && (
+                    <p className="text-slate-500 font-mono text-[11px] break-words">
+                      <span className="font-sans font-semibold text-slate-700">Report fields:</span>{' '}
+                      {reportDiagnostics.sampleReportKeys.join(', ')}
+                    </p>
+                  )}
+                  {reportDiagnostics.stateTopLevelKeys.length > 0 && (
+                    <p className="text-slate-500 font-mono text-[11px] break-words">
+                      <span className="font-sans font-semibold text-slate-700">/api/state keys:</span>{' '}
+                      {reportDiagnostics.stateTopLevelKeys.join(', ')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* PM-FIRST: Today's Engineer Dispatch Schedule (09:00–17:00, location-clustered) */}
+          <section className="space-y-3">
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                <div className="space-y-0.5 min-w-0">
+                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-[#EA580C] shrink-0" aria-hidden="true" />
+                    <span>Today&apos;s Engineer Dispatch Schedule</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 font-mono tabular-nums">
+                    09:00–17:00 NPT · 60–90 min visits · {engineerDispatches.length} engineer
+                    {engineerDispatches.length === 1 ? '' : 's'} · {metrics.activeProjects} active sites
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!pinEngineer && erpEngineerNames[0]) setPinEngineer(erpEngineerNames[0]);
+                      if (!pinProject && erpProjectNames[0]) setPinProject(erpProjectNames[0]);
+                      setShowPinForm((v) => !v);
+                    }}
+                    className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Pin Appointment</span>
+                  </button>
+                  {pinsDirty && (
+                    <button
+                      type="button"
+                      disabled={syncing}
+                      onClick={() => void handleSyncNow()}
+                      className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      {syncing ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>Re-route Schedule</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Inline Manual Pin Form */}
+              {showPinForm && (
+                <div className="border-b border-slate-100 pb-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
+                  <label className="space-y-1 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">Engineer</span>
+                    <input
+                      list="erp-engineer-list"
+                      value={pinEngineer}
+                      onChange={(e) => setPinEngineer(e.target.value)}
+                      placeholder="e.g. Prabin R."
+                      className="w-full min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                    />
+                    <datalist id="erp-engineer-list">
+                      {erpEngineerNames.map((n) => (
+                        <option key={n} value={n} />
+                      ))}
+                    </datalist>
+                  </label>
+
+                  <label className="space-y-1 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">Site</span>
+                    <input
+                      list="erp-project-list"
+                      value={pinProject}
+                      onChange={(e) => setPinProject(e.target.value)}
+                      placeholder="e.g. Kaushaltar"
+                      className="w-full min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                    />
+                    <datalist id="erp-project-list">
+                      {erpProjectNames.map((n) => (
+                        <option key={n} value={n} />
+                      ))}
+                    </datalist>
+                  </label>
+
+                  <label className="space-y-1 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">Start</span>
+                    <input
+                      type="time"
+                      value={pinStart}
+                      onChange={(e) => setPinStart(e.target.value)}
+                      className="w-full min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-900"
+                    />
+                  </label>
+
+                  <label className="space-y-1 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">End</span>
+                    <input
+                      type="time"
+                      value={pinEnd}
+                      onChange={(e) => setPinEnd(e.target.value)}
+                      className="w-full min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-900"
+                    />
+                  </label>
+
+                  <label className="space-y-1 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">Reason</span>
+                    <input
+                      value={pinReason}
+                      onChange={(e) => setPinReason(e.target.value)}
+                      placeholder="Client visit / dhalan"
+                      className="w-full min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                    />
+                  </label>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAddManualPin}
+                      className="flex-1 min-h-[44px] sm:min-h-[38px] px-3 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Save Pin
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPinForm(false)}
+                      className="min-h-[44px] sm:min-h-[38px] px-2.5 rounded-lg border border-slate-200 text-xs text-slate-600 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Active Fixed Appointments (Auto + Manual) */}
+              {combinedPins.length > 0 && (
+                <div className="space-y-1.5 border-b border-slate-100 pb-3">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                    Fixed Appointments ({combinedPins.length})
+                  </p>
+                  <ul className="divide-y divide-slate-100">
+                    {combinedPins.map((pin) => (
+                      <li
+                        key={pin.id}
+                        className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <p className="text-slate-700 min-w-0">
+                          <span className="font-mono tabular-nums font-bold text-slate-900">
+                            {pin.startTime}–{pin.endTime}
+                          </span>
+                          {' · '}
+                          <span className="font-semibold text-slate-900">{pin.engineer}</span>
+                          {' · '}
+                          <span>{pin.project}</span>
+                          {' · '}
+                          <span className="text-slate-600">{pin.reason}</span>
+                          {' · '}
+                          <span className="font-mono text-[11px] text-[#C2410C]">{pin.source}</span>
+                        </p>
+                        {pin.source === 'Manual' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveManualPin(pin.id)}
+                            aria-label={`Remove pin for ${pin.project}`}
+                            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-700 hover:bg-red-50 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Engineer Filter Controls */}
+              {engineerDispatches.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit max-w-full overflow-x-auto">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEngineer('ALL')}
+                    className={`min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      selectedEngineer === 'ALL'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All ({engineerDispatches.length})
+                  </button>
+                  {engineerDispatches.map((d) => (
+                    <button
+                      key={d.engineer}
+                      type="button"
+                      onClick={() => setSelectedEngineer(d.engineer)}
+                      className={`min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        selectedEngineer === d.engineer
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {d.engineer}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {engineerDispatches.length === 0 && (
+                <p className="text-xs text-slate-500">
+                  Tap <strong>Sync Now</strong> to generate 09:00–17:00 engineer visit routes across all active ERP sites.
+                </p>
+              )}
+            </div>
+
+            {/* 1-col mobile, 2-col desktop Engineer Dispatch Cards */}
+            {visibleDispatches.length > 0 && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {visibleDispatches.map((disp) => {
+                  const copyId = `dispatch-${disp.engineer}`;
+                  const isCopied = copiedKey === copyId;
+                  return (
+                    <article
+                      key={disp.engineer}
+                      className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                          <div className="min-w-0 space-y-0.5">
+                            <h4 className="text-base font-bold text-slate-900">{disp.engineer}</h4>
+                            <p className="text-xs text-slate-500 leading-snug">
+                              {disp.locationClusters.length > 0
+                                ? disp.locationClusters.join(' · ')
+                                : 'All assigned areas'}
+                              {' · '}
+                              <span className="font-mono tabular-nums">
+                                {disp.slots.length} visit{disp.slots.length === 1 ? '' : 's'}
+                              </span>
+                              {disp.pinnedCount > 0 ? ` · ${disp.pinnedCount} pinned` : ''}
+                            </p>
+                          </div>
+                          {disp.missingReports.length > 0 && (
+                            <span className="text-xs font-semibold text-red-700 font-mono tabular-nums shrink-0">
+                              {disp.missingReports.length} missing DSR
+                            </span>
+                          )}
+                        </div>
+
+                        <ul className="divide-y divide-slate-100">
+                          {disp.slots.map((slot) => (
+                            <li key={slot.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
+                              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                                <p className="text-xs text-slate-600">
+                                  <span className="font-mono tabular-nums font-bold text-slate-900">
+                                    {slot.startTime}–{slot.endTime}
+                                  </span>
+                                  {' · '}
+                                  <span
+                                    className={`font-bold uppercase tracking-wide ${dispatchPriorityTextClass(
+                                      slot.priorityTag
+                                    )}`}
+                                  >
+                                    {slot.priorityTag}
+                                  </span>
+                                  {slot.isPinned && slot.pinSource ? (
+                                    <span className="text-slate-500"> ({slot.pinSource})</span>
+                                  ) : null}
+                                </p>
+                                {slot.sopCodes.length > 0 && (
+                                  <span className="font-mono text-[11px] font-semibold text-[#C2410C]">
+                                    {slot.sopCodes.join(' · ')}
+                                  </span>
+                                )}
+                              </div>
+
+                              <p className="text-sm font-semibold text-slate-900 leading-snug flex flex-wrap items-center gap-x-1.5">
+                                <span>{slot.project}</span>
+                                {slot.location && (
+                                  <span className="inline-flex items-center gap-0.5 text-xs font-normal text-slate-500">
+                                    <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                    {slot.location}
+                                  </span>
+                                )}
+                              </p>
+
+                              {slot.isTodayDsrMissing && (
+                                <p className="text-[11px] text-amber-800 font-medium">
+                                  {slot.sourceReportDate
+                                    ? `Using ${slot.sourceReportDate} DSR (${slot.daysSinceLastReport ?? '?'}d ago) · Today's DSR missing`
+                                    : "No ERP report yet · Submit today's DSR"}
+                                </p>
+                              )}
+
+                              <p className="text-xs text-slate-700 leading-relaxed">
+                                {slot.visitReason}
+                              </p>
+
+                              {slot.dutyChecklist.length > 0 && (
+                                <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-600 leading-relaxed">
+                                  {slot.dutyChecklist.map((duty, idx) => (
+                                    <li key={idx}>{duty}</li>
+                                  ))}
+                                </ul>
+                              )}
+
+                              {slot.considerations.length > 0 && (
+                                <p className="text-[11px] text-slate-500 leading-relaxed">
+                                  <span className="font-semibold text-slate-700">Consider:</span>{' '}
+                                  {slot.considerations.join(' · ')}
+                                </p>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      {disp.whatsappSchedule && (
+                        <div className="border-t border-slate-200 pt-3.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold uppercase tracking-wide text-slate-500 inline-flex items-center gap-1.5">
+                              <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                              WhatsApp Schedule
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(copyId, disp.whatsappSchedule)}
+                              className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                                isCopied
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                  : 'bg-[#0F172A] border-[#0F172A] text-white hover:bg-slate-800'
+                              }`}
+                            >
+                              {isCopied ? (
+                                <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <ClipboardCopy className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>{isCopied ? 'Copied' : 'Copy Schedule'}</span>
+                            </button>
+                          </div>
+                          <pre className="text-xs text-slate-700 whitespace-pre-wrap font-sans leading-relaxed bg-slate-50/70 rounded-lg p-3">
+                            {disp.whatsappSchedule}
+                          </pre>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
           {/* Missing Today's Reports (deterministic) */}
           {missingReports.length > 0 && (
             <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">

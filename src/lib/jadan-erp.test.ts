@@ -8,7 +8,13 @@ import {
   getErpConfigFromEnv,
   getXsrfTokenFromCookieJar,
 } from './jadan-erp.ts';
-import { buildFallbackErpInsights } from './erp-server.ts';
+import {
+  buildDeterministicEngineerDispatches,
+  buildFallbackErpInsights,
+  extractAutoPinnedAppointments,
+  normalizeLocationCluster,
+  sanitizeManualPins,
+} from './erp-server.ts';
 
 test('extractCookieHeaderFromResponse handles multiple Set-Cookie headers and Expires commas safely', () => {
   const headers = new Headers();
@@ -654,4 +660,336 @@ test('matchProjectToSiteId and sanitizePmBriefing validate site IDs, site_plans,
   assert.equal(sanitized.engineerDirectives[0].sopPlan?.length, 2);
   assert.equal(sanitized.crossCheckFindings.length, 1);
   assert.equal(sanitized.crossCheckFindings[0].type, 'Mismatch');
+});
+
+test('buildCompactErpDigest auto-detects object-map dailyReports, DD/MM/YYYY dates, Draft/Submitted/Approved, snake_case keys, and emits safe reportDiagnostics', () => {
+  const now = new Date('2026-12-31T11:15:00.000Z'); // 17:00 NPT on Dec 31, 2026
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            { id: 'p1', code: 'JCG-01', name: 'Kaushaltar Residence', location: 'Kaushaltar, Bhaktapur', engineer: 'Prabin', status: 'Active' },
+            { id: 'p2', code: 'JCG-02', name: 'Gatthaghar Villa', location: 'Gatthaghar, Bhaktapur', engineer: 'Prabin', status: 'Active' },
+            { id: 'p3', code: 'JCG-03', name: 'Balkot Height', location: 'Balkot, Bhaktapur', engineer: 'Rojal', status: 'Active' },
+            { id: 'p4', code: 'JCG-04', name: 'Lalitpur Hub', location: 'Satdobato, Lalitpur', engineer: 'Milan', status: 'Active' },
+          ],
+        },
+        dailyReports: {
+          a: {
+            id: 'dr-1',
+            report_date: '31/12/2026',
+            project_id: 'p1',
+            status: 'Draft',
+            work_items: ['1st floor slab dhalan prep'],
+          },
+          b: {
+            id: 'dr-2',
+            report_date: '2026/12/31',
+            code: 'JCG-02',
+            status: 'Submitted',
+            work_items: ['Column shuttering'],
+          },
+          c: {
+            id: 'dr-3',
+            report_date: '2026-12-31T09:30:00Z',
+            siteName: 'Balkot Height Site', // unique substring match
+            status: 'Approved',
+            work_items: ['Brick jodai'],
+          },
+          d: {
+            id: 'dr-deleted',
+            report_date: '2026-12-31',
+            project_id: 'p4',
+            status: 'Draft',
+            deleted: true,
+            work_items: ['Should ignore'],
+          },
+          e: {
+            id: 'dr-old',
+            report_date: '28/12/2026',
+            project_id: 'p4',
+            status: 'Submitted',
+            work_items: ['Excavation & PCC'],
+          },
+          f: {
+            id: 'dr-unmatched',
+            report_date: '2026-12-31',
+            projectName: 'Mystery Villa',
+            status: 'Draft',
+            work_items: ['Unknown site work'],
+          },
+        },
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2026-12-31', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  assert.equal(digest.snapshotDate, '2026-12-31');
+  assert.equal(digest.metrics.todayReportsCount, 4); // 3 active-site reports + 1 unmatched dated today (deleted excluded)
+  assert.equal(digest.metrics.missingReportsCount, 1); // p4 only has Dec 28
+  assert.ok(digest.reportDiagnostics);
+  assert.equal(digest.reportDiagnostics.reportSource, 'state.dailyReports');
+  assert.equal(digest.reportDiagnostics.totalRawReports, 6); // raw container length before filtering deleted
+  assert.equal(digest.reportDiagnostics.reportsMatchedToday, 4);
+  assert.equal(digest.reportDiagnostics.unmatchedReportCount, 1);
+  assert.deepEqual(digest.reportDiagnostics.unmatchedProjectLabels, ['Mystery Villa']);
+  assert.equal(digest.reportDiagnostics.statusCounts.Draft, 2);
+  assert.equal(digest.reportDiagnostics.statusCounts.Submitted, 2);
+  assert.equal(digest.reportDiagnostics.statusCounts.Approved, 1);
+  assert.ok(digest.reportDiagnostics.sampleReportKeys.includes('report_date'));
+  assert.equal(digest.reportDiagnostics.latestReportDateSeen, '2026-12-31');
+
+  const laliLast = digest.lastSiteReports?.find((r) => r.project === 'Lalitpur Hub');
+  assert.ok(laliLast);
+  assert.equal(laliLast.lastReportDate, '2026-12-28');
+  assert.equal(laliLast.daysSinceLastReport, 3);
+  assert.equal(laliLast.isTodayMissing, true);
+  assert.equal(laliLast.location, 'Satdobato, Lalitpur');
+});
+
+test('fetchJadanErpRawPayloads falls back to GET /api/daily-reports when /api/state has 0 reports', async () => {
+  const origFetch = globalThis.fetch;
+  const hitUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    hitUrls.push(url);
+    if (url.endsWith('/sanctum/csrf-cookie')) {
+      const respHeaders = new Headers();
+      respHeaders.append('set-cookie', 'XSRF-TOKEN=t1; Path=/');
+      return new Response(null, { status: 204, headers: respHeaders });
+    }
+    if (url.endsWith('/api/auth/login')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (url.endsWith('/api/state')) {
+      return new Response(JSON.stringify({ workspace: { projects: [] }, reports: [] }), { status: 200 });
+    }
+    if (url.endsWith('/api/daily-reports')) {
+      return new Response(
+        JSON.stringify({ data: [{ id: 'fb-1', date: '2026-12-31', projectId: 'p1', status: 'Submitted' }] }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const raw = await fetchJadanErpRawPayloads({
+      baseUrl: DEFAULT_ERP_URL,
+      email: 'pm@jcg.example',
+      password: 'secret',
+    });
+    assert.ok(hitUrls.some((u) => u.endsWith('/api/daily-reports')));
+    assert.equal(raw.fallbackReportEndpoint, '/api/daily-reports');
+    assert.equal(raw.fallbackReports?.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('15-site latest reports, pinning, clustering, and deterministic engineer dispatch cover every engineer & site', () => {
+  const now = new Date('2026-12-31T11:00:00.000Z'); // Dec 31 NPT
+  const engineers = ['Prabin', 'Rojal', 'Milan'];
+  const projects = Array.from({ length: 15 }, (_, i) => {
+    const eng = engineers[i % engineers.length];
+    const cluster = i % 2 === 0 ? 'Kaushaltar, Bhaktapur' : 'Satdobato, Lalitpur';
+    return {
+      id: `p${i + 1}`,
+      code: `JCG-${String(i + 1).padStart(2, '0')}`,
+      name: `Site ${i + 1}`,
+      location: cluster,
+      engineer: eng,
+      status: 'Active',
+    };
+  });
+
+  // 8 sites uploaded Dec 31; remaining 7 sites have older Dec 28 / Dec 30 reports
+  const reports = projects.map((p, i) => ({
+    id: `r-${i + 1}`,
+    date: i < 8 ? '2026-12-31' : i < 12 ? '2026-12-30' : '2026-12-28',
+    projectId: p.id,
+    status: i % 3 === 0 ? 'Draft' : i % 3 === 1 ? 'Submitted' : 'Approved',
+    workItems: [
+      i === 3
+        ? '1st floor slab dhalan casting'
+        : i === 6
+          ? 'Plumbing pressure test'
+          : i === 10
+            ? '9 inch brick jodai'
+            : 'Routine shuttering & cleaning',
+    ],
+    ...(i === 9 ? { decisions: 'Client visit inspection at 11:00 am' } : {}),
+  }));
+
+  const digest = buildCompactErpDigest(
+    {
+      state: { workspace: { projects }, reports, records: [] },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2026-12-31', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  assert.equal(digest.activeProjects.length, 15);
+  assert.equal(digest.metrics.todayReportsCount, 8);
+  assert.equal(digest.metrics.missingReportsCount, 7);
+  assert.equal(digest.lastSiteReports?.length, 15);
+  assert.equal(digest.lastSiteReports?.filter((r) => r.isTodayMissing).length, 7);
+
+  assert.equal(normalizeLocationCluster('Kaushaltar, Bhaktapur', 'Site 1'), 'Kaushaltar');
+  const manualPins = sanitizeManualPins([
+    {
+      engineer: 'Prabin',
+      project: 'Site 10', // Also has an Auto-ERP mention at 11:00 am — manual must win!
+      startTime: '14:00',
+      endTime: '15:00',
+      reason: 'PM pinned client handover walkthrough',
+    },
+  ]);
+  assert.equal(manualPins.length, 1);
+  assert.equal(manualPins[0].source, 'Manual');
+
+  const mergedPins = extractAutoPinnedAppointments(
+    digest,
+    [
+      {
+        at: '2026-12-31T06:00',
+        sender: 'Rojal',
+        group: 'JCG Sites',
+        site: 'Site 2',
+        summary: 'Municipality inspection meeting at 11:30 am today',
+      },
+    ],
+    manualPins
+  );
+  // Manual pin for Prabin/Site 10 preserved (Auto-ERP duplicate skipped) + Auto-WhatsApp pin added for Rojal/Site 2
+  const site10Pins = mergedPins.filter((p) => p.project === 'Site 10');
+  assert.equal(site10Pins.length, 1);
+  assert.equal(site10Pins[0].startTime, '14:00');
+  assert.equal(site10Pins[0].source, 'Manual');
+  assert.ok(mergedPins.some((p) => p.project === 'Site 2' && p.source === 'Auto-WhatsApp' && p.startTime === '11:30'));
+
+  const fb = buildFallbackErpInsights(digest, undefined, [], mergedPins);
+  const dispatches = buildDeterministicEngineerDispatches(digest, fb.pmBriefing.sitePlans ?? [], mergedPins, []);
+  assert.equal(dispatches.length, 3); // All 3 engineers scheduled
+
+  const allScheduledProjects = new Set(dispatches.flatMap((d) => d.slots.map((s) => s.project)));
+  assert.equal(allScheduledProjects.size, 15); // Every single one of the 15 sites appears!
+
+  const prabin = dispatches.find((d) => d.engineer === 'Prabin');
+  assert.ok(prabin);
+  // Site 4 (dhalan) prioritized as Concrete Pour, Site 10 locked at 14:00-15:00 as Manual pin
+  const site4Slot = prabin.slots.find((s) => s.project === 'Site 4');
+  assert.ok(site4Slot);
+  assert.equal(site4Slot.priorityTag, 'Concrete Pour');
+  assert.equal(site4Slot.startTime, '09:00');
+  const site10Slot = prabin.slots.find((s) => s.project === 'Site 10');
+  assert.ok(site10Slot);
+  assert.equal(site10Slot.isPinned, true);
+  assert.equal(site10Slot.startTime, '14:00');
+  assert.equal(site10Slot.endTime, '15:00');
+  assert.equal(site10Slot.isTodayDsrMissing, true);
+  assert.equal(site10Slot.sourceReportDate, '2026-12-30');
+  assert.match(prabin.whatsappSchedule, /09:00–10:30/);
+  assert.match(prabin.whatsappSchedule, /dhalan|pani halne|saria|mistri/i);
+
+  // Verify every slot is inside 09:00–17:00
+  for (const d of dispatches) {
+    for (const s of d.slots) {
+      assert.ok(s.startTime >= '09:00' && s.endTime <= '17:00', `Out of bounds: ${s.startTime}-${s.endTime}`);
+    }
+  }
+});
+
+test('sanitizePmBriefing validates engineer_dispatches and restores omitted active engineers', async () => {
+  const { sanitizePmBriefing } = await import('./erp-server.ts');
+  const now = new Date('2026-12-31T10:00:00Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            { id: 'p1', code: 'JCG-01', name: 'Site Alpha', location: 'Kapan', engineer: 'Prabin', status: 'Active' },
+            { id: 'p2', code: 'JCG-02', name: 'Site Beta', location: 'Balkot', engineer: 'Rojal', status: 'Active' },
+          ],
+        },
+        reports: [
+          { id: 'r1', date: '2026-12-28', projectId: 'p1', workItems: ['Slab dhalan'] },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2026-12-31', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+  const pins = sanitizeManualPins([
+    { engineer: 'Prabin', project: 'Site Alpha', startTime: '10:30', endTime: '12:00', reason: 'Slab pour check' },
+  ]);
+  const fb = buildFallbackErpInsights(digest, undefined, [{ id: 's1', name: 'Site Alpha', engineer_name: 'Prabin' }], pins);
+
+  // AI omits Rojal and returns an invalid priorityTag for Site Alpha
+  const sanitized = sanitizePmBriefing(
+    {
+      engineer_dispatches: [
+        {
+          engineer: 'Prabin',
+          locationClusters: ['Kapan'],
+          assignedSites: ['Site Alpha'],
+          missingReports: ['Site Alpha'],
+          slots: [
+            {
+              startTime: '10:30',
+              endTime: '12:00',
+              project: 'Site Alpha',
+              siteId: 'bad-id',
+              location: 'Kapan',
+              visitReason: 'Check dhalan',
+              priorityTag: 'INVALID_TAG',
+              sourceReportDate: '2026-12-28',
+              isUsingStaleReport: false,
+              isTodayDsrMissing: false,
+              sopCodes: ['HP-06'],
+              dutyChecklist: ['Check cover blocks'],
+              considerations: ['Tripal ready'],
+              isPinned: false,
+            },
+          ],
+          whatsappSchedule: 'Good morning Prabin ji — 10:30–12:00 Site Alpha dhalan.',
+        },
+      ],
+    },
+    digest,
+    fb.pmBriefing,
+    [{ id: 's1', name: 'Site Alpha', engineer_name: 'Prabin' }],
+    pins
+  );
+
+  assert.equal(sanitized.engineerDispatches?.length, 2); // Rojal restored from fallback!
+  const prabin = sanitized.engineerDispatches?.find((d) => d.engineer === 'Prabin');
+  assert.ok(prabin);
+  assert.equal(prabin.slots[0].siteId, 's1');
+  assert.equal(prabin.slots[0].priorityTag, 'Pinned'); // invalid clamped to Pinned because pin matched
+  assert.equal(prabin.slots[0].isPinned, true);
+  assert.equal(prabin.slots[0].pinSource, 'Manual');
+  assert.equal(prabin.slots[0].isUsingStaleReport, true); // recomputed from 2026-12-28 vs 2026-12-31
+  assert.equal(prabin.slots[0].isTodayDsrMissing, true); // recomputed from missingTodayReports
+  assert.ok(sanitized.engineerDispatches?.some((d) => d.engineer === 'Rojal'));
 });
