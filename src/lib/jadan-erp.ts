@@ -350,6 +350,7 @@ export interface ErpReportDiagnostics {
   unmatchedProjectLabels: string[];
   statusCounts: Record<string, number>;
   sampleReportKeys: string[];
+  detectedNextDayPlanKeys?: string[];
   fallbackEndpointUsed?: string;
   latestReportDateSeen: string | null;
 }
@@ -956,6 +957,7 @@ const KNOWN_SKIPPED_FALLBACK_KEYS = new Set([
   'workItems', 'work_items', 'works', 'workDone', 'work_done', 'workCompleted', 'work_completed', 'workCompletedYesterday', 'work_completed_yesterday', 'completedWork', 'completed_work', 'activities', 'tasks',
   'workPlanToday', 'work_plan_today', 'todayPlan', 'today_plan', 'planToday', 'plan_today', 'todaysPlan', 'plannedToday', 'planForToday', 'workPlanForToday',
   'workPlanTomorrow', 'work_plan_tomorrow', 'tomorrowPlan', 'tomorrow_plan', 'planTomorrow', 'plan_tomorrow', 'tomorrowsPlan', 'plannedTomorrow', 'planForTomorrow', 'workPlanForTomorrow',
+  'nextDayPlan', 'next_day_plan', 'nextDayWorkPlan', 'next_day_work_plan', 'nextDayWork', 'next_day_work', 'planForNextDay', 'plan_for_next_day', 'nextDaysPlan', 'next_days_plan', 'nextDayActivity', 'next_day_activity', 'nextDayTarget', 'next_day_target', 'tomorrowWork', 'tomorrow_work', 'workTomorrow', 'work_tomorrow', 'upcomingPlan', 'upcoming_plan', 'nextPlan', 'next_plan',
   'materialStock', 'material_stock', 'stockRows', 'stock_rows', 'stockItems', 'siteStock', 'currentStock', 'materialsStock', 'stock',
   'receivedRows', 'received_rows', 'materialsReceived', 'materials_received', 'receivedYesterday', 'materials_received_yesterday',
   'consumedRows', 'consumed_rows', 'materialsConsumed', 'materials_consumed', 'usedRows',
@@ -1011,6 +1013,114 @@ function scoreReportRichness(e: ErpSiteReportEntry): number {
     (e.decisions ? 1 : 0) +
     (e.rawFallbackText ? 1 : 0)
   );
+}
+
+const NEXT_DAY_EXPLICIT_KEYS = [
+  'workPlanTomorrow',
+  'work_plan_tomorrow',
+  'tomorrowPlan',
+  'tomorrow_plan',
+  'planTomorrow',
+  'plan_tomorrow',
+  'tomorrowsPlan',
+  'plannedTomorrow',
+  'planForTomorrow',
+  'workPlanForTomorrow',
+  'nextDayPlan',
+  'next_day_plan',
+  'nextDayWorkPlan',
+  'next_day_work_plan',
+  'nextDayWork',
+  'next_day_work',
+  'planForNextDay',
+  'plan_for_next_day',
+  'nextDaysPlan',
+  'next_days_plan',
+  'nextDayActivity',
+  'next_day_activity',
+  'nextDayTarget',
+  'next_day_target',
+  'tomorrowWork',
+  'tomorrow_work',
+  'workTomorrow',
+  'work_tomorrow',
+  'upcomingPlan',
+  'upcoming_plan',
+  'nextPlan',
+  'next_plan',
+];
+
+const NEXT_DAY_KEY_PATTERN =
+  /next[\s_-]?day|tomorrow|upcoming[\s_-]?plan|plan[\s_-]?for[\s_-]?next|bholi/i;
+const NEXT_DAY_KEY_IGNORE =
+  /photo|image|attachment|file|url|avatar|token|secret|cookie|password|signature|base64|date$|time$|_at$|At$|Id$|_id$/i;
+
+function extractNextDayPlanItems(
+  obj: Record<string, unknown>,
+  maxItems = 10,
+  maxItemLen = 180
+): { items: string[]; matchedKeys: string[] } {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  const matchedKeys: string[] = [];
+
+  const pushValues = (source: unknown, keyLabel: string) => {
+    const extracted = extractFlexibleLineItems(source, maxItems, maxItemLen);
+    if (extracted.length === 0) return;
+    let added = false;
+    for (const line of extracted) {
+      const norm = line.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      items.push(line);
+      added = true;
+      if (items.length >= maxItems) break;
+    }
+    if (added && !matchedKeys.includes(keyLabel)) {
+      matchedKeys.push(keyLabel);
+    }
+  };
+
+  for (const key of NEXT_DAY_EXPLICIT_KEYS) {
+    if (key in obj && obj[key] != null && obj[key] !== '' && obj[key] !== false) {
+      pushValues(obj[key], key);
+      if (items.length >= maxItems) break;
+    }
+  }
+
+  // Scan nested plan/schedule/tomorrow containers
+  for (const containerKey of ['plan', 'plans', 'workPlan', 'work_plan', 'schedule', 'nextDay', 'next_day', 'tomorrow']) {
+    const nested = asRecord(obj[containerKey]);
+    if (Object.keys(nested).length === 0) continue;
+    for (const [nk, nv] of Object.entries(nested)) {
+      if (nv == null || nv === '' || nv === false || NEXT_DAY_KEY_IGNORE.test(nk)) continue;
+      if (
+        containerKey === 'nextDay' ||
+        containerKey === 'next_day' ||
+        containerKey === 'tomorrow' ||
+        NEXT_DAY_KEY_PATTERN.test(nk)
+      ) {
+        pushValues(nv, `${containerKey}.${nk}`);
+        if (items.length >= maxItems) break;
+      }
+    }
+    if (items.length >= maxItems) break;
+  }
+
+  // Auto-detect any custom/unknown top-level key matching next-day/tomorrow pattern
+  if (items.length < maxItems) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (v == null || v === '' || v === false || typeof v === 'boolean') continue;
+      if (NEXT_DAY_EXPLICIT_KEYS.includes(k)) continue;
+      if (NEXT_DAY_KEY_IGNORE.test(k)) continue;
+      if (NEXT_DAY_KEY_PATTERN.test(k)) {
+        pushValues(v, k);
+        if (items.length >= maxItems) break;
+      }
+    }
+  }
+
+  return { items, matchedKeys };
 }
 
 function diffDaysISO(fromDateISO: string, toDateISO: string): number | null {
@@ -1139,6 +1249,7 @@ export function buildCompactErpDigest(
   const unmatchedLabelsSet = new Set<string>();
   const statusCounts: Record<string, number> = {};
   const sampleReportKeysSet = new Set<string>();
+  const detectedNextDayKeysSet = new Set<string>();
   const candidateReports: Array<{ sortKey: string; report: ErpDigestReport }> = [];
   const todayReportedKeys = new Set<string>();
   const lastReportDateByKey = new Map<string, string>();
@@ -1251,22 +1362,13 @@ export function buildCompactErpDigest(
         obj.planForToday ??
         obj.workPlanForToday,
       10,
-      110
+      180
     );
-    const workPlanTomorrow = extractFlexibleLineItems(
-      obj.workPlanTomorrow ??
-        obj.work_plan_tomorrow ??
-        obj.tomorrowPlan ??
-        obj.tomorrow_plan ??
-        obj.planTomorrow ??
-        obj.plan_tomorrow ??
-        obj.tomorrowsPlan ??
-        obj.plannedTomorrow ??
-        obj.planForTomorrow ??
-        obj.workPlanForTomorrow,
-      8,
-      110
-    );
+    const nextDayExtracted = extractNextDayPlanItems(obj, 10, 180);
+    const workPlanTomorrow = nextDayExtracted.items;
+    for (const k of nextDayExtracted.matchedKeys) {
+      if (detectedNextDayKeysSet.size < 12) detectedNextDayKeysSet.add(k);
+    }
     const materialStock = extractFlexibleLineItems(
       obj.materialStock ??
         obj.material_stock ??
@@ -1536,6 +1638,9 @@ export function buildCompactErpDigest(
     unmatchedProjectLabels: Array.from(unmatchedLabelsSet),
     statusCounts,
     sampleReportKeys: Array.from(sampleReportKeysSet),
+    ...(detectedNextDayKeysSet.size > 0
+      ? { detectedNextDayPlanKeys: Array.from(detectedNextDayKeysSet) }
+      : {}),
     ...(raw.fallbackReportEndpoint ? { fallbackEndpointUsed: raw.fallbackReportEndpoint } : {}),
     latestReportDateSeen,
   };

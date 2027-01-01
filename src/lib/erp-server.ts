@@ -1715,7 +1715,11 @@ function inferSopGuidanceFromReport(
   const codes: string[] = [];
   const plan: string[] = [];
   const checks: string[] = [];
+  const hasNextDayCarryover =
+    Boolean(rep.workPlanTomorrow && rep.workPlanTomorrow.length > 0) &&
+    (rep.daysSinceLastReport ?? 0) >= 1;
   let stage =
+    (hasNextDayCarryover && rep.workPlanTomorrow?.[0]) ||
     (rep.workPlanToday && rep.workPlanToday[0]) ||
     rep.workItems[0] ||
     (rep.workPlanTomorrow && rep.workPlanTomorrow[0]) ||
@@ -1808,7 +1812,11 @@ function inferSopGuidanceFromReport(
     plan.unshift(`Submit missing ${digest.snapshotDate} DSR (last filed ${rep.lastReportDate}, ${rep.daysSinceLastReport}d ago).`);
   }
 
-  const directive = `${rep.project} (${stage}): follow ${codes.join('/')} — ${plan[0]} Confirm pani halne/curing, mistri count & tomorrow's material order before 4 PM.`;
+  const nextDaySnippet =
+    rep.workPlanTomorrow && rep.workPlanTomorrow.length > 0
+      ? ` Next-day plan → today: ${rep.workPlanTomorrow.join('; ')}.`
+      : '';
+  const directive = `${rep.project} (${stage}): follow ${codes.join('/')} — ${plan[0]}${nextDaySnippet} Confirm pani halne/curing, mistri count & tomorrow's material order before 4 PM.`;
 
   return {
     id: `sp-fb-${normalizeNameForMatch(rep.project).slice(0, 16) || 'x'}`,
@@ -2351,23 +2359,30 @@ export function buildDeterministicSiteAnalysis(
     shiftedInterpretation = `No ERP daily report found yet for ${project.name}. Collect initial site stage, manpower, and stock update today.`;
   } else if (isTodayMissing && (daysAgo ?? 0) >= 1) {
     const parts: string[] = [];
-    if (latest.workPlanToday.length > 0) {
+    if (latest.workPlanTomorrow.length > 0) {
       parts.push(
-        `${latest.date} plan (${latest.workPlanToday.slice(0, 2).join('; ')}) shifted forward — verify if completed & check curing/QC today`
+        `From ${latest.date} Next-Day Plan → TODAY's work: ${latest.workPlanTomorrow.join('; ')}`
       );
     }
-    if (latest.workPlanTomorrow.length > 0) {
-      parts.push(`carryover for today: ${latest.workPlanTomorrow.slice(0, 2).join('; ')}`);
+    if (latest.workPlanToday.length > 0) {
+      parts.push(
+        `${latest.date} plan (${latest.workPlanToday.join('; ')}) shifted forward — verify if completed & check curing/QC today`
+      );
     }
     shiftedInterpretation =
       parts.length > 0
-        ? parts.join(' · ')
+        ? parts.join('. ')
         : `Using ${latest.date} report (${daysAgo}d ago); confirm today's active work and upload ${digest.snapshotDate} DSR.`;
   } else {
+    const todayParts: string[] = [];
+    if (latest.workPlanToday.length > 0) {
+      todayParts.push(`Active today from ${latest.date} DSR: ${latest.workPlanToday.join('; ')}.`);
+    }
+    if (latest.workPlanTomorrow.length > 0) {
+      todayParts.push(`Next-day plan queued: ${latest.workPlanTomorrow.join('; ')}.`);
+    }
     shiftedInterpretation =
-      latest.workPlanToday.length > 0
-        ? `Active today from ${latest.date} DSR: ${latest.workPlanToday.slice(0, 2).join('; ')}.`
-        : `DSR filed for ${latest.date}.`;
+      todayParts.length > 0 ? todayParts.join(' ') : `DSR filed for ${latest.date}.`;
   }
 
   const allText = [
@@ -2381,13 +2396,19 @@ export function buildDeterministicSiteAnalysis(
   const colHit = /(\d+\s*(?:ground|first|1st|second|2nd|gf|ff)?\s*(?:floor)?\s*columns?)/i.exec(allText);
   const hasConcrete = /\b(concret\w*|dhalan|pour|pouring|casting|slab cast)\b/.test(allText);
 
+  const concreteSourceLine =
+    [
+      ...(latest?.workPlanTomorrow ?? []),
+      ...(latest?.workPlanToday ?? []),
+      ...(latest?.workCompleted ?? []),
+    ].find((w) => /concret|dhalan|pour|cast|column|slab/i.test(w)) || 'Concrete pour';
   const concreteDetected: ErpSiteConcreteDetected = hasConcrete
     ? {
         detected: true,
         elementType: /\bslab\b/.test(allText) && !/\bcolumn\b/.test(allText) ? 'Slab' : 'Column/Beam',
         elementLabel: colHit ? colHit[1].trim() : /\bslab\b/.test(allText) ? 'Slab Pour' : 'Column/Beam Pour',
         estimatedCastDate: latest?.date || digest.snapshotDate,
-        summary: `Detected concrete activity in ${latest?.date || 'latest'} DSR: ${(latest?.workPlanToday ?? latest?.workCompleted ?? []).find((w) => /concret|dhalan|pour|cast|column|slab/i.test(w)) || 'Concrete pour'}.`,
+        summary: `Detected concrete activity in ${latest?.date || 'latest'} DSR: ${concreteSourceLine}.`,
       }
     : { detected: false, summary: '' };
 

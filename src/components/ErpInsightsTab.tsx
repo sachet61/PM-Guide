@@ -536,12 +536,30 @@ function shouldOfferTimerForPlan(plan: ErpSitePlan): boolean {
   });
 }
 
+type ErpSubTab = 'schedule' | 'sites' | 'alerts' | 'more';
+
+const ERP_SUBTAB_STORAGE_KEY = 'jcg_erp_subtab';
+
+function readErpSubTabFromStorage(): ErpSubTab {
+  if (typeof window === 'undefined') return 'schedule';
+  try {
+    const raw = window.localStorage.getItem(ERP_SUBTAB_STORAGE_KEY);
+    if (raw === 'schedule' || raw === 'sites' || raw === 'alerts' || raw === 'more') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors (private mode, sandboxed iframe).
+  }
+  return 'schedule';
+}
+
 export function ErpInsightsTab({
   useSupabase,
   sites = [],
   logDate,
   onApplyActions,
 }: ErpInsightsTabProps) {
+  const [erpSubTab, setErpSubTab] = useState<ErpSubTab>(() => readErpSubTabFromStorage());
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [schemaReady, setSchemaReady] = useState(true);
@@ -595,6 +613,15 @@ export function ErpInsightsTab({
     setManualPins(readManualPinsFromStorage(pinDateKey));
     setPinsDirty(false);
   }, [pinDateKey]);
+
+  const handleSelectSubTab = useCallback((nextTab: ErpSubTab) => {
+    setErpSubTab(nextTab);
+    try {
+      window.localStorage.setItem(ERP_SUBTAB_STORAGE_KEY, nextTab);
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1522,24 +1549,32 @@ export function ErpInsightsTab({
         </section>
       )}
 
-      {/* Top KPI Strip (single-elevation hairline cards) */}
-      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1">
+      {/* Top KPI Strip (tappable hairline cards jump to matching ERP sub-tab) */}
+      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
+        <button
+          type="button"
+          onClick={() => handleSelectSubTab('schedule')}
+          className="bg-white border border-slate-200 hover:border-slate-300 active:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-xl p-3 sm:p-3.5 space-y-1 text-left transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-xs font-medium">Reports / Active</span>
-            <FileText className="w-4 h-4" aria-hidden="true" />
+            <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />
           </div>
           <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
             {metrics.todayReportsCount}
             <span className="text-slate-400 font-normal text-base"> / </span>
             {metrics.activeProjects}
           </p>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => handleSelectSubTab('sites')}
+          className="bg-white border border-slate-200 hover:border-slate-300 active:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-xl p-3 sm:p-3.5 space-y-1 text-left transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-xs font-medium">Missing DSRs</span>
-            <FileWarning className="w-4 h-4" aria-hidden="true" />
+            <FileWarning className="w-4 h-4 shrink-0" aria-hidden="true" />
           </div>
           <p
             className={`text-2xl font-bold font-mono tabular-nums ${
@@ -1548,12 +1583,16 @@ export function ErpInsightsTab({
           >
             {missingReportsCount}
           </p>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => handleSelectSubTab('alerts')}
+          className="bg-white border border-slate-200 hover:border-slate-300 active:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-xl p-3 sm:p-3.5 space-y-1 text-left transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-xs font-medium">Red Flags</span>
-            <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
           </div>
           <p
             className={`text-2xl font-bold font-mono tabular-nums ${
@@ -1562,12 +1601,16 @@ export function ErpInsightsTab({
           >
             {redFlags.length}
           </p>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => handleSelectSubTab('more')}
+          className="bg-white border border-slate-200 hover:border-slate-300 active:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-xl p-3 sm:p-3.5 space-y-1 text-left transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-xs font-medium">Awaiting PM</span>
-            <ClipboardCheck className="w-4 h-4" aria-hidden="true" />
+            <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
           </div>
           <p
             className={`text-2xl font-bold font-mono tabular-nums ${
@@ -1576,12 +1619,16 @@ export function ErpInsightsTab({
           >
             {metrics.awaitingPmCount}
           </p>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => handleSelectSubTab('alerts')}
+          className="bg-white border border-slate-200 hover:border-slate-300 active:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-xl p-3 sm:p-3.5 space-y-1 text-left transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-xs font-medium">Low Stock</span>
-            <PackageX className="w-4 h-4" aria-hidden="true" />
+            <PackageX className="w-4 h-4 shrink-0" aria-hidden="true" />
           </div>
           <p
             className={`text-2xl font-bold font-mono tabular-nums ${
@@ -1590,19 +1637,23 @@ export function ErpInsightsTab({
           >
             {metrics.lowStockCount}
           </p>
-        </div>
+        </button>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => handleSelectSubTab('more')}
+          className="bg-white border border-slate-200 hover:border-slate-300 active:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-xl p-3 sm:p-3.5 space-y-1 text-left transition-colors cursor-pointer"
+        >
           <div className="flex items-center justify-between text-slate-500">
             <span className="text-xs font-medium">Transfers / Verify</span>
-            <ArrowLeftRight className="w-4 h-4" aria-hidden="true" />
+            <ArrowLeftRight className="w-4 h-4 shrink-0" aria-hidden="true" />
           </div>
           <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
             {metrics.transfersWaiting}
             <span className="text-slate-400 font-normal text-base"> / </span>
             {metrics.pendingVerificationsCount}
           </p>
-        </div>
+        </button>
       </section>
 
       {loading ? (
@@ -1624,8 +1675,75 @@ export function ErpInsightsTab({
         </div>
       ) : (
         <>
+          {/* Sticky Horizontal ERP Sub-Navigation (Schedule / Sites / Alerts / More) */}
+          <nav
+            aria-label="ERP sections"
+            className="sticky top-14 z-20 -mx-4 px-4 lg:-mx-6 lg:px-6 bg-[#F4F6F8]/95 backdrop-blur-sm border-b border-slate-200"
+          >
+            <div role="tablist" className="grid grid-cols-4 sm:flex sm:items-center sm:gap-2 overflow-x-auto">
+              {(
+                [
+                  {
+                    id: 'schedule' as const,
+                    label: 'Schedule',
+                    count: engineerDispatches.reduce((sum, d) => sum + d.slots.length, 0),
+                    tone: 'text-slate-500',
+                  },
+                  {
+                    id: 'sites' as const,
+                    label: 'Sites',
+                    count:
+                      missingReportsCount > 0
+                        ? `${missingReportsCount}/${sitePlans.length || metrics.activeProjects}`
+                        : sitePlans.length || metrics.activeProjects,
+                    tone: missingReportsCount > 0 ? 'text-red-700 font-semibold' : 'text-slate-500',
+                  },
+                  {
+                    id: 'alerts' as const,
+                    label: 'Alerts',
+                    count: redFlags.length + metrics.lowStockCount,
+                    tone:
+                      redFlags.length + metrics.lowStockCount > 0
+                        ? 'text-[#C2410C] font-semibold'
+                        : 'text-slate-500',
+                  },
+                  {
+                    id: 'more' as const,
+                    label: 'More',
+                    count:
+                      metrics.awaitingPmCount +
+                      metrics.transfersWaiting +
+                      metrics.pendingVerificationsCount,
+                    tone: 'text-slate-500',
+                  },
+                ] as const
+              ).map((tab) => {
+                const isActive = erpSubTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => handleSelectSubTab(tab.id)}
+                    className={`min-h-[44px] px-2 sm:px-4 border-b-2 inline-flex items-center justify-center gap-1.5 text-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#EA580C]/40 ${
+                      isActive
+                        ? 'border-[#EA580C] text-slate-900 font-semibold'
+                        : 'border-transparent text-slate-500 hover:text-slate-800 font-medium'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className={`font-mono text-[11px] tabular-nums ${isActive ? 'text-slate-600' : tab.tone}`}>
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+
           {/* Compact Collapsible Sync Diagnostics (zero secrets) */}
-          {reportDiagnostics && (
+          {erpSubTab === 'more' && reportDiagnostics && (
             <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <button
                 type="button"
@@ -1671,6 +1789,13 @@ export function ErpInsightsTab({
                       {reportDiagnostics.unmatchedProjectLabels.join(', ')}
                     </p>
                   )}
+                  {reportDiagnostics.detectedNextDayPlanKeys &&
+                    reportDiagnostics.detectedNextDayPlanKeys.length > 0 && (
+                      <p className="text-slate-700 font-mono text-[11px] break-words">
+                        <span className="font-sans font-semibold text-slate-900">Next-day plan keys:</span>{' '}
+                        {reportDiagnostics.detectedNextDayPlanKeys.join(', ')}
+                      </p>
+                    )}
                   {reportDiagnostics.sampleReportKeys.length > 0 && (
                     <p className="text-slate-500 font-mono text-[11px] break-words">
                       <span className="font-sans font-semibold text-slate-700">Report fields:</span>{' '}
@@ -1689,6 +1814,7 @@ export function ErpInsightsTab({
           )}
 
           {/* PM-FIRST: Today's Engineer Dispatch Schedule (09:00–17:00, location-clustered) */}
+          {erpSubTab === 'schedule' && (
           <section className="space-y-3">
             <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -1934,7 +2060,9 @@ export function ErpInsightsTab({
 
                         <ul className="divide-y divide-slate-100">
                           {disp.slots.map((slot) => {
-                            const slotAnalysis = siteAnalysisByNorm.get(normSiteKey(slot.project));
+                            const slotNormKey = normSiteKey(slot.project);
+                            const slotAnalysis = siteAnalysisByNorm.get(slotNormKey);
+                            const slotLatestDsr = siteHistoryByNorm.get(slotNormKey)?.[0];
                             const isReanalyzing = Boolean(reanalyzingSite[slot.project]);
                             const slotPriority = slotAnalysis?.priorityTag ?? slot.priorityTag;
                             return (
@@ -1995,6 +2123,16 @@ export function ErpInsightsTab({
                                     {slot.sourceReportDate
                                       ? `Shifted from ${slot.sourceReportDate} DSR (${slot.daysSinceLastReport ?? '?'}d ago) · Today's DSR missing`
                                       : "No ERP report yet · Submit today's DSR"}
+                                  </p>
+                                )}
+
+                                {slotLatestDsr?.workPlanTomorrow && slotLatestDsr.workPlanTomorrow.length > 0 && (
+                                  <p className="text-[11px] text-slate-800 leading-relaxed">
+                                    <span className="font-bold uppercase tracking-wide text-[#C2410C]">
+                                      {slot.isTodayDsrMissing ? 'Next-Day Plan → Today' : 'Next-Day Plan Queued'}
+                                    </span>
+                                    {' · '}
+                                    {slotLatestDsr.workPlanTomorrow.join(' · ')}
                                   </p>
                                 )}
 
@@ -2138,9 +2276,10 @@ export function ErpInsightsTab({
               </div>
             )}
           </section>
+          )}
 
           {/* Missing Today's Reports (deterministic) */}
-          {missingReports.length > 0 && (
+          {erpSubTab === 'sites' && missingReports.length > 0 && (
             <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">
               <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -2176,7 +2315,7 @@ export function ErpInsightsTab({
           )}
 
           {/* Inferred Red Flags & PM Cross-Check (1-tap actions) */}
-          {(redFlags.length > 0 || crossCheckFindings.length > 0) && (
+          {erpSubTab === 'alerts' && (redFlags.length > 0 || crossCheckFindings.length > 0) && (
             <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
               <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -2381,7 +2520,7 @@ export function ErpInsightsTab({
           )}
 
           {/* Per-Site Last Report & SOP Action Plans */}
-          {sitePlans.length > 0 && (
+          {erpSubTab === 'sites' && sitePlans.length > 0 && (
             <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
               <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -2485,6 +2624,15 @@ export function ErpInsightsTab({
                         {siteAnalysis?.shiftedInterpretation && (
                           <p className="text-xs text-slate-700 leading-relaxed">
                             {siteAnalysis.shiftedInterpretation}
+                          </p>
+                        )}
+                        {siteHistory[0]?.workPlanTomorrow && siteHistory[0].workPlanTomorrow.length > 0 && (
+                          <p className="text-xs text-slate-800 leading-relaxed">
+                            <span className="font-bold uppercase tracking-wide text-[#C2410C]">
+                              {isStale ? 'Next-Day Plan → Today' : 'Next-Day Plan Queued'}
+                            </span>
+                            {' · '}
+                            {siteHistory[0].workPlanTomorrow.join(' · ')}
                           </p>
                         )}
                       </div>
@@ -2803,7 +2951,7 @@ export function ErpInsightsTab({
           )}
 
           {/* Per-Engineer Directive Cards (1-col mobile, 2-col lg) */}
-          {engineerDirectives.length > 0 && (
+          {erpSubTab === 'schedule' && engineerDirectives.length > 0 && (
             <section className="space-y-3">
               <div className="flex items-center justify-between px-1">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
@@ -2929,11 +3077,9 @@ export function ErpInsightsTab({
             </section>
           )}
 
-          {/* Simon / CEO Brief & Procurement / Store Action List */}
-          {(simonBrief || procurementList) && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {simonBrief && (
-                <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
+          {/* Simon / CEO Brief (More tab) & Procurement / Store List (Alerts tab) */}
+          {erpSubTab === 'more' && simonBrief && (
+            <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
                   <div className="space-y-3">
                     <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
                       <div className="min-w-0">
@@ -2995,11 +3141,11 @@ export function ErpInsightsTab({
                       </div>
                     )}
                   </div>
-                </section>
-              )}
+            </section>
+          )}
 
-              {procurementList && (
-                <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
+          {erpSubTab === 'alerts' && procurementList && (
+            <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
                   <div className="space-y-3">
                     <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
                       <div className="min-w-0">
@@ -3056,12 +3202,11 @@ export function ErpInsightsTab({
                       </ul>
                     )}
                   </div>
-                </section>
-              )}
-            </div>
+            </section>
           )}
 
           {/* Executive Summary + Prioritized Actions */}
+          {erpSubTab === 'more' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <section className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">
               <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
@@ -3113,13 +3258,51 @@ export function ErpInsightsTab({
               )}
             </section>
           </div>
+          )}
 
-          {/* Expandable Verification Drill-Downs */}
+          {/* Expandable Verification Drill-Downs (scoped by active sub-tab) */}
           <section className="space-y-2.5">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 px-1">
-              Filtered ERP Details &amp; 7-Day Reports
+              {erpSubTab === 'sites'
+                ? '7-Day Reports & Site History'
+                : erpSubTab === 'alerts'
+                  ? 'Low-Stock Materials & Transfers'
+                  : erpSubTab === 'more'
+                    ? 'Approvals, Verifications & Team Admin'
+                    : 'Quick Jump'}
             </h3>
 
+            {erpSubTab === 'schedule' && (
+              <div className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>Need full DSR history, red flags, or approvals?</span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSubTab('sites')}
+                    className="min-h-[36px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                  >
+                    Open Sites
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSubTab('alerts')}
+                    className="min-h-[36px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                  >
+                    Open Alerts
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSubTab('more')}
+                    className="min-h-[36px] font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                  >
+                    Open More
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {erpSubTab === 'sites' && (
+            <>
             <ExpandableSection
               title="Daily Reports (Work Items, Materials & Requirements)"
               count={recentReports.length}
@@ -3326,7 +3509,10 @@ export function ErpInsightsTab({
                 </div>
               </ExpandableSection>
             )}
+            </>
+            )}
 
+            {erpSubTab === 'alerts' && (
             <ExpandableSection
               title="Low-Stock Materials & Transfers"
               count={lowStockItems.length}
@@ -3385,7 +3571,10 @@ export function ErpInsightsTab({
                 )}
               </div>
             </ExpandableSection>
+            )}
 
+            {erpSubTab === 'more' && (
+            <>
             <ExpandableSection
               title="Awaiting PM Approval Records"
               count={awaitingRecords.length}
@@ -3558,6 +3747,8 @@ export function ErpInsightsTab({
                 </ul>
               )}
             </ExpandableSection>
+            </>
+            )}
           </section>
         </>
       )}

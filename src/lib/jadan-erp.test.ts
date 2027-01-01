@@ -1170,3 +1170,81 @@ test('lossless Thimi Residence DSR extraction, 3-report history, concrete column
   assert.equal(sanitized.suggestedActions[1].type, 'note'); // Invalid action normalized to note
 });
 
+test('auto-detects next-day plan keys, logs diagnostics, shifts into today directives, and flags concrete pours', async () => {
+  const { formatDirectErpBriefingForAi } = await import('./erp-rag.ts');
+  const now = new Date('2027-01-01T08:00:00.000Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            {
+              id: 'p-next',
+              code: 'JCG-11',
+              name: 'Imadol Heights',
+              engineer: 'Rojal',
+              status: 'Active',
+            },
+          ],
+        },
+        reports: [
+          {
+            id: 'r-next-1',
+            date: '2026-12-31',
+            projectId: 'p-next',
+            status: 'Submitted',
+            workCompleted: ['Shuttering alignment'],
+            nextDayPlan: 'Concreting of 6 ground floor columns',
+            next_day_plan: ['Concreting of 6 ground floor columns', 'Compound wall brickwork'],
+            plan: {
+              nextDay: 'Check plumbing sleeves',
+            },
+            bholiKoWork: 'Arrange mixer machine',
+            nextDayPlanUrl: 'https://secret.example.com/file?token=xyz',
+            nextDayFlag: true,
+          },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2027-01-01', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  const hist = digest.siteReportHistories?.['Imadol Heights'];
+  assert.ok(hist && hist.length === 1);
+  assert.deepEqual(hist[0].workPlanTomorrow, [
+    'Concreting of 6 ground floor columns',
+    'Compound wall brickwork',
+    'Check plumbing sleeves',
+    'Arrange mixer machine',
+  ]);
+
+  const detectedKeys = digest.reportDiagnostics?.detectedNextDayPlanKeys ?? [];
+  assert.ok(detectedKeys.includes('nextDayPlan'));
+  assert.ok(detectedKeys.includes('next_day_plan'));
+  assert.ok(detectedKeys.includes('plan.nextDay'));
+  assert.ok(detectedKeys.includes('bholiKoWork'));
+  assert.ok(!detectedKeys.includes('nextDayFlag'));
+
+  const analysis = buildDeterministicSiteAnalysis(digest.activeProjects[0], hist, digest, []);
+  assert.equal(analysis.concreteDetected.detected, true);
+  assert.equal(analysis.concreteDetected.elementType, 'Column/Beam');
+  assert.match(analysis.shiftedInterpretation, /Next-Day Plan → TODAY/i);
+  assert.match(analysis.shiftedInterpretation, /Concreting of 6 ground floor columns/i);
+  assert.match(analysis.engineerDirective, /Next-day plan → today:/i);
+  assert.match(analysis.engineerDirective, /Compound wall brickwork/i);
+
+  const aiBrief = formatDirectErpBriefingForAi({
+    snapshot_date: '2027-01-01',
+    created_at: now.toISOString(),
+    raw_digest: digest,
+  });
+  assert.match(aiBrief, /NextDay→Today:/);
+  assert.match(aiBrief, /Concreting of 6 ground floor columns/);
+});

@@ -462,15 +462,23 @@ export function formatDirectErpBriefingForAi(
         a.materialCheck.status !== 'Unknown'
           ? ` | Stock ${a.materialCheck.status}: ${trimAtWordBoundary(cleanErpTextForContext(a.materialCheck.summary), 95)}`
           : '';
+      const nextDay =
+        latest?.workPlanTomorrow?.length
+          ? ` | NextDay→Today: ${trimAtWordBoundary(latest.workPlanTomorrow.map(cleanErpTextForContext).join('; '), 110)}`
+          : '';
       siteLines.push(
-        `- ${proj.name} (${a.engineer || proj.engineer || 'Unassigned'}, ${freshness}, ${a.priorityTag}): ${trimAtWordBoundary(cleanErpTextForContext(a.headline), 100)}${concrete}${stock}`
+        `- ${proj.name} (${a.engineer || proj.engineer || 'Unassigned'}, ${freshness}, ${a.priorityTag}): ${trimAtWordBoundary(cleanErpTextForContext(a.headline), 100)}${nextDay}${concrete}${stock}`
       );
     } else if (latest) {
       const work = latest.workCompleted?.length
         ? trimAtWordBoundary(latest.workCompleted.map(cleanErpTextForContext).join('; '), 100)
         : 'No work detail';
+      const nextDay =
+        latest.workPlanTomorrow?.length
+          ? ` | NextDay→Today: ${trimAtWordBoundary(latest.workPlanTomorrow.map(cleanErpTextForContext).join('; '), 110)}`
+          : '';
       siteLines.push(
-        `- ${proj.name} (${proj.engineer || 'Unassigned'}, last ${latest.date}${latest.date !== snapDate ? ', today missing' : ''}): ${work}`
+        `- ${proj.name} (${proj.engineer || 'Unassigned'}, last ${latest.date}${latest.date !== snapDate ? ', today missing' : ''}): ${work}${nextDay}`
       );
     } else {
       siteLines.push(`- ${proj.name} (${proj.engineer || 'Unassigned'}, no DSR found)`);
