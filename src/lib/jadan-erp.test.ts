@@ -1248,3 +1248,120 @@ test('auto-detects next-day plan keys, logs diagnostics, shifts into today direc
   assert.match(aiBrief, /NextDay→Today:/);
   assert.match(aiBrief, /Concreting of 6 ground floor columns/);
 });
+test('handles empty-array fallback, remarks prose tomorrow extraction, 220-char rows, Staircase today pour, and phonetic site matching', async () => {
+  const { ERP_PARSER_VERSION } = await import('./jadan-erp.ts');
+  const { matchProjectToSiteId } = await import('./erp-server.ts');
+
+  const now = new Date('2027-01-01T08:00:00.000Z');
+  const longTomorrowText =
+    'Dhalan for staircase will be done tomorrow and rebar works will be continued tomorrow across first floor slab beams';
+
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            {
+              id: 'p-kopan',
+              code: 'JCG-12',
+              name: 'Kopan Residence',
+              location: 'Kopan, Kathmandu',
+              engineer: 'Praveen Raut',
+              status: 'Active',
+            },
+            {
+              id: 'p-nilo',
+              code: 'JCG-13',
+              name: 'Nilopool Site',
+              location: 'Nilopool',
+              engineer: 'Praveen Raut',
+              status: 'Active',
+            },
+          ],
+        },
+        reports: [
+          {
+            id: 'r-kopan-dec31',
+            date: '2026-12-31',
+            projectId: 'p-kopan',
+            status: 'Submitted',
+            // Empty array must NOT block fallback to workCompleted!
+            workItems: [],
+            workCompleted: ['Staircase waist slab formwork shuttering checked'],
+            // Decisions non-empty must NOT silently drop remarks/notes!
+            decisions: 'Approved overtime',
+            remarks: longTomorrowText,
+            notes: 'Confirm vibrator availability',
+            // Nested object row > 48 chars must NOT truncate mid-sentence at 48 chars!
+            workPlanTomorrow: [{ work: longTomorrowText }],
+          },
+          {
+            id: 'r-nilo-dec31',
+            date: '2026-12-31',
+            projectId: 'p-nilo',
+            status: 'Submitted',
+            workCompleted: ['Column rebar binding'],
+          },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2027-01-01', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  // Parser version stamped for stale-snapshot banner detection
+  assert.equal(digest.reportDiagnostics?.parserVersion, ERP_PARSER_VERSION);
+
+  const hist = digest.siteReportHistories?.['Kopan Residence'];
+  assert.ok(hist && hist.length === 1);
+  // Empty workItems fell through to workCompleted
+  assert.deepEqual(hist[0].workCompleted, ['Staircase waist slab formwork shuttering checked']);
+  // Decisions + remarks + notes all preserved
+  assert.match(hist[0].decisions, /Approved overtime/);
+  assert.match(hist[0].decisions, /Dhalan for staircase/);
+  assert.match(hist[0].decisions, /Confirm vibrator availability/);
+  // Long object row label preserved past 48 chars without chopping "and rebar works"
+  assert.ok(hist[0].workPlanTomorrow.some((line) => line.includes('rebar works will be continued tomorrow')));
+
+  const analysis = buildDeterministicSiteAnalysis(digest.activeProjects[0], hist, digest, [
+    { id: 'site-kapan', name: 'Kapan', engineer_name: 'Praveen Raut' },
+    { id: 'site-nilopul', name: 'Nilopul', engineer_name: 'Praveen Raut' },
+  ]);
+
+  // Phonetic + alias matching links Kopan <-> Kapan and Nilopool <-> Nilopul
+  assert.equal(analysis.siteId, 'site-kapan');
+  assert.equal(
+    matchProjectToSiteId('Nilopool Site', [
+      { id: 'site-kapan', name: 'Kapan', engineer_name: 'Praveen Raut' },
+      { id: 'site-nilopul', name: 'Nilopul', engineer_name: 'Praveen Raut' },
+    ]),
+    'site-nilopul'
+  );
+
+  // Staircase classified accurately with TODAY's cast date and 15d/21d curing rule
+  assert.equal(analysis.priorityTag, 'Concrete Pour');
+  assert.equal(analysis.concreteDetected.detected, true);
+  assert.equal(analysis.concreteDetected.elementType, 'Staircase');
+  assert.equal(analysis.concreteDetected.estimatedCastDate, '2027-01-01');
+  assert.match(analysis.headline, /^TODAY: Staircase concrete pour/i);
+  assert.ok(analysis.matchedSopCodes.includes('CURING-STAIR'));
+  assert.match(analysis.concreteDetected.summary, /15d de-shutter/i);
+  assert.match(analysis.engineerDirective, /rebar works will be continued tomorrow/i);
+  assert.equal(analysis.suggestedActions[0]?.elementType, 'Staircase');
+  assert.equal(analysis.suggestedActions[0]?.castDate, '2027-01-01');
+
+  // Dispatch ranks today's concrete pour at #1 slot for the engineer (after pinned visits)
+  const dispatches = buildDeterministicEngineerDispatches(digest, [], [], [
+    { id: 'site-kapan', name: 'Kapan', engineer_name: 'Praveen Raut' },
+    { id: 'site-nilopul', name: 'Nilopul', engineer_name: 'Praveen Raut' },
+  ]);
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].slots[0].project, 'Kopan Residence');
+  assert.equal(dispatches[0].slots[0].priorityTag, 'Concrete Pour');
+});

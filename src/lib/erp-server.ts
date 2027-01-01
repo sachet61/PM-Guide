@@ -524,6 +524,81 @@ function normalizeNameForMatch(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
+const SITE_NAME_ALIASES: Record<string, string> = {
+  kopan: 'kapan',
+  kapan: 'kapan',
+  nilopool: 'nilopul',
+  nilopul: 'nilopul',
+  kausaltar: 'kaushaltar',
+  kaushaltar: 'kaushaltar',
+  salaghari: 'sallaghari',
+  sallaghari: 'sallaghari',
+  themi: 'thimi',
+  thimi: 'thimi',
+  emadol: 'imadol',
+  imadol: 'imadol',
+  godavari: 'godawari',
+  godawari: 'godawari',
+  budhanilkanth: 'budhanilkantha',
+  budhanilkantha: 'budhanilkantha',
+  gongabhu: 'gongabu',
+  gongabu: 'gongabu',
+  koteswor: 'koteshwor',
+  koteshwor: 'koteshwor',
+  pepsikola: 'pepsicola',
+  pepsicola: 'pepsicola',
+  bkt: 'bhaktapur',
+  ltp: 'lalitpur',
+  ktm: 'kathmandu',
+};
+
+const SITE_GENERIC_SUFFIX_RE =
+  /\b(residence|house|villa|home|building|height|heights|tower|apartments?|site|project|complex|plaza|office|commercial)\b/g;
+
+function phoneticSiteToken(raw: string): string {
+  const cleaned = normalizeNameForMatch(raw)
+    .replace(SITE_GENERIC_SUFFIX_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned
+    .split(' ')
+    .map((tok) => {
+      const aliased = SITE_NAME_ALIASES[tok] ?? tok;
+      return aliased
+        .replace(/oo/g, 'u')
+        .replace(/ee/g, 'i')
+        .replace(/aa/g, 'a')
+        .replace(/ph/g, 'f')
+        .replace(/sh/g, 's')
+        .replace(/([bdgtkp])h/g, '$1')
+        .replace(/w/g, 'v')
+        .replace(/([a-z])\1+/g, '$1');
+    })
+    .join(' ')
+    .trim();
+}
+
+function levenshteinBounded(a: string, b: string, maxDist: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    let rowMin = dp[0];
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = tmp;
+      if (dp[j] < rowMin) rowMin = dp[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+  }
+  return dp[b.length];
+}
+
 export function matchProjectToSiteId(projectName: string, sites: PmSiteRef[]): string {
   const target = normalizeNameForMatch(projectName);
   if (!target || sites.length === 0) return '';
@@ -534,15 +609,104 @@ export function matchProjectToSiteId(projectName: string, sites: PmSiteRef[]): s
   }
 
   // 2. Unique substring match (e.g., "Kaushaltar" inside "Kaushaltar Residence")
-  const matches: PmSiteRef[] = [];
+  const subMatches: PmSiteRef[] = [];
   for (const s of sites) {
     const sNorm = normalizeNameForMatch(s.name);
     if (sNorm.length < 4) continue;
     if (target.includes(sNorm) || (target.length >= 4 && sNorm.includes(target))) {
-      matches.push(s);
+      subMatches.push(s);
     }
   }
-  return matches.length === 1 ? matches[0].id : '';
+  if (subMatches.length === 1) return subMatches[0].id;
+
+  // 3. Phonetic + alias exact/substring match (e.g., "Kopan" ↔ "Kapan", "Nilopool" ↔ "Nilopul")
+  const targetPhonetic = phoneticSiteToken(projectName);
+  if (targetPhonetic.length >= 3) {
+    const phoneticExact = sites.filter((s) => phoneticSiteToken(s.name) === targetPhonetic);
+    if (phoneticExact.length === 1) return phoneticExact[0].id;
+
+    const phoneticSub = sites.filter((s) => {
+      const sp = phoneticSiteToken(s.name);
+      if (sp.length < 4) return false;
+      return targetPhonetic.includes(sp) || (targetPhonetic.length >= 4 && sp.includes(targetPhonetic));
+    });
+    if (phoneticSub.length === 1) return phoneticSub[0].id;
+
+    // 4. Unique tight Levenshtein fallback (1 edit for 5–6 chars, 2 edits for >=7 chars)
+    const fuzzyMatches: PmSiteRef[] = [];
+    for (const s of sites) {
+      const sp = phoneticSiteToken(s.name);
+      if (sp.length < 5) continue;
+      const minLen = Math.min(targetPhonetic.length, sp.length);
+      const maxDist = minLen >= 7 ? 2 : minLen >= 5 ? 1 : 0;
+      if (maxDist === 0) continue;
+      if (levenshteinBounded(targetPhonetic, sp, maxDist) <= maxDist) {
+        fuzzyMatches.push(s);
+      }
+    }
+    if (fuzzyMatches.length === 1) return fuzzyMatches[0].id;
+  }
+
+  return '';
+}
+
+function addDaysISO(isoDate: string, days: number): string {
+  const ms = Date.parse(`${isoDate}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return isoDate;
+  return new Date(ms + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+const CONCRETE_VERB_RE = /\b(dhalan|pour|pouring|casting|cast\b|concret\w*|slab cast)\b/i;
+
+function classifyConcreteElement(text: string): {
+  elementType: NonNullable<ErpSiteConcreteDetected['elementType']>;
+  elementLabel: string;
+  sopCodes: string[];
+  deshutterDays: number;
+  curingDays: number;
+  pondingDays: number;
+} {
+  const lower = text.toLowerCase();
+  const colMatch = /(\d+\s*(?:ground|first|1st|second|2nd|third|3rd|gf|ff|sf)?\s*(?:floor)?\s*(?:columns?|pillars?))/i.exec(text);
+
+  if (/\b(stair|stairs|staircase|stairway|bharyang|waist\s*slab)\b/.test(lower)) {
+    return {
+      elementType: 'Staircase',
+      elementLabel: 'Staircase',
+      sopCodes: ['HP-06', 'CURING-STAIR', 'RATIO-1:2:3'],
+      deshutterDays: CURING_RULES.Staircase.deshutterDays,
+      curingDays: CURING_RULES.Staircase.curingDays,
+      pondingDays: CURING_RULES.Staircase.pondingDays ?? 0,
+    };
+  }
+  if (/\b(column|columns|pillar|pillars|starter)\b/.test(lower)) {
+    return {
+      elementType: 'Column/Beam',
+      elementLabel: colMatch ? colMatch[1].trim() : 'Column',
+      sopCodes: ['HP-04', 'CURING-COL', 'RATIO-1:2:3'],
+      deshutterDays: CURING_RULES['Column/Beam'].deshutterDays,
+      curingDays: CURING_RULES['Column/Beam'].curingDays,
+      pondingDays: 0,
+    };
+  }
+  if (/\b(tie\s*beam|dpc|lintel|beam|beams)\b/.test(lower)) {
+    return {
+      elementType: 'Column/Beam',
+      elementLabel: /\bdpc\b/.test(lower) ? 'Tie Beam / DPC' : 'Beam',
+      sopCodes: [/\bdpc\b/.test(lower) ? 'HP-05' : 'HP-04', 'CURING-COL', 'RATIO-1:2:3'],
+      deshutterDays: CURING_RULES['Column/Beam'].deshutterDays,
+      curingDays: CURING_RULES['Column/Beam'].curingDays,
+      pondingDays: 0,
+    };
+  }
+  return {
+    elementType: 'Slab',
+    elementLabel: /\b(slab|roof|chhat)\b/.test(lower) ? 'Slab' : 'Concrete Pour',
+    sopCodes: ['HP-06', 'CURING-SLAB', 'RATIO-1:2:3'],
+    deshutterDays: CURING_RULES.Slab.deshutterDays,
+    curingDays: CURING_RULES.Slab.curingDays,
+    pondingDays: CURING_RULES.Slab.pondingDays ?? 3,
+  };
 }
 
 export async function loadPmCrossCheckContext(
@@ -1730,31 +1894,68 @@ function inferSopGuidanceFromReport(
   let suggestedElementType: ErpSitePlan['suggestedElementType'];
   let suggestedElementLabel: string | undefined;
 
-  if (/\b(slab|roof|roofing|dhalan|conduit|fan box|formwork|shuttering)\b/.test(text) && !/\bcolumn\b/.test(text)) {
+  const tomorrowConcreteText = (rep.workPlanTomorrow ?? []).join(' ');
+  const isTomorrowPlannedPour =
+    (rep.daysSinceLastReport ?? 0) >= 1 && CONCRETE_VERB_RE.test(tomorrowConcreteText);
+  const concreteFocusText = isTomorrowPlannedPour ? tomorrowConcreteText : text;
+
+  if (/\b(stair|stairs|staircase|stairway|bharyang|waist\s*slab)\b/.test(concreteFocusText.toLowerCase())) {
+    codes.push('HP-06', 'CURING-STAIR', 'RATIO-1:2:3');
+    stage = isTomorrowPlannedPour
+      ? `TODAY: Staircase concreting (dhalan)`
+      : 'Staircase formwork / rebar / dhalan stage';
+    plan.push(
+      isTomorrowPlannedPour
+        ? 'Pre-pour staircase check (HP-06): verify waist-slab rebar, riser/tread formwork, props, cover blocks & stoppers BEFORE dhalan.'
+        : 'Verify staircase reinforcement, shuttering level/props, cover blocks & step risers (HP-06).'
+    );
+    plan.push('Use OPC cement (Shivam/United 43G), 1:2:3 mix ratio, calibrated bucket, mixer & vibrator.');
+    plan.push(
+      `Curing plan: de-shutter staircase after ${CURING_RULES.Staircase.deshutterDays} days; continue wet curing up to ${CURING_RULES.Staircase.curingDays} days.`
+    );
+    checks.push('PPE helmets/jackets, 75%+ water tank stock & tripal protection');
+    checks.push('Capture before/during/after staircase pour photos & start curing timer');
+    if (CONCRETE_VERB_RE.test(text)) {
+      suggestedActionType = 'timer';
+      suggestedElementType = 'Staircase';
+      suggestedElementLabel = `${rep.project} Staircase`;
+      suggestedTitle = isTomorrowPlannedPour
+        ? `TODAY staircase dhalan curing timer (${digest.snapshotDate})`
+        : `Start staircase curing timer (${rep.lastReportDate})`;
+    }
+  } else if (/\b(slab|roof|roofing|dhalan|conduit|fan box|formwork|shuttering)\b/.test(text) && !/\b(column|columns|pillar|pillars)\b/.test(text)) {
     codes.push('HP-06', 'CURING-SLAB', 'RATIO-1:2:3');
-    stage = 'Slab / shuttering / dhalan stage';
+    stage = isTomorrowPlannedPour
+      ? 'TODAY: Slab concreting (dhalan)'
+      : 'Slab / shuttering / dhalan stage';
     plan.push('Verify slab/beam rebar spacing, crank, laps, cover blocks & electrical conduits before dhalan (HP-06).');
     plan.push('Check OPC cement (Shivam/United 43G), 1:2:3 mix ratio, calibrated bucket, mixer & vibrator.');
     plan.push('Track slab curing timer: 3d water ponding + 21d curing/de-shutter.');
     checks.push('PPE helmets/jackets & tripal protection on neighbor property');
     checks.push('75%+ water tank stock confirmed');
-    if (/\b(dhalan|cast|casting|pour|pouring|concret\w*)\b/.test(text)) {
+    if (CONCRETE_VERB_RE.test(text)) {
       suggestedActionType = 'timer';
       suggestedElementType = 'Slab';
       suggestedElementLabel = `${rep.project} Slab`;
-      suggestedTitle = `Start slab curing timer (${rep.lastReportDate})`;
+      suggestedTitle = isTomorrowPlannedPour
+        ? `TODAY slab dhalan curing timer (${digest.snapshotDate})`
+        : `Start slab curing timer (${rep.lastReportDate})`;
     }
-  } else if (/\b(column|columns|tie beam|dpc|beam)\b/.test(text)) {
-    codes.push(/\b(dpc|upper)\b/.test(text) ? 'HP-05' : 'HP-04', 'CURING-COL', 'RATIO-1:2:3');
-    const colMatch = /(\d+\s*(?:ground|first|1st|second|2nd|gf|ff)?\s*(?:floor)?\s*columns?)/i.exec(text);
-    const colLabel = colMatch ? colMatch[1].trim() : 'Column/Beam';
-    stage = /\b(concret\w*|dhalan|pour|casting)\b/.test(text)
-      ? `Column concreting (${colLabel})`
+  } else if (/\b(column|columns|pillar|pillars|tie beam|dpc|beam|beams)\b/.test(text)) {
+    codes.push(/\b(dpc|upper|tie beam)\b/.test(text) ? 'HP-05' : 'HP-04', 'CURING-COL', 'RATIO-1:2:3');
+    const colMatch = /(\d+\s*(?:ground|first|1st|second|2nd|gf|ff)?\s*(?:floor)?\s*(?:columns?|pillars?))/i.exec(text);
+    const colLabel = colMatch ? colMatch[1].trim() : /\b(tie beam|dpc|beam)\b/.test(text) ? 'Beam / DPC' : 'Column';
+    stage = CONCRETE_VERB_RE.test(text)
+      ? isTomorrowPlannedPour
+        ? `TODAY: ${colLabel} concreting (dhalan)`
+        : `Column concreting (${colLabel})`
       : 'Column / tie beam / DPC stage';
     plan.push(
-      /\b(concret\w*|dhalan|pour|casting)\b/.test(text) && (rep.daysSinceLastReport ?? 0) >= 1
-        ? `Verify whether ${rep.lastReportDate} planned ${colLabel} concreting finished; inspect honeycombing & start 24h de-shutter + 10d gunny-bag curing.`
-        : 'Check shuttering plumb/tightness, cover blocks & rebar size before concreting (HP-04/HP-05).'
+      isTomorrowPlannedPour
+        ? `Pre-pour check for today's ${colLabel} dhalan: shuttering plumb/tightness, cover blocks, rebar spacing & 1:2:3 mix before pouring.`
+        : CONCRETE_VERB_RE.test(text) && (rep.daysSinceLastReport ?? 0) >= 1
+          ? `Verify whether ${rep.lastReportDate} planned ${colLabel} concreting finished; inspect honeycombing & start 24h de-shutter + 10d gunny-bag curing.`
+          : 'Check shuttering plumb/tightness, cover blocks & rebar size before concreting (HP-04/HP-05).'
     );
     plan.push('De-shutter column/tie beam after 24 hrs and cure 10 days with wet gunny bag.');
     checks.push('1:2:3 mix ratio, OPC cement stock & before/after photos');
@@ -1801,13 +2002,13 @@ function inferSopGuidanceFromReport(
 
   if (rep.problems) {
     suggestedActionType = 'blocker';
-    suggestedTitle = rep.problems.slice(0, 110);
+    suggestedTitle = trimAtWordBoundary(rep.problems, 110);
     blockerCategory = /cement|steel|rebar|sand|baluwa|gitti|brick|stock|material/.test(text)
       ? 'Material'
       : /drawing|design|map|naksha/.test(text)
         ? 'Drawing'
         : 'General';
-    plan.unshift(`Resolve reported issue first: ${rep.problems.slice(0, 120)}`);
+    plan.unshift(`Resolve reported issue first: ${trimAtWordBoundary(rep.problems, 140)}`);
   } else if (rep.daysSinceLastReport !== null && rep.daysSinceLastReport >= 1) {
     plan.unshift(`Submit missing ${digest.snapshotDate} DSR (last filed ${rep.lastReportDate}, ${rep.daysSinceLastReport}d ago).`);
   }
@@ -1828,7 +2029,7 @@ function inferSopGuidanceFromReport(
     stageSummary: stage,
     matchedSopCodes: codes.slice(0, 5),
     actionPlan: plan.slice(0, 4),
-    engineerDirective: directive.slice(0, 320),
+    engineerDirective: trimAtWordBoundary(directive, 560),
     nextChecks: checks.slice(0, 3),
     suggestedActionType,
     suggestedTitle,
@@ -2293,20 +2494,21 @@ const PER_SITE_SYSTEM_INSTRUCTION = [
   '',
   'CRITICAL DATE-SHIFT RULE:',
   '- Compare each report `date` to `TODAY_DATE`.',
-  '- If the latest report is from 1+ day ago (e.g., Dec 31 read on Jan 1):',
+  '- If the latest report is from 1 day ago (e.g., Dec 31 read on Jan 1):',
+  '  • Its `workPlanTomorrow` items are TODAY\'s active work! If `workPlanTomorrow` schedules a concrete pour/dhalan (e.g. "dhalan for staircase tomorrow"), treat it as **TODAY\'s planned pour**: set `concreteDetected.estimatedCastDate = TODAY_DATE`, title `headline` as "TODAY: <element> concrete pour (dhalan) — pre-pour checks & curing plan", give detailed pre-pour checks, cement/sand/gitti stock math, and curing schedule!',
+  '  • Classify elements accurately: `Staircase` (15d de-shutter, 21d cure), `Slab` (3d ponding, 21d de-shutter/cure), `Column/Beam` (24h de-shutter, 10d gunny-bag cure).',
   '  • Its `workPlanToday` items (e.g. "Concreting of 6 ground floor column") likely took place on that report date — state in `shiftedInterpretation` to VERIFY completion, de-shuttering & start curing today!',
-  '  • Its `workPlanTomorrow` items (e.g. "Compound wall continue") shift into TODAY\'s active work!',
   '  • Do NOT treat a stale report\'s plan as unstarted without noting the date shift.',
   '',
   'SOP vs AI ADVICE RULE:',
-  '- Tag every `checklist` and `watchOuts` item strictly as `"SOP"` (backed by `JCG_SOP_REFERENCE`, citing exact `sopCode` like `HP-04`, `CURING-COL`, `RATIO-1:2:3`) OR `"AI Advice"` (practical general construction judgment beyond the manual, e.g., wire clearance for tree cutting, tie-rod tightness, starter alignment, honeycomb check).',
+  '- Tag every `checklist` and `watchOuts` item strictly as `"SOP"` (backed by `JCG_SOP_REFERENCE`, citing exact `sopCode` like `HP-04`, `HP-06`, `CURING-STAIR`, `CURING-COL`, `RATIO-1:2:3`) OR `"AI Advice"` (practical general construction judgment beyond the manual, e.g., wire clearance for tree cutting, tie-rod tightness, starter alignment, honeycomb check).',
   '',
   'MATERIAL SUFFICIENCY RULE:',
   '- Compare reported `materialStock` + `receivedItems` against planned concreting/masonry/rebar work.',
   '- Give a concise engineering estimate (e.g., "42 bags OPC cement covers ~6 GF columns + modest compound wall; tight if beam pour follows"). Set `status` to `Sufficient`, `Tight`, `Shortage`, or `Unknown`.',
   '',
   '1-TAP ACTION RULE:',
-  '- If ANY column/beam/slab/stair concreting or dhalan was completed yesterday or planned on a past report, set `concreteDetected.detected = true` with exact `elementType`, `elementLabel` (e.g., "6 Ground Floor Columns"), and `estimatedCastDate`, AND include a `timer` item in `suggestedActions`.',
+  '- If ANY staircase/column/beam/slab concreting or dhalan is scheduled TODAY (from yesterday\'s `workPlanTomorrow`) or was completed yesterday/planned on a past report, set `concreteDetected.detected = true` with exact `elementType` (`Staircase`, `Slab`, or `Column/Beam`), `elementLabel`, and `estimatedCastDate`, AND include a `timer` item in `suggestedActions`.',
   '- Include concise `blocker` or `note` actions where genuinely helpful (max 3 total actions).',
   '',
   'Return compact, crisp JSON strictly matching the schema. Use practical English with clear Nepali site terms (*dhalan*, *mistri*, *saria*, *farma*, *gitti/baluwa*, *pani halne*, *jodai*).',
@@ -2385,30 +2587,54 @@ export function buildDeterministicSiteAnalysis(
       todayParts.length > 0 ? todayParts.join(' ') : `DSR filed for ${latest.date}.`;
   }
 
-  const allText = [
-    ...(latest?.workCompleted ?? []),
-    ...(latest?.workPlanToday ?? []),
-    ...(latest?.workPlanTomorrow ?? []),
-    latest?.rawFallbackText ?? '',
-  ]
+  const tomorrowText = (latest?.workPlanTomorrow ?? []).join(' ');
+  const todayPlanText = (latest?.workPlanToday ?? []).join(' ');
+  const completedText = (latest?.workCompleted ?? []).join(' ');
+  const allText = [completedText, todayPlanText, tomorrowText, latest?.rawFallbackText ?? '']
     .join(' ')
     .toLowerCase();
-  const colHit = /(\d+\s*(?:ground|first|1st|second|2nd|gf|ff)?\s*(?:floor)?\s*columns?)/i.exec(allText);
-  const hasConcrete = /\b(concret\w*|dhalan|pour|pouring|casting|slab cast)\b/.test(allText);
 
+  const tomorrowHasConcrete = isTodayMissing && (daysAgo ?? 0) >= 1 && CONCRETE_VERB_RE.test(tomorrowText);
+  const todayPlanHasConcrete = CONCRETE_VERB_RE.test(todayPlanText);
+  const completedHasConcrete = CONCRETE_VERB_RE.test(completedText);
+  const hasConcrete = tomorrowHasConcrete || todayPlanHasConcrete || completedHasConcrete || CONCRETE_VERB_RE.test(allText);
+
+  const concreteFocusText = tomorrowHasConcrete
+    ? tomorrowText
+    : todayPlanHasConcrete
+      ? todayPlanText
+      : completedHasConcrete
+        ? completedText
+        : allText;
+  const elementInfo = classifyConcreteElement(concreteFocusText);
   const concreteSourceLine =
     [
       ...(latest?.workPlanTomorrow ?? []),
       ...(latest?.workPlanToday ?? []),
       ...(latest?.workCompleted ?? []),
-    ].find((w) => /concret|dhalan|pour|cast|column|slab/i.test(w)) || 'Concrete pour';
+    ].find((w) => /concret|dhalan|pour|cast|stair|bharyang|column|pillar|beam|slab/i.test(w)) ||
+    elementInfo.elementLabel;
+
+  // Cast date: a tomorrow-plan pour from a 1-day-old DSR is TODAY (digest.snapshotDate);
+  // from an N-day-old DSR (N>=2), shift forward 1 day from that report's date.
+  const estimatedCastDate = tomorrowHasConcrete
+    ? (daysAgo ?? 1) === 1
+      ? digest.snapshotDate
+      : latest?.date
+        ? addDaysISO(latest.date, 1)
+        : digest.snapshotDate
+    : latest?.date || digest.snapshotDate;
+
+  const isTodayPlannedPour = tomorrowHasConcrete && (daysAgo ?? 1) === 1;
   const concreteDetected: ErpSiteConcreteDetected = hasConcrete
     ? {
         detected: true,
-        elementType: /\bslab\b/.test(allText) && !/\bcolumn\b/.test(allText) ? 'Slab' : 'Column/Beam',
-        elementLabel: colHit ? colHit[1].trim() : /\bslab\b/.test(allText) ? 'Slab Pour' : 'Column/Beam Pour',
-        estimatedCastDate: latest?.date || digest.snapshotDate,
-        summary: `Detected concrete activity in ${latest?.date || 'latest'} DSR: ${concreteSourceLine}.`,
+        elementType: elementInfo.elementType,
+        elementLabel: elementInfo.elementLabel,
+        estimatedCastDate,
+        summary: isTodayPlannedPour
+          ? `TODAY's planned ${elementInfo.elementLabel} pour (from ${latest?.date} next-day plan): ${concreteSourceLine}. Pre-pour check + ${elementInfo.deshutterDays}d de-shutter / ${elementInfo.curingDays}d curing${elementInfo.pondingDays > 0 ? ` (${elementInfo.pondingDays}d ponding)` : ''}.`
+          : `Detected ${elementInfo.elementLabel} concrete activity in ${latest?.date || 'latest'} DSR: ${concreteSourceLine}.`,
       }
     : { detected: false, summary: '' };
 
@@ -2417,10 +2643,16 @@ export function buildDeterministicSiteAnalysis(
     stockList.length > 0
       ? {
           status: hasConcrete ? 'Tight' : 'Unknown',
-          summary: `${stockList.length} stock item(s) reported on ${latest?.date}. ${hasConcrete ? 'Verify cement/sand/gitti sufficiency against concrete pour volume.' : 'Cross-check stock vs planned work.'}`,
+          summary: `${stockList.length} stock item(s) reported on ${latest?.date}. ${hasConcrete ? `Verify OPC cement, sand & gitti sufficiency for ${elementInfo.elementLabel} concrete volume.` : 'Cross-check stock vs planned work.'}`,
           keyQuantities: stockList.slice(0, 6),
         }
-      : { status: 'Unknown', summary: 'No material stock rows in latest DSR.', keyQuantities: [] };
+      : {
+          status: hasConcrete ? 'Tight' : 'Unknown',
+          summary: hasConcrete
+            ? `No stock rows in latest DSR — confirm OPC cement, sand, gitti & water tank (75%+) before ${elementInfo.elementLabel} pour.`
+            : 'No material stock rows in latest DSR.',
+          keyQuantities: [],
+        };
 
   const checklist: ErpSiteAnalysisChecklistItem[] = plan.actionPlan.slice(0, 4).map((text, idx) => ({
     source: idx < 2 ? 'SOP' : 'AI Advice',
@@ -2435,6 +2667,12 @@ export function buildDeterministicSiteAnalysis(
   if (/tree\s*cut/i.test(allText)) {
     watchOuts.push({ source: 'AI Advice', text: 'Tree cutting planned — ensure electric wire/neighbor clearance & safety PPE.' });
   }
+  if (isTodayPlannedPour) {
+    watchOuts.push({
+      source: 'SOP',
+      text: `Confirm 75%+ water tank, calibrated bucket/mixer/vibrator, tripal protection & PPE before starting ${elementInfo.elementLabel} dhalan.`,
+    });
+  }
   if (isTodayMissing) {
     watchOuts.push({ source: 'SOP', text: `Today's (${digest.snapshotDate}) DSR missing — remind ${project.engineer || 'engineer'} to submit by 5 PM.` });
   }
@@ -2446,7 +2684,9 @@ export function buildDeterministicSiteAnalysis(
   if (concreteDetected.detected) {
     suggestedActions.push({
       type: 'timer',
-      title: `Start curing timer: ${concreteDetected.elementLabel || 'Concrete element'}`,
+      title: isTodayPlannedPour
+        ? `Schedule ${elementInfo.elementLabel} curing timer (today)`
+        : `Start curing timer: ${concreteDetected.elementLabel || 'Concrete element'}`,
       elementType: concreteDetected.elementType || 'Column/Beam',
       elementLabel: concreteDetected.elementLabel || 'Column/Beam',
       castDate: concreteDetected.estimatedCastDate || digest.snapshotDate,
@@ -2456,7 +2696,7 @@ export function buildDeterministicSiteAnalysis(
   if (latest?.problems) {
     suggestedActions.push({
       type: 'blocker',
-      title: latest.problems.slice(0, 110),
+      title: trimAtWordBoundary(latest.problems, 110),
       blockerCategory: plan.blockerCategory || 'General',
       reason: `Reported in ${latest.date} DSR`,
     });
@@ -2482,11 +2722,13 @@ export function buildDeterministicSiteAnalysis(
     isTodayDsrMissing: isTodayMissing,
     shiftedInterpretation,
     headline: concreteDetected.detected
-      ? `Verify ${concreteDetected.elementLabel} & curing`
+      ? isTodayPlannedPour
+        ? `TODAY: ${elementInfo.elementLabel} concrete pour (dhalan) — pre-pour checks & curing plan`
+        : `Verify ${concreteDetected.elementLabel} & curing`
       : plan.stageSummary,
     priorityTag,
     stageSummary: plan.stageSummary,
-    matchedSopCodes: plan.matchedSopCodes,
+    matchedSopCodes: Array.from(new Set([...elementInfo.sopCodes.filter(() => hasConcrete), ...plan.matchedSopCodes])).slice(0, 5),
     concreteDetected,
     materialCheck,
     checklist,

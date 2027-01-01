@@ -63,6 +63,7 @@ import type {
   ErpSiteReportEntry,
   ErpSiteSuggestedAction,
 } from '../lib/jadan-erp';
+import { ERP_PARSER_VERSION } from '../lib/jadan-erp';
 import type { ErpActionItem, ErpActionPriority, ErpSnapshotRow } from '../lib/erp-server';
 
 interface ErpInsightsTabProps {
@@ -1742,6 +1743,32 @@ export function ErpInsightsTab({
             </div>
           </nav>
 
+          {/* Stale-parser snapshot prompt banner */}
+          {(reportDiagnostics?.parserVersion ?? 1) < ERP_PARSER_VERSION && (
+            <section
+              role="status"
+              className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-950"
+            >
+              <p className="leading-relaxed">
+                <span className="font-semibold">Updated DSR analyzer available.</span>{' '}
+                This saved snapshot was parsed before next-day plan prose extraction, 220-char row limits, and staircase pour rules. Re-sync to refresh today&apos;s directives.
+              </p>
+              <button
+                type="button"
+                disabled={syncing || queueState.active}
+                onClick={() => void handleSyncNow()}
+                className="min-h-[38px] px-3.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white font-semibold whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {syncing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>Re-sync Now</span>
+              </button>
+            </section>
+          )}
+
           {/* Compact Collapsible Sync Diagnostics (zero secrets) */}
           {erpSubTab === 'more' && reportDiagnostics && (
             <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -2127,13 +2154,18 @@ export function ErpInsightsTab({
                                 )}
 
                                 {slotLatestDsr?.workPlanTomorrow && slotLatestDsr.workPlanTomorrow.length > 0 && (
-                                  <p className="text-[11px] text-slate-800 leading-relaxed">
-                                    <span className="font-bold uppercase tracking-wide text-[#C2410C]">
-                                      {slot.isTodayDsrMissing ? 'Next-Day Plan → Today' : 'Next-Day Plan Queued'}
-                                    </span>
-                                    {' · '}
-                                    {slotLatestDsr.workPlanTomorrow.join(' · ')}
-                                  </p>
+                                  <div className="space-y-1">
+                                    <p className="text-[10px] font-bold uppercase tracking-wide text-[#C2410C]">
+                                      {slot.isTodayDsrMissing
+                                        ? 'Active Today (From Next-Day Plan)'
+                                        : 'Next-Day Plan Queued'}
+                                    </p>
+                                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-800 leading-relaxed">
+                                      {slotLatestDsr.workPlanTomorrow.map((item, idx) => (
+                                        <li key={idx}>{item}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
                                 )}
 
                                 <p className="text-xs text-slate-800 font-medium leading-relaxed">
@@ -2627,13 +2659,18 @@ export function ErpInsightsTab({
                           </p>
                         )}
                         {siteHistory[0]?.workPlanTomorrow && siteHistory[0].workPlanTomorrow.length > 0 && (
-                          <p className="text-xs text-slate-800 leading-relaxed">
-                            <span className="font-bold uppercase tracking-wide text-[#C2410C]">
-                              {isStale ? 'Next-Day Plan → Today' : 'Next-Day Plan Queued'}
-                            </span>
-                            {' · '}
-                            {siteHistory[0].workPlanTomorrow.join(' · ')}
-                          </p>
+                          <div className="space-y-1 pt-0.5">
+                            <p className="text-[10px] font-bold uppercase tracking-wide text-[#C2410C]">
+                              {isStale
+                                ? 'Active Today (From Next-Day Plan)'
+                                : 'Next-Day Plan Queued'}
+                            </p>
+                            <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-800 leading-relaxed">
+                              {siteHistory[0].workPlanTomorrow.map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
                         )}
                       </div>
 

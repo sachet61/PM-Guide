@@ -340,7 +340,10 @@ export interface ErpEngineerDispatch {
   whatsappSchedule: string;
 }
 
+export const ERP_PARSER_VERSION = 2;
+
 export interface ErpReportDiagnostics {
+  parserVersion?: number;
   reportSource: string;
   stateTopLevelKeys: string[];
   totalRawReports: number;
@@ -804,40 +807,87 @@ function summarizeRecordLines(lines: unknown): { count: number; summary: string 
   return { count: arr.length, summary: `${preview}${suffix}`.slice(0, 180) };
 }
 
-function formatSingleReportRow(entry: unknown, maxLen = 72): string {
-  if (typeof entry === 'string') return entry.trim().slice(0, maxLen);
+function trimLabelWordBoundary(raw: string, maxLen: number): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, Math.max(1, maxLen - 1));
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:.\-–—\s]+$/, '')}…`;
+}
+
+function isPopulatedValue(val: unknown): boolean {
+  if (val === null || val === undefined || val === false) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val as Record<string, unknown>).length > 0;
+  return true;
+}
+
+function firstNonEmptyValue(...candidates: unknown[]): unknown {
+  for (const c of candidates) {
+    if (isPopulatedValue(c)) return c;
+  }
+  return undefined;
+}
+
+function combineDistinctText(maxLen: number, ...candidates: unknown[]): string {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const c of candidates) {
+    const t = compactValueToText(c, maxLen);
+    if (!t) continue;
+    const norm = t.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    parts.push(t);
+  }
+  return trimLabelWordBoundary(parts.join(' · '), maxLen);
+}
+
+function formatSingleReportRow(entry: unknown, maxLen = 220): string {
+  if (typeof entry === 'string') return trimLabelWordBoundary(entry, maxLen);
   if (!entry || typeof entry !== 'object') return '';
   const obj = asRecord(entry);
-  const label = asStr(
+  const rawLabel =
     obj.item ||
-      obj.material ||
-      obj.work ||
-      obj.task ||
-      obj.activity ||
-      obj.description ||
-      obj.name ||
-      obj.title ||
-      obj.particulars ||
-      obj.note,
-    48
-  );
-  const qty = asStr(obj.qty ?? obj.quantity ?? obj.receivedQty ?? obj.consumedQty ?? obj.amount, 16);
+    obj.material ||
+    obj.work ||
+    obj.task ||
+    obj.activity ||
+    obj.description ||
+    obj.detail ||
+    obj.details ||
+    obj.name ||
+    obj.title ||
+    obj.particulars ||
+    obj.plannedWork ||
+    obj.target ||
+    obj.summary ||
+    obj.text ||
+    obj.note ||
+    obj.remark ||
+    obj.remarks;
+  const label = typeof rawLabel === 'string'
+    ? trimLabelWordBoundary(rawLabel, maxLen)
+    : asStr(rawLabel, maxLen);
+  const qty = asStr(obj.qty ?? obj.quantity ?? obj.receivedQty ?? obj.consumedQty ?? obj.amount, 20);
   const unit = asStr(obj.unit || obj.uom, 12);
-  const status = asStr(obj.status || obj.progress || obj.location, 24);
+  const status = asStr(obj.status || obj.progress || obj.location, 32);
   const parts: string[] = [];
   if (label) parts.push(label);
   if (qty) parts.push(`${qty}${unit ? ` ${unit}` : ''}`);
   if (status && (!label || !label.toLowerCase().includes(status.toLowerCase()))) {
     parts.push(`(${status})`);
   }
-  return parts.join(' ').trim().slice(0, maxLen);
+  return trimLabelWordBoundary(parts.join(' '), maxLen);
 }
 
-function extractRowLabelList(val: unknown, maxItems = 8, maxItemLen = 72): string[] {
+function extractRowLabelList(val: unknown, maxItems = 10, maxItemLen = 220): string[] {
   if (!val) return [];
   if (typeof val === 'string') {
     const trimmed = val.trim();
-    return trimmed ? [trimmed.slice(0, maxItemLen)] : [];
+    return trimmed ? [trimLabelWordBoundary(trimmed, maxItemLen)] : [];
   }
   if (!Array.isArray(val)) return [];
   const items: string[] = [];
@@ -916,7 +966,7 @@ function extractManpowerBreakdown(obj: Record<string, unknown>): {
   return { manpowerNote: combinedNote.slice(0, 160) };
 }
 
-function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 100): string[] {
+function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 220): string[] {
   if (!val) return [];
   if (typeof val === 'string') {
     return val
@@ -924,7 +974,7 @@ function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 100)
       .map((s) => s.trim())
       .filter(Boolean)
       .slice(0, maxItems)
-      .map((s) => s.slice(0, maxItemLen));
+      .map((s) => trimLabelWordBoundary(s, maxItemLen));
   }
   if (Array.isArray(val)) {
     return extractRowLabelList(val, maxItems, maxItemLen);
@@ -936,10 +986,10 @@ function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 100)
       if (v === null || v === undefined || v === '') continue;
       if (typeof v === 'object') {
         const sub = formatSingleReportRow(v, maxItemLen);
-        if (sub) entries.push(sub.includes(k) ? sub : `${k}: ${sub}`.slice(0, maxItemLen));
+        if (sub) entries.push(sub.includes(k) ? sub : trimLabelWordBoundary(`${k}: ${sub}`, maxItemLen));
       } else {
         const vs = String(v).trim();
-        if (vs) entries.push(`${k} = ${vs}`.slice(0, maxItemLen));
+        if (vs) entries.push(trimLabelWordBoundary(`${k} = ${vs}`, maxItemLen));
       }
       if (entries.length >= maxItems) break;
     }
@@ -1023,9 +1073,16 @@ const NEXT_DAY_EXPLICIT_KEYS = [
   'planTomorrow',
   'plan_tomorrow',
   'tomorrowsPlan',
+  'tomorrows_plan',
   'plannedTomorrow',
+  'plannedTomorrowWork',
   'planForTomorrow',
+  'plan_for_tomorrow',
   'workPlanForTomorrow',
+  'work_for_tomorrow',
+  'workForTomorrow',
+  'workToBeDoneTomorrow',
+  'work_to_be_done_tomorrow',
   'nextDayPlan',
   'next_day_plan',
   'nextDayWorkPlan',
@@ -1038,27 +1095,47 @@ const NEXT_DAY_EXPLICIT_KEYS = [
   'next_days_plan',
   'nextDayActivity',
   'next_day_activity',
+  'nextDayTasks',
+  'next_day_tasks',
   'nextDayTarget',
   'next_day_target',
+  'nextDayRows',
+  'next_day_rows',
   'tomorrowWork',
   'tomorrow_work',
+  'tomorrowTasks',
+  'tomorrow_tasks',
+  'tomorrowTarget',
+  'tomorrow_target',
+  'tomorrowPlanRows',
+  'tomorrow_plan_rows',
   'workTomorrow',
   'work_tomorrow',
+  'followingDayPlan',
+  'following_day_plan',
+  'dayAfterPlan',
+  'futurePlan',
+  'future_plan',
   'upcomingPlan',
   'upcoming_plan',
+  'upcomingWork',
+  'upcoming_work',
   'nextPlan',
   'next_plan',
 ];
 
 const NEXT_DAY_KEY_PATTERN =
-  /next[\s_-]?day|tomorrow|upcoming[\s_-]?plan|plan[\s_-]?for[\s_-]?next|bholi/i;
+  /next[\s_-]?day|tomorrow|tomorrows|following[\s_-]?day|upcoming[\s_-]?(?:plan|work)|plan[\s_-]?for[\s_-]?next|plan[\s_-]?for[\s_-]?tomorrow|bholi|day[\s_-]?after/i;
 const NEXT_DAY_KEY_IGNORE =
   /photo|image|attachment|file|url|avatar|token|secret|cookie|password|signature|base64|date$|time$|_at$|At$|Id$|_id$/i;
+const NEXT_DAY_PROSE_PATTERN =
+  /\b(tomorrow|tomorrow['’]s|next\s+day|following\s+day|bholi)\b/i;
 
 function extractNextDayPlanItems(
   obj: Record<string, unknown>,
-  maxItems = 10,
-  maxItemLen = 180
+  maxItems = 12,
+  maxItemLen = 220,
+  proseSources?: Array<{ label: string; text: string }>
 ): { items: string[]; matchedKeys: string[] } {
   const seen = new Set<string>();
   const items: string[] = [];
@@ -1088,23 +1165,27 @@ function extractNextDayPlanItems(
     }
   }
 
-  // Scan nested plan/schedule/tomorrow containers
-  for (const containerKey of ['plan', 'plans', 'workPlan', 'work_plan', 'schedule', 'nextDay', 'next_day', 'tomorrow']) {
+  // Scan nested plan/schedule/tomorrow/report/details containers (1 level deep)
+  const nestedContainers = [
+    'plan', 'plans', 'workPlan', 'work_plan', 'schedule', 'nextDay', 'next_day', 'tomorrow',
+    'report', 'data', 'details', 'sections', 'summary', 'form', 'dailyReport', 'daily_report',
+    'entries', 'meta',
+  ];
+  for (const containerKey of nestedContainers) {
+    if (items.length >= maxItems) break;
     const nested = asRecord(obj[containerKey]);
     if (Object.keys(nested).length === 0) continue;
+    const isTomorrowContainer =
+      containerKey === 'nextDay' || containerKey === 'next_day' || containerKey === 'tomorrow';
     for (const [nk, nv] of Object.entries(nested)) {
-      if (nv == null || nv === '' || nv === false || NEXT_DAY_KEY_IGNORE.test(nk)) continue;
-      if (
-        containerKey === 'nextDay' ||
-        containerKey === 'next_day' ||
-        containerKey === 'tomorrow' ||
-        NEXT_DAY_KEY_PATTERN.test(nk)
-      ) {
+      if (nv == null || nv === '' || nv === false || typeof nv === 'boolean' || NEXT_DAY_KEY_IGNORE.test(nk)) {
+        continue;
+      }
+      if (isTomorrowContainer || NEXT_DAY_KEY_PATTERN.test(nk)) {
         pushValues(nv, `${containerKey}.${nk}`);
         if (items.length >= maxItems) break;
       }
     }
-    if (items.length >= maxItems) break;
   }
 
   // Auto-detect any custom/unknown top-level key matching next-day/tomorrow pattern
@@ -1117,6 +1198,25 @@ function extractNextDayPlanItems(
         pushValues(v, k);
         if (items.length >= maxItems) break;
       }
+    }
+  }
+
+  // Prose extraction fallback: catch "tomorrow" / "next day" / "bholi" clauses hidden inside
+  // remarks, notes, decisions, work items, problems, or unmapped raw fallback fields
+  if (proseSources && items.length < maxItems) {
+    for (const src of proseSources) {
+      if (!src.text || !NEXT_DAY_PROSE_PATTERN.test(src.text)) continue;
+      const sentences = src.text
+        .split(/(?<=[.!?])\s+|\r?\n|;+|\s*\|\s*/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 6 && NEXT_DAY_PROSE_PATTERN.test(s));
+      for (const sentence of sentences) {
+        const cleaned = sentence.replace(/^[a-zA-Z_][\w.-]*:\s*/, '').trim();
+        if (!cleaned || cleaned.length < 6) continue;
+        pushValues(cleaned, `prose:${src.label}`);
+        if (items.length >= maxItems) break;
+      }
+      if (items.length >= maxItems) break;
     }
   }
 
@@ -1334,80 +1434,94 @@ export function buildCompactErpDigest(
     }
 
     const workItems = extractFlexibleLineItems(
-      obj.workItems ??
-        obj.work_items ??
-        obj.workCompletedYesterday ??
-        obj.work_completed_yesterday ??
-        obj.workCompleted ??
-        obj.work_completed ??
-        obj.completedWork ??
-        obj.completed_work ??
-        obj.works ??
-        obj.workDone ??
-        obj.work_done ??
-        obj.activities ??
-        obj.tasks,
-      10,
-      100
+      firstNonEmptyValue(
+        obj.workItems,
+        obj.work_items,
+        obj.workCompletedYesterday,
+        obj.work_completed_yesterday,
+        obj.workCompleted,
+        obj.work_completed,
+        obj.completedWork,
+        obj.completed_work,
+        obj.works,
+        obj.workDone,
+        obj.work_done,
+        obj.activities,
+        obj.tasks
+      ),
+      12,
+      220
     );
     const workPlanToday = extractFlexibleLineItems(
-      obj.workPlanToday ??
-        obj.work_plan_today ??
-        obj.todayPlan ??
-        obj.today_plan ??
-        obj.planToday ??
-        obj.plan_today ??
-        obj.todaysPlan ??
-        obj.plannedToday ??
-        obj.planForToday ??
-        obj.workPlanForToday,
-      10,
-      180
+      firstNonEmptyValue(
+        obj.workPlanToday,
+        obj.work_plan_today,
+        obj.todayPlan,
+        obj.today_plan,
+        obj.planToday,
+        obj.plan_today,
+        obj.todaysPlan,
+        obj.plannedToday,
+        obj.planForToday,
+        obj.workPlanForToday
+      ),
+      12,
+      220
     );
-    const nextDayExtracted = extractNextDayPlanItems(obj, 10, 180);
+    const materialStock = extractFlexibleLineItems(
+      firstNonEmptyValue(
+        obj.materialStock,
+        obj.material_stock,
+        obj.stockRows,
+        obj.stock_rows,
+        obj.stockItems,
+        obj.siteStock,
+        obj.currentStock,
+        obj.materialsStock,
+        obj.stock
+      ),
+      18,
+      110
+    );
+    const receivedSrc = firstNonEmptyValue(
+      obj.receivedRows,
+      obj.received_rows,
+      obj.materialsReceived,
+      obj.materials_received,
+      obj.receivedYesterday,
+      obj.materials_received_yesterday
+    );
+    const receivedItems = extractFlexibleLineItems(receivedSrc, 12, 110);
+    const receivedSummary = summarizeReportRows(receivedSrc, 6, 220);
+    const consumedSrc = firstNonEmptyValue(
+      obj.consumedRows,
+      obj.consumed_rows,
+      obj.materialsConsumed,
+      obj.materials_consumed,
+      obj.usedRows
+    );
+    const consumedItems = extractFlexibleLineItems(consumedSrc, 12, 110);
+    const consumedSummary = summarizeReportRows(consumedSrc, 6, 220);
+    const reqSource = firstNonEmptyValue(obj.requirementRows, obj.requirement_rows, obj.requirements);
+    const requirementItems = extractFlexibleLineItems(reqSource, 10, 110);
+    const reqCount = Array.isArray(reqSource) ? reqSource.length : requirementItems.length;
+    const problems = combineDistinctText(320, obj.problems, obj.issues, obj.challenges, obj.blockers);
+    const decisions = combineDistinctText(420, obj.decisions, obj.remarks, obj.notes);
+    const { manpowerNote, manpower } = extractManpowerBreakdown(obj);
+    const reviewNote = asStr(obj.reviewNote ?? obj.review_note ?? obj.pmNote, 220);
+    const weather = asStr(obj.weather, 40);
+    const rawFallbackText = extractRawFallbackText(obj, 1200);
+    const nextDayExtracted = extractNextDayPlanItems(obj, 12, 220, [
+      { label: 'remarks', text: combineDistinctText(600, obj.remarks, obj.notes, obj.decisions) },
+      { label: 'workPlanToday', text: workPlanToday.join('; ') },
+      { label: 'workCompleted', text: workItems.join('; ') },
+      { label: 'problems', text: problems },
+      { label: 'raw', text: rawFallbackText },
+    ]);
     const workPlanTomorrow = nextDayExtracted.items;
     for (const k of nextDayExtracted.matchedKeys) {
-      if (detectedNextDayKeysSet.size < 12) detectedNextDayKeysSet.add(k);
+      if (detectedNextDayKeysSet.size < 16) detectedNextDayKeysSet.add(k);
     }
-    const materialStock = extractFlexibleLineItems(
-      obj.materialStock ??
-        obj.material_stock ??
-        obj.stockRows ??
-        obj.stock_rows ??
-        obj.stockItems ??
-        obj.siteStock ??
-        obj.currentStock ??
-        obj.materialsStock ??
-        obj.stock,
-      18,
-      90
-    );
-    const receivedSrc =
-      obj.receivedRows ??
-      obj.received_rows ??
-      obj.materialsReceived ??
-      obj.materials_received ??
-      obj.receivedYesterday ??
-      obj.materials_received_yesterday;
-    const receivedItems = extractFlexibleLineItems(receivedSrc, 12, 90);
-    const receivedSummary = summarizeReportRows(receivedSrc, 6, 200);
-    const consumedSrc =
-      obj.consumedRows ??
-      obj.consumed_rows ??
-      obj.materialsConsumed ??
-      obj.materials_consumed ??
-      obj.usedRows;
-    const consumedItems = extractFlexibleLineItems(consumedSrc, 12, 90);
-    const consumedSummary = summarizeReportRows(consumedSrc, 6, 200);
-    const reqSource = obj.requirementRows ?? obj.requirement_rows ?? obj.requirements;
-    const requirementItems = extractFlexibleLineItems(reqSource, 10, 90);
-    const reqCount = Array.isArray(reqSource) ? reqSource.length : requirementItems.length;
-    const problems = compactValueToText(obj.problems ?? obj.issues ?? obj.challenges ?? obj.blockers, 260);
-    const decisions = compactValueToText(obj.decisions ?? obj.remarks ?? obj.notes, 240);
-    const { manpowerNote, manpower } = extractManpowerBreakdown(obj);
-    const reviewNote = asStr(obj.reviewNote ?? obj.review_note ?? obj.pmNote, 180);
-    const weather = asStr(obj.weather, 40);
-    const rawFallbackText = extractRawFallbackText(obj, 900);
 
     if (dateStr) {
       if (rawProjectId) recordProjectDate(rawProjectId, dateStr);
@@ -1629,6 +1743,7 @@ export function buildCompactErpDigest(
   });
 
   const reportDiagnostics: ErpReportDiagnostics = {
+    parserVersion: ERP_PARSER_VERSION,
     reportSource: detected.source,
     stateTopLevelKeys: Object.keys(state).slice(0, 25),
     totalRawReports: rawReports.length,
