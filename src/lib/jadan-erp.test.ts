@@ -1365,3 +1365,115 @@ test('handles empty-array fallback, remarks prose tomorrow extraction, 220-char 
   assert.equal(dispatches[0].slots[0].project, 'Kopan Residence');
   assert.equal(dispatches[0].slots[0].priorityTag, 'Concrete Pour');
 });
+
+test('Nilopul 2083-09-16 BS screenshot regression: resolves BS date to submittedAt, preserves nested arrays & numbered text, flags rebar + staircase dhalan + 19.5 bags OPC + column curing', () => {
+  const now = new Date('2027-01-01T08:00:00.000Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            {
+              id: 'p-nilopul',
+              code: 'JCG-14',
+              name: 'Nilopul',
+              location: 'Nilopul',
+              engineer: 'Prabin Raut',
+              status: 'Active',
+            },
+          ],
+        },
+        reports: [
+          {
+            id: 'r-nilopul-bs',
+            date: '2083-09-16 BS',
+            submittedAt: '2026-12-31T11:09:00.000Z',
+            projectId: 'p-nilopul',
+            status: 'Submitted',
+            manpower: { total: 3, skilled: 1, unskilled: 2, details: '3 masons' },
+            workCompleted: ['Work remained hold for yesterday .'],
+            workPlanToday: {
+              items: [
+                'Deshuttering of column is done at morning and curing is done using jute bags on all the column.',
+                'Formwork is completed and rebar work is commence for staircase.',
+              ],
+            },
+            workPlanTomorrow: {
+              items: [
+                'Rebar work will be completed and dhalan for staircase will also commence tomorrow.',
+              ],
+            },
+            materialStock: { 'OPC cement': '19.5 bags' },
+          },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2027-01-01', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  // Must NOT treat 2083-09-16 BS as AD year 2083 — must resolve to submittedAt (2026-12-31)!
+  assert.equal(digest.reportDiagnostics?.bsDatesConvertedOrSkipped, 1);
+  const hist = digest.siteReportHistories?.['Nilopul'];
+  assert.ok(hist && hist.length === 1);
+  assert.equal(hist[0].date, '2026-12-31');
+  assert.equal(hist[0].daysSinceSnapshot, 1);
+  assert.ok(hist[0].workPlanToday.some((s) => /deshuttering of column/i.test(s)));
+  assert.ok(hist[0].workPlanTomorrow.some((s) => /rebar work will be completed and dhalan for staircase/i.test(s)));
+  assert.ok(hist[0].materialStock.some((s) => /19\.5 bags/i.test(s)));
+
+  const analysis = buildDeterministicSiteAnalysis(digest.activeProjects[0], hist, digest, []);
+  assert.equal(analysis.priorityTag, 'Concrete Pour');
+  assert.equal(analysis.concreteDetected.detected, true);
+  assert.equal(analysis.concreteDetected.elementType, 'Staircase');
+  assert.equal(analysis.concreteDetected.estimatedCastDate, '2027-01-01');
+  assert.match(analysis.headline, /^TODAY: Staircase concrete pour/i);
+  assert.equal(analysis.materialCheck.status, 'Tight');
+  assert.ok(analysis.materialCheck.keyQuantities.some((s) => /19\.5 bags/i.test(s)));
+  assert.ok(analysis.watchOuts.some((w) => /rebar/i.test(w.text) && /dhalan/i.test(w.text)));
+  assert.ok(analysis.watchOuts.some((w) => /jute\/gunny-bag curing/i.test(w.text)));
+  assert.match(analysis.engineerDirective, /rebar work will be completed and dhalan for staircase/i);
+
+  // Also verify numbered plain-text report fallback
+  const textDigest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [{ id: 'p-n2', code: 'JCG-15', name: 'Nilopul Text', engineer: 'Prabin Raut', status: 'Active' }],
+        },
+        reports: [
+          {
+            id: 'r-n2',
+            date: '2026-12-31',
+            projectId: 'p-n2',
+            rawText: [
+              '4. Work plan for today',
+              'i. Formwork is completed and rebar work is commence for staircase.',
+              '5. Work plan for tomorrow',
+              'i. Rebar work will be completed and dhalan for staircase will also commence tomorrow.',
+              '6. Material stock',
+              'i. OPC cement = 19.5 bags',
+            ].join('\n'),
+          },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2027-01-01', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+  const h2 = textDigest.siteReportHistories?.['Nilopul Text'];
+  assert.ok(h2 && h2[0].workPlanTomorrow.some((s) => /dhalan for staircase/i.test(s)));
+});
+

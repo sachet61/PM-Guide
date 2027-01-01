@@ -1823,6 +1823,12 @@ export function ErpInsightsTab({
                         {reportDiagnostics.detectedNextDayPlanKeys.join(', ')}
                       </p>
                     )}
+                  {reportDiagnostics.bsDatesConvertedOrSkipped ? (
+                    <p className="text-amber-800 font-mono text-[11px]">
+                      <span className="font-sans font-semibold">BS dates resolved to AD/submittedAt:</span>{' '}
+                      {reportDiagnostics.bsDatesConvertedOrSkipped}
+                    </p>
+                  ) : null}
                   {reportDiagnostics.sampleReportKeys.length > 0 && (
                     <p className="text-slate-500 font-mono text-[11px] break-words">
                       <span className="font-sans font-semibold text-slate-700">Report fields:</span>{' '}

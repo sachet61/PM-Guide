@@ -2670,7 +2670,17 @@ export function buildDeterministicSiteAnalysis(
   if (isTodayPlannedPour) {
     watchOuts.push({
       source: 'SOP',
-      text: `Confirm 75%+ water tank, calibrated bucket/mixer/vibrator, tripal protection & PPE before starting ${elementInfo.elementLabel} dhalan.`,
+      text: `Confirm ${/\brebar|saria\b/i.test(tomorrowText) ? 'rebar completion/cover blocks, ' : ''}75%+ water tank, calibrated bucket/mixer/vibrator, tripal protection & PPE before starting ${elementInfo.elementLabel} dhalan.`,
+    });
+  }
+  if (
+    elementInfo.elementType !== 'Column/Beam' &&
+    /\b(column|columns)\b/i.test(`${todayPlanText} ${completedText}`) &&
+    /\b(deshutter|de-shutter|jute|gunny|curing|cure)\b/i.test(`${todayPlanText} ${completedText}`)
+  ) {
+    watchOuts.push({
+      source: 'SOP',
+      text: 'Continue 10-day wet jute/gunny-bag curing on de-shuttered columns (CURING-COL).',
     });
   }
   if (isTodayMissing) {

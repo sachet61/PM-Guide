@@ -340,7 +340,7 @@ export interface ErpEngineerDispatch {
   whatsappSchedule: string;
 }
 
-export const ERP_PARSER_VERSION = 2;
+export const ERP_PARSER_VERSION = 3;
 
 export interface ErpReportDiagnostics {
   parserVersion?: number;
@@ -354,6 +354,7 @@ export interface ErpReportDiagnostics {
   statusCounts: Record<string, number>;
   sampleReportKeys: string[];
   detectedNextDayPlanKeys?: string[];
+  bsDatesConvertedOrSkipped?: number;
   fallbackEndpointUsed?: string;
   latestReportDateSeen: string | null;
 }
@@ -677,7 +678,25 @@ function isHighPriorityNotification(n: Record<string, unknown>): boolean {
   return false;
 }
 
-function extractDateISO(val: unknown): string {
+function isLikelyBikramSambatDate(val: unknown): boolean {
+  const s = asStr(val, 60);
+  if (!s) return false;
+  if (/\bBS\b/i.test(s)) return true;
+  const ymd = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(s);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    return y >= 2050 && y <= 2150;
+  }
+  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/.exec(s);
+  if (dmy) {
+    const y = Number(dmy[3]);
+    return y >= 2050 && y <= 2150;
+  }
+  return false;
+}
+
+function extractDateISO(val: unknown, options?: { maxAdYear?: number }): string {
+  const maxAdYear = options?.maxAdYear ?? 2049;
   if (typeof val === 'number' && Number.isFinite(val)) {
     const ms = val > 1_000_000_000_000 ? val : val > 1_000_000_000 ? val * 1000 : NaN;
     if (Number.isFinite(ms)) {
@@ -688,15 +707,18 @@ function extractDateISO(val: unknown): string {
   }
   const s = asStr(val, 60);
   if (!s) return '';
+  // Never treat Bikram Sambat (e.g. "2083-09-16 BS") as Gregorian AD!
+  if (/\bBS\b/i.test(s)) return '';
   // ISO YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD (with optional timestamp)
   const ymd = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(s);
   if (ymd) {
     const y = Number(ymd[1]);
     const m = Number(ymd[2]);
     const d = Number(ymd[3]);
-    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+    if (y >= 2000 && y <= maxAdYear && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
       return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     }
+    return '';
   }
   // DD/MM/YYYY or DD-MM-YYYY
   const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/.exec(s);
@@ -704,15 +726,18 @@ function extractDateISO(val: unknown): string {
     const d = Number(dmy[1]);
     const m = Number(dmy[2]);
     const y = Number(dmy[3]);
-    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+    if (y >= 2000 && y <= maxAdYear && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
       return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     }
+    return '';
   }
   // Fallback Date.parse for textual dates like "Dec 31, 2026"
   if (/[a-zA-Z]/.test(s)) {
     const parsedMs = Date.parse(s);
     if (Number.isFinite(parsedMs)) {
-      return new Date(parsedMs).toISOString().slice(0, 10);
+      const iso = new Date(parsedMs).toISOString().slice(0, 10);
+      const y = Number(iso.slice(0, 4));
+      if (y >= 2000 && y <= maxAdYear) return iso;
     }
   }
   return '';
@@ -980,13 +1005,28 @@ function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 220)
     return extractRowLabelList(val, maxItems, maxItemLen);
   }
   if (typeof val === 'object') {
-    // Handle object maps like { "OPC cement": "42 bags", "Sand": "3 tip" }
+    // Handle nested objects containing arrays (e.g., { items: [...], rows: [...] })
+    // AND object maps like { "OPC cement": "19.5 bags", "Sand": "3 tip" }
     const entries: string[] = [];
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
       if (v === null || v === undefined || v === '') continue;
-      if (typeof v === 'object') {
+      if (Array.isArray(v)) {
+        const subItems = extractRowLabelList(v, maxItems - entries.length, maxItemLen);
+        for (const s of subItems) {
+          entries.push(s);
+          if (entries.length >= maxItems) break;
+        }
+      } else if (typeof v === 'object') {
         const sub = formatSingleReportRow(v, maxItemLen);
-        if (sub) entries.push(sub.includes(k) ? sub : trimLabelWordBoundary(`${k}: ${sub}`, maxItemLen));
+        if (sub) {
+          entries.push(sub.includes(k) ? sub : trimLabelWordBoundary(`${k}: ${sub}`, maxItemLen));
+        } else {
+          const deep = extractFlexibleLineItems(v, maxItems - entries.length, maxItemLen);
+          for (const d of deep) {
+            entries.push(d);
+            if (entries.length >= maxItems) break;
+          }
+        }
       } else {
         const vs = String(v).trim();
         if (vs) entries.push(trimLabelWordBoundary(`${k} = ${vs}`, maxItemLen));
@@ -996,6 +1036,86 @@ function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 220)
     return entries;
   }
   return [];
+}
+
+function extractNumberedReportSectionLines(
+  text: string,
+  headingPattern: RegExp,
+  maxItems = 12,
+  maxItemLen = 220
+): string[] {
+  if (!text) return [];
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let capturing = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const isNumberedHeading = /^\d+\.\s+/.test(trimmed);
+    if (isNumberedHeading) {
+      if (headingPattern.test(trimmed)) {
+        capturing = true;
+        const inline = trimmed.replace(/^\d+\.\s*[^:=]+[:=]\s*/, '');
+        if (inline && inline !== trimmed && inline.length > 2) {
+          out.push(trimLabelWordBoundary(inline, maxItemLen));
+        }
+        continue;
+      }
+      if (capturing) break;
+    } else if (headingPattern.test(trimmed) && trimmed.length <= 60) {
+      capturing = true;
+      continue;
+    } else if (capturing) {
+      const cleaned = trimmed
+        .replace(/^(?:[ivxIVX]+\.|[-•*])\s*/, '')
+        .trim();
+      if (cleaned.length >= 2) {
+        out.push(trimLabelWordBoundary(cleaned, maxItemLen));
+        if (out.length >= maxItems) break;
+      }
+    }
+  }
+  return out;
+}
+
+function extractSectionArrayItems(
+  obj: Record<string, unknown>,
+  headingPattern: RegExp,
+  maxItems = 12,
+  maxItemLen = 220
+): string[] {
+  const out: string[] = [];
+  for (const key of ['sections', 'blocks', 'entries', 'items', 'rows', 'content']) {
+    const arr = obj[key];
+    if (!Array.isArray(arr)) continue;
+    for (const el of arr) {
+      if (!el || typeof el !== 'object' || Array.isArray(el)) continue;
+      const rec = el as Record<string, unknown>;
+      const title = asStr(
+        rec.title ?? rec.heading ?? rec.label ?? rec.name ?? rec.section ?? rec.header,
+        100
+      );
+      if (!title || !headingPattern.test(title)) continue;
+      const body = firstNonEmptyValue(
+        rec.items,
+        rec.rows,
+        rec.lines,
+        rec.values,
+        rec.list,
+        rec.content,
+        rec.text,
+        rec.body,
+        rec.value,
+        rec.details
+      );
+      const parsed = extractFlexibleLineItems(body, maxItems - out.length, maxItemLen);
+      for (const p of parsed) {
+        out.push(p);
+        if (out.length >= maxItems) return out;
+      }
+    }
+  }
+  return out;
 }
 
 const KNOWN_SKIPPED_FALLBACK_KEYS = new Set([
@@ -1201,6 +1321,46 @@ function extractNextDayPlanItems(
     }
   }
 
+  // Scan section arrays (e.g., [{ title: "Work plan for tomorrow", items: [...] }])
+  if (items.length < maxItems) {
+    const sectionItems = extractSectionArrayItems(
+      obj,
+      /work\s*plan\s*for\s*tomorrow|tomorrow|next\s*day|bholi/i,
+      maxItems - items.length,
+      maxItemLen
+    );
+    if (sectionItems.length > 0) {
+      pushValues(sectionItems, 'sections:tomorrow');
+    }
+  }
+
+  // Scan numbered text blocks inside formatted report text / message / body fields
+  if (items.length < maxItems) {
+    const textCandidates = [
+      { key: 'text', val: obj.text },
+      { key: 'rawText', val: obj.rawText },
+      { key: 'message', val: obj.message },
+      { key: 'body', val: obj.body },
+      { key: 'content', val: obj.content },
+      { key: 'formattedText', val: obj.formattedText },
+      { key: 'reportText', val: obj.reportText },
+      { key: 'siteUpdate', val: obj.siteUpdate },
+    ];
+    for (const cand of textCandidates) {
+      if (typeof cand.val !== 'string' || !cand.val.trim()) continue;
+      const secLines = extractNumberedReportSectionLines(
+        cand.val,
+        /work\s*plan\s*for\s*tomorrow|tomorrow|next\s*day|bholi/i,
+        maxItems - items.length,
+        maxItemLen
+      );
+      if (secLines.length > 0) {
+        pushValues(secLines, `sectionText:${cand.key}`);
+        if (items.length >= maxItems) break;
+      }
+    }
+  }
+
   // Prose extraction fallback: catch "tomorrow" / "next day" / "bholi" clauses hidden inside
   // remarks, notes, decisions, work items, problems, or unmapped raw fallback fields
   if (proseSources && items.length < maxItems) {
@@ -1344,6 +1504,7 @@ export function buildCompactErpDigest(
   const rawReports = detected.items;
   let todayReportsCount = 0;
   let reportsWithDate = 0;
+  let bsDatesSkipped = 0;
   let unmatchedReportCount = 0;
   let latestReportDateSeen: string | null = null;
   const unmatchedLabelsSet = new Set<string>();
@@ -1368,9 +1529,9 @@ export function buildCompactErpDigest(
   for (const r of rawReports) {
     const obj = asRecord(r);
     if (Object.keys(obj).length === 0) continue;
-    if (sampleReportKeysSet.size < 25) {
+    if (sampleReportKeysSet.size < 35) {
       for (const k of Object.keys(obj)) {
-        if (sampleReportKeysSet.size >= 25) break;
+        if (sampleReportKeysSet.size >= 35) break;
         sampleReportKeysSet.add(k);
       }
     }
@@ -1380,22 +1541,37 @@ export function buildCompactErpDigest(
     const statusBucket = normalizeStatusBucket(status);
     statusCounts[statusBucket] = (statusCounts[statusBucket] ?? 0) + 1;
 
+    if (
+      isLikelyBikramSambatDate(obj.date) ||
+      isLikelyBikramSambatDate(obj.reportDate) ||
+      isLikelyBikramSambatDate(obj.bsDate)
+    ) {
+      bsDatesSkipped++;
+    }
+
+    const maxAdYear = Math.max(2049, Number(snapshotDate.slice(0, 4)) + 2);
     const dateStr =
-      extractDateISO(obj.date) ||
-      extractDateISO(obj.reportDate) ||
-      extractDateISO(obj.report_date) ||
-      extractDateISO(obj.dsrDate) ||
-      extractDateISO(obj.dsr_date) ||
-      extractDateISO(obj.entryDate) ||
-      extractDateISO(obj.entry_date) ||
-      extractDateISO(obj.submittedAt) ||
-      extractDateISO(obj.submitted_at) ||
-      extractDateISO(obj.approvedAtPrecise) ||
-      extractDateISO(obj.approved_at) ||
-      extractDateISO(obj.createdAt) ||
-      extractDateISO(obj.created_at) ||
-      extractDateISO(obj.updatedAt) ||
-      extractDateISO(obj.updated_at);
+      extractDateISO(obj.adDate, { maxAdYear }) ||
+      extractDateISO(obj.dateAd, { maxAdYear }) ||
+      extractDateISO(obj.date_ad, { maxAdYear }) ||
+      extractDateISO(obj.englishDate, { maxAdYear }) ||
+      extractDateISO(obj.english_date, { maxAdYear }) ||
+      extractDateISO(obj.gregorianDate, { maxAdYear }) ||
+      extractDateISO(obj.date, { maxAdYear }) ||
+      extractDateISO(obj.reportDate, { maxAdYear }) ||
+      extractDateISO(obj.report_date, { maxAdYear }) ||
+      extractDateISO(obj.dsrDate, { maxAdYear }) ||
+      extractDateISO(obj.dsr_date, { maxAdYear }) ||
+      extractDateISO(obj.entryDate, { maxAdYear }) ||
+      extractDateISO(obj.entry_date, { maxAdYear }) ||
+      extractDateISO(obj.submittedAt, { maxAdYear }) ||
+      extractDateISO(obj.submitted_at, { maxAdYear }) ||
+      extractDateISO(obj.approvedAtPrecise, { maxAdYear }) ||
+      extractDateISO(obj.approved_at, { maxAdYear }) ||
+      extractDateISO(obj.createdAt, { maxAdYear }) ||
+      extractDateISO(obj.created_at, { maxAdYear }) ||
+      extractDateISO(obj.updatedAt, { maxAdYear }) ||
+      extractDateISO(obj.updated_at, { maxAdYear });
 
     if (dateStr) {
       reportsWithDate++;
@@ -1756,6 +1932,7 @@ export function buildCompactErpDigest(
     ...(detectedNextDayKeysSet.size > 0
       ? { detectedNextDayPlanKeys: Array.from(detectedNextDayKeysSet) }
       : {}),
+    ...(bsDatesSkipped > 0 ? { bsDatesConvertedOrSkipped: bsDatesSkipped } : {}),
     ...(raw.fallbackReportEndpoint ? { fallbackEndpointUsed: raw.fallbackReportEndpoint } : {}),
     latestReportDateSeen,
   };
