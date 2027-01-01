@@ -3823,8 +3823,8 @@ async function handleErpAnalyzeSingleSite(params: {
         },
         onCooldownChange: (cooldowns, curIdx) =>
           persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
-        totalTimeoutMs: 36_000,
-        sameModelPerAttemptTimeoutMs: 20_000,
+        totalTimeoutMs: 45_000,
+        sameModelPerAttemptTimeoutMs: 24_000,
         fallbackReserveMs: 14_000,
         fallbackPerAttemptTimeoutMs: 14_000,
         coolDownOnlyKeyErrors: true,
@@ -4154,8 +4154,8 @@ async function handleErpFinalizeDispatch(params: {
           persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
         onCooldownChange: (cooldowns, curIdx) =>
           persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
-        totalTimeoutMs: 42_000,
-        sameModelPerAttemptTimeoutMs: 24_000,
+        totalTimeoutMs: 48_000,
+        sameModelPerAttemptTimeoutMs: 28_000,
         fallbackReserveMs: 18_000,
         fallbackPerAttemptTimeoutMs: 18_000,
         coolDownOnlyKeyErrors: true,

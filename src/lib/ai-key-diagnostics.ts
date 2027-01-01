@@ -10,6 +10,7 @@ import {
   createGeminiClient,
   extractErrorStatus,
   getGeminiKeyRuntimeSnapshot,
+  getModelTimeoutProfile,
   parseGeminiApiKeySlots,
   parseGeminiApiKeys,
   recordGeminiKeyEvent,
@@ -22,7 +23,6 @@ import {
   resolveCostEfficientModel,
 } from './whatsapp-batch.ts';
 
-const PROBE_TIMEOUT_MS = 8_000;
 const PROBE_RATE_LIMIT_MAX = 3;
 const PROBE_RATE_LIMIT_WINDOW_MS = 60_000;
 
@@ -61,11 +61,12 @@ async function probeSingleKey(
   coolingUntilMs: number | undefined
 ): Promise<KeyProbeResult> {
   const start = Date.now();
+  const probeTimeoutMs = getModelTimeoutProfile(model).probeTimeoutMs;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), probeTimeoutMs);
 
   try {
-    const ai = createGeminiClient(apiKey, PROBE_TIMEOUT_MS);
+    const ai = createGeminiClient(apiKey, probeTimeoutMs);
     const generationConfig = getGenerationConfigForModel(model);
     await ai.interactions.create(
       {
@@ -74,7 +75,7 @@ async function probeSingleKey(
         ...(generationConfig ? { generation_config: generationConfig } : {}),
         store: false,
       },
-      buildGeminiInteractionRequestOptions(controller.signal, PROBE_TIMEOUT_MS)
+      buildGeminiInteractionRequestOptions(controller.signal, probeTimeoutMs)
     );
     const latencyMs = Date.now() - start;
     recordGeminiKeyEvent({
@@ -100,7 +101,7 @@ async function probeSingleKey(
   } catch (err) {
     const latencyMs = Date.now() - start;
     const status = extractErrorStatus(err);
-    const reason = summarizeGeminiSlotError(err, PROBE_TIMEOUT_MS);
+    const reason = summarizeGeminiSlotError(err, probeTimeoutMs);
     recordGeminiKeyEvent({
       at: new Date().toISOString(),
       label: 'probe',

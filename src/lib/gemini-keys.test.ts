@@ -9,6 +9,7 @@ import {
   executeWithGeminiKeyFailover,
   executeWithModelFallback,
   getGeminiKeyRuntimeSnapshot,
+  getModelTimeoutProfile,
   getOrderedKeySlotIndices,
   getRotatedGeminiKeys,
   isRetryableGeminiError,
@@ -437,7 +438,67 @@ test('getGenerationConfigForModel uses minimal for helium/lite, low for hydrogen
   assert.equal(getGenerationConfigForModel('gemini-flash-latest'), undefined);
 });
 
-test('executeWithModelFallback tries 2 primary slots with 20s cap, skips cooldown on 503/timeout, cools slot on 429, and falls back to gemini-3.5-flash-lite with reserved budget', async () => {
+test('getModelTimeoutProfile assigns longer budgets to reasoning and floating -latest models', () => {
+  const lite = getModelTimeoutProfile('gemini-3.5-flash-lite');
+  const liteLatest = getModelTimeoutProfile('gemini-flash-lite-latest');
+  const helium = getModelTimeoutProfile('gemini-helium');
+  const flashLatest = getModelTimeoutProfile('gemini-flash-latest');
+  const hydrogen = getModelTimeoutProfile('gemini-4-hydrogen');
+
+  assert.equal(lite.primaryPerAttemptTimeoutMs, 18_000);
+  assert.equal(lite.probeTimeoutMs, 8_000);
+  assert.ok(liteLatest.primaryPerAttemptTimeoutMs > lite.primaryPerAttemptTimeoutMs);
+  assert.ok(helium.primaryPerAttemptTimeoutMs > liteLatest.primaryPerAttemptTimeoutMs);
+  assert.ok(flashLatest.primaryPerAttemptTimeoutMs > helium.primaryPerAttemptTimeoutMs);
+  assert.equal(hydrogen.primaryPerAttemptTimeoutMs, 30_000);
+  assert.ok(hydrogen.probeTimeoutMs >= 18_000);
+  assert.ok(hydrogen.fallbackReserveMs >= 15_000);
+});
+
+test('executeWithModelFallback falls back immediately to gemini-3.5-flash-lite on first-slot 503 without retrying another key', async () => {
+  resetGeminiKeyStateForTests(0);
+  const calls: Array<{ model: string; slotIndex: number; attemptTimeoutMs: number; isFallback: boolean }> = [];
+  const pool = ['k0', 'k1', 'k2'];
+
+  const res = await executeWithModelFallback({
+    primaryModel: 'gemini-4-hydrogen',
+    keys: pool,
+    dbActiveIndex: 0,
+    totalTimeoutMs: 52_000,
+    label: 'chat',
+    createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
+    run: async (_ai, _signal, meta) => {
+      calls.push({
+        model: meta.model,
+        slotIndex: meta.slotIndex,
+        attemptTimeoutMs: meta.attemptTimeoutMs,
+        isFallback: meta.isFallback,
+      });
+      if (!meta.isFallback) {
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      }
+      return `recovered-by-${meta.model}-slot-${meta.slotIndex}`;
+    },
+  });
+
+  assert.equal(res.result, 'recovered-by-gemini-3.5-flash-lite-slot-0');
+  assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(res.primaryModel, 'gemini-4-hydrogen');
+  assert.equal(res.fallbackUsed, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].model, 'gemini-4-hydrogen');
+  assert.equal(calls[0].slotIndex, 0);
+  assert.equal(calls[0].attemptTimeoutMs, 30_000);
+  assert.equal(calls[1].model, 'gemini-3.5-flash-lite');
+  assert.equal(calls[1].slotIndex, 0);
+  assert.equal(calls[1].isFallback, true);
+
+  const runtime = getGeminiKeyRuntimeSnapshot(pool.length);
+  assert.equal(runtime.activeCooldowns['0'], undefined);
+  resetGeminiKeyStateForTests(0);
+});
+
+test('executeWithModelFallback retries slot on 429, cools only 429 slot, skips cooldown and stops primary on 503, and falls back to gemini-3.5-flash-lite', async () => {
   resetGeminiKeyStateForTests(0);
   const calls: Array<{ model: string; slotIndex: number; attemptTimeoutMs: number; isFallback: boolean }> = [];
   const pool = ['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6'];
@@ -458,17 +519,16 @@ test('executeWithModelFallback tries 2 primary slots with 20s cap, skips cooldow
       });
       if (!meta.isFallback) {
         if (meta.slotIndex === 0) {
-          throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
         }
-        throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
       }
-      // On fallback, slot 0 MUST still be tried immediately (503 did NOT cool it down),
-      // while slot 1 MUST be skipped because 429 DID cool it down.
+      // On fallback, slot 0 (429) MUST be skipped while slot 1 (503) MUST remain healthy and be tried immediately.
       return `answered-by-${meta.model}-slot-${meta.slotIndex}`;
     },
   });
 
-  assert.equal(res.result, 'answered-by-gemini-3.5-flash-lite-slot-0');
+  assert.equal(res.result, 'answered-by-gemini-3.5-flash-lite-slot-1');
   assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
   assert.equal(res.primaryModel, 'gemini-4-hydrogen');
   assert.equal(res.fallbackUsed, true);
@@ -476,18 +536,18 @@ test('executeWithModelFallback tries 2 primary slots with 20s cap, skips cooldow
   assert.equal(calls.length, 3);
   assert.equal(calls[0].model, 'gemini-4-hydrogen');
   assert.equal(calls[0].slotIndex, 0);
-  assert.equal(calls[0].attemptTimeoutMs, 20_000);
+  assert.equal(calls[0].attemptTimeoutMs, 30_000);
   assert.equal(calls[1].model, 'gemini-4-hydrogen');
   assert.equal(calls[1].slotIndex, 1);
-  assert.equal(calls[1].attemptTimeoutMs, 20_000);
+  assert.equal(calls[1].attemptTimeoutMs, 30_000);
   assert.equal(calls[2].model, 'gemini-3.5-flash-lite');
-  assert.equal(calls[2].slotIndex, 0);
+  assert.equal(calls[2].slotIndex, 1);
   assert.equal(calls[2].isFallback, true);
 
-  // Only slot 1 (429) should be cooling; slot 0 (503) must remain healthy
+  // Only slot 0 (429) should be cooling; slot 1 (503) must remain healthy
   const runtime = getGeminiKeyRuntimeSnapshot(pool.length);
-  assert.equal(runtime.activeCooldowns['0'], undefined);
-  assert.ok(typeof runtime.activeCooldowns['1'] === 'string' || typeof runtime.activeCooldowns['1'] === 'number');
+  assert.ok(typeof runtime.activeCooldowns['0'] === 'string' || typeof runtime.activeCooldowns['0'] === 'number');
+  assert.equal(runtime.activeCooldowns['1'], undefined);
   assert.ok(runtime.recentEvents.some((e) => /Fallback gemini-4-hydrogen -> gemini-3\.5-flash-lite/.test(e.reason)));
   assert.ok(runtime.recentEvents.some((e) => e.model === 'gemini-4-hydrogen'));
   assert.ok(runtime.recentEvents.some((e) => e.model === 'gemini-3.5-flash-lite'));

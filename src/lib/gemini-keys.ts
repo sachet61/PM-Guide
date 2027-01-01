@@ -26,10 +26,70 @@ export const DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS = 12_000;
 export const DEFAULT_RAG_PER_ATTEMPT_TIMEOUT_MS = 2_500;
 export const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_PRIMARY_MODEL_MAX_SLOTS = 2;
-export const DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS = 20_000;
-export const DEFAULT_FALLBACK_RESERVE_MS = 9_000;
-export const DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS = 8_000;
+export const DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS = 25_000;
+export const DEFAULT_FALLBACK_RESERVE_MS = 14_000;
+export const DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS = 14_000;
 export const MIN_RETRY_BUDGET_MS = 2_000;
+
+export interface ModelTimeoutProfile {
+  primaryPerAttemptTimeoutMs: number;
+  fallbackReserveMs: number;
+  fallbackPerAttemptTimeoutMs: number;
+  probeTimeoutMs: number;
+}
+
+/**
+ * Per-model timeout budgets tuned for Vercel Hobby's 60s limit.
+ * Heavier reasoning models and floating `-latest` aliases (which omit
+ * `thinking_level`) get longer primary attempt windows while reserving enough
+ * time for an immediate `gemini-3.5-flash-lite` fallback.
+ */
+export function getModelTimeoutProfile(model: string): ModelTimeoutProfile {
+  switch (model.trim()) {
+    case 'gemini-3.5-flash-lite':
+      return {
+        primaryPerAttemptTimeoutMs: 18_000,
+        fallbackReserveMs: 12_000,
+        fallbackPerAttemptTimeoutMs: 12_000,
+        probeTimeoutMs: 8_000,
+      };
+    case 'gemini-flash-lite-latest':
+      return {
+        primaryPerAttemptTimeoutMs: 22_000,
+        fallbackReserveMs: 14_000,
+        fallbackPerAttemptTimeoutMs: 14_000,
+        probeTimeoutMs: 14_000,
+      };
+    case 'gemini-helium':
+      return {
+        primaryPerAttemptTimeoutMs: 25_000,
+        fallbackReserveMs: 14_000,
+        fallbackPerAttemptTimeoutMs: 14_000,
+        probeTimeoutMs: 14_000,
+      };
+    case 'gemini-flash-latest':
+      return {
+        primaryPerAttemptTimeoutMs: 26_000,
+        fallbackReserveMs: 14_000,
+        fallbackPerAttemptTimeoutMs: 14_000,
+        probeTimeoutMs: 16_000,
+      };
+    case 'gemini-4-hydrogen':
+      return {
+        primaryPerAttemptTimeoutMs: 30_000,
+        fallbackReserveMs: 15_000,
+        fallbackPerAttemptTimeoutMs: 15_000,
+        probeTimeoutMs: 18_000,
+      };
+    default:
+      return {
+        primaryPerAttemptTimeoutMs: DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS,
+        fallbackReserveMs: DEFAULT_FALLBACK_RESERVE_MS,
+        fallbackPerAttemptTimeoutMs: DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS,
+        probeTimeoutMs: 14_000,
+      };
+  }
+}
 const MAX_KEY_SLOTS_TRACKED = 128;
 
 const MAX_RECENT_KEY_EVENTS = 30;
@@ -542,6 +602,19 @@ export function isRateLimitOrAuthKeyError(err: unknown): boolean {
   );
 }
 
+/**
+ * Returns true for model-level capacity overload errors (HTTP 503 / UNAVAILABLE / OVERLOADED),
+ * where retrying a different API key on the same model rarely helps and immediate
+ * fallback to `gemini-3.5-flash-lite` is faster and more reliable.
+ */
+export function isModelOverloadError(err: unknown): boolean {
+  if (isAbortOrTimeoutError(err)) return false;
+  const status = extractErrorStatus(err);
+  if (status === 503) return true;
+  const msg = getCombinedErrorText(err);
+  return /\b503\b|UNAVAILABLE|OVERLOADED/i.test(msg);
+}
+
 export function redactPotentialApiKeys(text: string): string {
   return text.replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]');
 }
@@ -690,6 +763,11 @@ export async function executeWithGeminiKeyFailover<T>(params: {
    * next slot without penalizing healthy API keys.
    */
   coolDownOnlyKeyErrors?: boolean;
+  /**
+   * When true, stop rotating key slots immediately on a model-level 503 / UNAVAILABLE
+   * error so `executeWithModelFallback` can fall back straight to `gemini-3.5-flash-lite`.
+   */
+  abortOnModelOverload?: boolean;
   model?: string;
   label?: string;
   createClient?: (apiKey: string, attemptTimeoutMs: number) => GoogleGenAI;
@@ -722,6 +800,7 @@ export async function executeWithGeminiKeyFailover<T>(params: {
     perAttemptTimeoutMs = Math.min(DEFAULT_BATCH_PER_ATTEMPT_TIMEOUT_MS, totalTimeoutMs),
     trackCooldowns = true,
     coolDownOnlyKeyErrors = false,
+    abortOnModelOverload = false,
     model,
     label = 'ai',
     createClient = createGeminiClient,
@@ -872,6 +951,12 @@ export async function executeWithGeminiKeyFailover<T>(params: {
       });
 
       if (retryable) {
+        if (abortOnModelOverload && isModelOverloadError(err)) {
+          console.warn(
+            `[gemini-keys][${label}]${modelTag} Slot ${slotIndex} hit model overload (${reason}) — skipping extra key retries to fall back immediately`
+          );
+          break;
+        }
         const shouldCoolSlot = trackCooldowns && (!coolDownOnlyKeyErrors || isKeyError);
         if (shouldCoolSlot) {
           const cooldownMs = isKeyError
@@ -974,10 +1059,10 @@ export async function executeWithModelFallback<T>(params: {
     onCooldownChange,
     totalTimeoutMs,
     primaryMaxSlots = DEFAULT_PRIMARY_MODEL_MAX_SLOTS,
-    primaryPerAttemptTimeoutMs = DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS,
-    fallbackReserveMs = DEFAULT_FALLBACK_RESERVE_MS,
-    fallbackPerAttemptTimeoutMs = DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS,
-    sameModelPerAttemptTimeoutMs = DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
+    primaryPerAttemptTimeoutMs,
+    fallbackReserveMs,
+    fallbackPerAttemptTimeoutMs,
+    sameModelPerAttemptTimeoutMs,
     coolDownOnlyKeyErrors = false,
     label = 'ai',
     createClient,
@@ -986,6 +1071,14 @@ export async function executeWithModelFallback<T>(params: {
 
   const cleanPrimary = primaryModel.trim() || fallbackModel;
   const cleanFallback = fallbackModel.trim() || DEFAULT_FALLBACK_MODEL;
+  const profile = getModelTimeoutProfile(cleanPrimary);
+  const resolvedPrimaryPerAttemptMs =
+    primaryPerAttemptTimeoutMs ?? profile.primaryPerAttemptTimeoutMs;
+  const resolvedFallbackReserveMs = fallbackReserveMs ?? profile.fallbackReserveMs;
+  const resolvedFallbackPerAttemptMs =
+    fallbackPerAttemptTimeoutMs ?? profile.fallbackPerAttemptTimeoutMs;
+  const resolvedSameModelPerAttemptMs =
+    sameModelPerAttemptTimeoutMs ?? profile.primaryPerAttemptTimeoutMs;
 
   // Already on fallback model: run single full-pool failover with caller-appropriate timeout
   if (cleanPrimary === cleanFallback) {
@@ -996,7 +1089,7 @@ export async function executeWithModelFallback<T>(params: {
       onWorkingIndexChange,
       onCooldownChange,
       totalTimeoutMs,
-      perAttemptTimeoutMs: Math.min(sameModelPerAttemptTimeoutMs, totalTimeoutMs),
+      perAttemptTimeoutMs: Math.min(resolvedSameModelPerAttemptMs, totalTimeoutMs),
       maxAttempts: keys.length,
       coolDownOnlyKeyErrors,
       model: cleanPrimary,
@@ -1017,9 +1110,9 @@ export async function executeWithModelFallback<T>(params: {
   const safeTotalMs = Math.max(MIN_RETRY_BUDGET_MS, totalTimeoutMs);
   const deadline = startMs + safeTotalMs;
   const effectiveReserveMs =
-    safeTotalMs >= fallbackReserveMs + MIN_RETRY_BUDGET_MS
-      ? fallbackReserveMs
-      : Math.min(fallbackReserveMs, Math.floor(safeTotalMs * 0.35));
+    safeTotalMs >= resolvedFallbackReserveMs + MIN_RETRY_BUDGET_MS
+      ? resolvedFallbackReserveMs
+      : Math.min(resolvedFallbackReserveMs, Math.floor(safeTotalMs * 0.35));
   const primaryBudgetMs = Math.max(MIN_RETRY_BUDGET_MS, safeTotalMs - effectiveReserveMs);
   const primaryAttempts = Math.max(1, Math.min(keys.length, primaryMaxSlots));
 
@@ -1031,9 +1124,11 @@ export async function executeWithModelFallback<T>(params: {
       onWorkingIndexChange,
       // Do not overwrite DB cooldowns during Phase 1 unless a key truly hit 429/401/403
       totalTimeoutMs: primaryBudgetMs,
-      perAttemptTimeoutMs: Math.min(primaryPerAttemptTimeoutMs, primaryBudgetMs),
+      perAttemptTimeoutMs: Math.min(resolvedPrimaryPerAttemptMs, primaryBudgetMs),
       maxAttempts: primaryAttempts,
       coolDownOnlyKeyErrors: true,
+      // 503 / UNAVAILABLE is model-wide congestion: fall back straight to lite
+      abortOnModelOverload: true,
       model: cleanPrimary,
       label,
       createClient,
@@ -1088,7 +1183,7 @@ export async function executeWithModelFallback<T>(params: {
       onWorkingIndexChange,
       onCooldownChange,
       totalTimeoutMs: remainingMs,
-      perAttemptTimeoutMs: Math.min(fallbackPerAttemptTimeoutMs, remainingMs),
+      perAttemptTimeoutMs: Math.min(resolvedFallbackPerAttemptMs, remainingMs),
       maxAttempts: keys.length,
       coolDownOnlyKeyErrors: false,
       model: cleanFallback,
