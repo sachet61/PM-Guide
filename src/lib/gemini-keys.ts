@@ -937,6 +937,8 @@ export async function executeWithModelFallback<T>(params: {
   primaryPerAttemptTimeoutMs?: number;
   fallbackReserveMs?: number;
   fallbackPerAttemptTimeoutMs?: number;
+  sameModelPerAttemptTimeoutMs?: number;
+  coolDownOnlyKeyErrors?: boolean;
   label?: string;
   createClient?: (apiKey: string, attemptTimeoutMs: number) => GoogleGenAI;
   run: (
@@ -975,6 +977,8 @@ export async function executeWithModelFallback<T>(params: {
     primaryPerAttemptTimeoutMs = DEFAULT_PRIMARY_MODEL_PER_ATTEMPT_TIMEOUT_MS,
     fallbackReserveMs = DEFAULT_FALLBACK_RESERVE_MS,
     fallbackPerAttemptTimeoutMs = DEFAULT_FALLBACK_PER_ATTEMPT_TIMEOUT_MS,
+    sameModelPerAttemptTimeoutMs = DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS,
+    coolDownOnlyKeyErrors = false,
     label = 'ai',
     createClient,
     run,
@@ -983,7 +987,7 @@ export async function executeWithModelFallback<T>(params: {
   const cleanPrimary = primaryModel.trim() || fallbackModel;
   const cleanFallback = fallbackModel.trim() || DEFAULT_FALLBACK_MODEL;
 
-  // Already on fallback model: run single full-pool failover with standard timeout
+  // Already on fallback model: run single full-pool failover with caller-appropriate timeout
   if (cleanPrimary === cleanFallback) {
     const res = await executeWithGeminiKeyFailover({
       keys,
@@ -992,8 +996,9 @@ export async function executeWithModelFallback<T>(params: {
       onWorkingIndexChange,
       onCooldownChange,
       totalTimeoutMs,
-      perAttemptTimeoutMs: Math.min(DEFAULT_CHAT_PER_ATTEMPT_TIMEOUT_MS, totalTimeoutMs),
+      perAttemptTimeoutMs: Math.min(sameModelPerAttemptTimeoutMs, totalTimeoutMs),
       maxAttempts: keys.length,
+      coolDownOnlyKeyErrors,
       model: cleanPrimary,
       label,
       createClient,

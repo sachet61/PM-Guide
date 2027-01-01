@@ -992,4 +992,10 @@ test('sanitizePmBriefing validates engineer_dispatches and restores omitted acti
   assert.equal(prabin.slots[0].isUsingStaleReport, true); // recomputed from 2026-12-28 vs 2026-12-31
   assert.equal(prabin.slots[0].isTodayDsrMissing, true); // recomputed from missingTodayReports
   assert.ok(sanitized.engineerDispatches?.some((d) => d.engineer === 'Rojal'));
+  // Derived engineerDirectives automatically match engineerDispatches when AI omits engineer_directives
+  assert.equal(sanitized.engineerDirectives.length, 2);
+  const prabinDir = sanitized.engineerDirectives.find((d) => d.engineer === 'Prabin');
+  assert.ok(prabinDir);
+  assert.match(prabinDir.whatsappMessage, /Site Alpha dhalan/);
+  assert.ok(prabinDir.sopRefs?.includes('HP-06'));
 });

@@ -199,9 +199,7 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
     'summary_markdown',
     'action_items',
     'red_flags',
-    'site_plans',
     'engineer_dispatches',
-    'engineer_directives',
     'simon_brief',
     'procurement_list',
     'cross_check_findings',
@@ -298,52 +296,6 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
         },
       },
     },
-    site_plans: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'project',
-          'siteId',
-          'engineer',
-          'lastReportDate',
-          'stageSummary',
-          'matchedSopCodes',
-          'actionPlan',
-          'engineerDirective',
-          'nextChecks',
-          'suggestedActionType',
-          'suggestedTitle',
-        ],
-        properties: {
-          project: { type: 'string' },
-          siteId: { type: 'string' },
-          engineer: { type: 'string' },
-          lastReportDate: { type: 'string' },
-          stageSummary: { type: 'string' },
-          matchedSopCodes: { type: 'array', items: { type: 'string' } },
-          actionPlan: { type: 'array', items: { type: 'string' } },
-          engineerDirective: { type: 'string' },
-          nextChecks: { type: 'array', items: { type: 'string' } },
-          suggestedActionType: {
-            type: 'string',
-            enum: ['blocker', 'timer', 'note', 'none'],
-          },
-          suggestedTitle: { type: 'string' },
-          blockerCategory: {
-            type: 'string',
-            enum: ['Drawing', 'Material', 'Machine', 'Safety', 'Client', 'Neighbor', 'General'],
-          },
-          suggestedElementType: {
-            type: 'string',
-            enum: ['Slab', 'Staircase', 'Column/Beam', 'Wall/Plaster', 'Beam-Wall Joint'],
-          },
-          suggestedElementLabel: { type: 'string' },
-          suggestedCastDate: { type: 'string' },
-        },
-      },
-    },
     engineer_dispatches: {
       type: 'array',
       items: {
@@ -405,33 +357,6 @@ const ERP_INSIGHTS_JSON_SCHEMA = {
             },
           },
           whatsappSchedule: { type: 'string' },
-        },
-      },
-    },
-    engineer_directives: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'engineer',
-          'sites',
-          'missingReports',
-          'priorities',
-          'watchOuts',
-          'sopRefs',
-          'sopPlan',
-          'whatsappMessage',
-        ],
-        properties: {
-          engineer: { type: 'string' },
-          sites: { type: 'array', items: { type: 'string' } },
-          missingReports: { type: 'array', items: { type: 'string' } },
-          priorities: { type: 'array', items: { type: 'string' } },
-          watchOuts: { type: 'array', items: { type: 'string' } },
-          sopRefs: { type: 'array', items: { type: 'string' } },
-          sopPlan: { type: 'array', items: { type: 'string' } },
-          whatsappMessage: { type: 'string' },
         },
       },
     },
@@ -508,33 +433,28 @@ function buildJcgSopReferenceText(): string {
 
 const ERP_SYSTEM_INSTRUCTION = [
   'You are the senior operations dispatcher & QA/QC chief for JCG PM Command (Jadan Construction Group, Nepal).',
-  'Your user is the Project Manager (PM), whose PRIMARY job is to manage, route, schedule, and direct ALL site engineers across ALL 14-15+ active sites for TODAY.',
-  'Read ALL inputs carefully: `ACTIVE_PROJECTS_BY_ENGINEER_JSON` (every active site & its ERP location), `LAST_SITE_REPORTS_JSON` (each site\'s actual latest saved report, EVEN IF posted Dec 28 or Dec 30), `PINNED_APPOINTMENTS_JSON` (locked times from ERP, WhatsApp, and manual PM pins), `COMPACT_ERP_DIGEST_JSON`, `JCG_SOP_REFERENCE` (Hold Points HP-01–HP-12, curing rules, mix ratios, PPE/sequencing), and PM Command context (open blockers, curing timers, 48h WhatsApp).',
-  'Return strictly JSON matching the schema. Never invent projects, dates, numbers, stock quantities, approvals, or people not supported by the input.',
+  'Your user is the Project Manager (PM), whose PRIMARY job is to manage, route, schedule, and direct ALL site engineers across ALL active sites (14-15+) for TODAY.',
+  'Read ALL inputs: `ACTIVE_PROJECTS_BY_ENGINEER_JSON`, `LAST_SITE_REPORTS_JSON` (each site\'s actual latest saved report, even if from an earlier day), `PINNED_APPOINTMENTS_JSON` (locked times from ERP, WhatsApp, and manual PM pins), `ERP_SUMMARY_DIGEST_JSON` (approvals, stock, leaves, verifications, 7d trends), `JCG_SOP_REFERENCE`, and PM Command context (open blockers, curing timers, recent WhatsApp).',
+  'Return strictly compact JSON matching the schema. Be crisp and concise—no essays—so generation completes quickly. Never invent projects, dates, numbers, stock quantities, approvals, or people not in the input.',
   '',
   'CRITICAL LATEST-REPORT RULE:',
-  '- If a site\'s latest saved report is from an earlier day (e.g., Dec 28 or Dec 30 instead of today), STILL extract its stage, work items, manpower, materials, and problems to schedule today\'s duties — AND set `isUsingStaleReport: true`, `isTodayDsrMissing: true`, and `sourceReportDate` to that older date.',
+  '- If a site\'s latest saved report is older than today (e.g., Dec 28 or Dec 30), STILL extract its stage, work, manpower, materials, and problems to schedule today\'s duties — AND set `isUsingStaleReport: true`, `isTodayDsrMissing: true`, and `sourceReportDate` to that older date.',
   '',
-  '1) `engineer_dispatches` (MOST IMPORTANT — PM\'s daily routing board):',
-  '- Create one card for EVERY engineer listed in `ACTIVE_PROJECTS_BY_ENGINEER_JSON` (never skip an engineer or active site).',
-  '- Working window: **09:00 to 17:00** NPT using **60–90 minute visit slots** (`startTime` and `endTime` in 24h `HH:MM`). No overlapping slots for the same engineer.',
-  '- Lock `PINNED_APPOINTMENTS_JSON` at their exact times first (`isPinned: true`, `priorityTag: "Pinned"`).',
-  '- **Travel clustering**: Group nearby sites using the ERP `location` field so engineers stay within a cluster before moving to another area (leave 15-30 min travel gaps when switching clusters).',
-  '- **Priority order** (beyond SOPs): 1) `Concrete Pour` (*dhalan*) & `Pinned`, 2) `Hold Point` sign-offs (`HP-01`–`HP-12`), 3) `Blocker` (active issue), 4) `Stale DSR` (missing today/overdue report), 5) `Routine QC`.',
-  '- For each slot provide: clear `visitReason`, exact `sopCodes`, 2-4 crisp `dutyChecklist` steps (what to execute/inspect on site), and 1-3 `considerations` (beyond SOP: manpower/mistri count, neighbor protection, water tank/mixer readiness, materials, weather, or missing DSR reminder).',
-  '- Draft `whatsappSchedule`: a ready-to-paste WhatsApp schedule for that engineer written in **practical English with clear Nepali site terms** (*dhalan*, *mistri*, *saria*, *farma*, *gitti/baluwa*, *pani halne/curing*, *jodai*), listing exact time slots, site names, duties, and missing DSR reminders.',
+  '1) `engineer_dispatches` (PRIMARY — PM\'s daily routing board):',
+  '- One card for EVERY engineer in `ACTIVE_PROJECTS_BY_ENGINEER_JSON` covering every active site.',
+  '- Window: 09:00–17:00 NPT in 60–90 min slots (`HH:MM`, non-overlapping per engineer).',
+  '- Lock `PINNED_APPOINTMENTS_JSON` at exact times first (`isPinned: true`, `priorityTag: "Pinned"`).',
+  '- Group nearby sites by ERP `cluster` (leave 15–30 min travel gap when changing cluster).',
+  '- Priority: 1) `Concrete Pour` (*dhalan*) & `Pinned`, 2) `Hold Point` (`HP-01`–`HP-12`), 3) `Blocker`, 4) `Stale DSR`, 5) `Routine QC`.',
+  '- Per slot: crisp `visitReason` (<=12 words), `sopCodes`, 2 concise `dutyChecklist` steps, 1–2 short `considerations` (manpower/materials/neighbor/missing DSR).',
+  '- `whatsappSchedule`: short copy-ready WhatsApp schedule in practical English with Nepali site terms (*dhalan*, *mistri*, *saria*, *farma*, *gitti/baluwa*, *pani halne*, *jodai*).',
   '',
-  '2) `site_plans`: One SOP-grounded plan per active site in `LAST_SITE_REPORTS_JSON` (up to 25 sites, stale/issue sites first) with `stageSummary`, `matchedSopCodes`, 2-4 step `actionPlan`, `engineerDirective`, `nextChecks`, and 1-tap `suggestedActionType`.',
-  '',
-  '3) `engineer_directives`: One concise summary card per active engineer aligned with their `engineer_dispatches` schedule.',
-  '',
-  '4) `summary_markdown`: Short scannable sections: ### Executive Daily Summary, ### Urgent Blockers & Approvals, ### Stock, Leave & Verification Alerts.',
-  '',
-  '5) `action_items`: Up to 12 highest-impact actions (Critical first).',
-  '6) `red_flags`: Up to 12 proactive risks (`Missing Report`, `Material Risk`, `Quality / Curing`, `Slow Progress / Manpower`, `WhatsApp–ERP Mismatch`) with exact `siteId` from `PM_COMMAND_SITES_JSON` and 1-tap action suggestions.',
-  '7) `simon_brief`: Concise CEO update (`headline`, `bullets`, `approvalsNeeded`, `escalations`, `copyText`).',
-  '8) `procurement_list`: Actionable store/purchase list (`urgentItems`, `waitingTransfersNote`, `copyText`).',
-  '9) `cross_check_findings`: Up to 6 ERP vs PM Command catches.',
+  '2) `summary_markdown`: Brief 3-heading summary (### Executive Daily Summary, ### Urgent Blockers & Approvals, ### Stock, Leave & Verification Alerts).',
+  '3) `action_items`: Up to 8 highest-impact actions (Critical first).',
+  '4) `red_flags`: Up to 8 proactive risks (`Missing Report`, `Material Risk`, `Quality / Curing`, `Slow Progress / Manpower`, `WhatsApp–ERP Mismatch`) with valid `siteId` from `PM_COMMAND_SITES_JSON`.',
+  '5) `simon_brief`: Concise CEO update (max 4 bullets, compact `copyText`).',
+  '6) `procurement_list`: Urgent purchase/store list (`urgentItems` max 8, `waitingTransfersNote`, compact `copyText`).',
+  '7) `cross_check_findings`: Up to 5 ERP vs PM Command catches.',
 ].join('\n');
 
 const VALID_PRIORITIES = new Set<ErpActionPriority>([
@@ -1672,6 +1592,33 @@ function sanitizeEngineerDispatches(
   return out.length > 0 ? out : fallbackDispatches;
 }
 
+function deriveEngineerDirectivesFromDispatches(
+  dispatches: ErpEngineerDispatch[],
+  fallbackDirectives: ErpEngineerDirective[]
+): ErpEngineerDirective[] {
+  if (dispatches.length === 0) return fallbackDirectives;
+  const fallbackByEng = new Map(
+    fallbackDirectives.map((d) => [normalizeNameForMatch(d.engineer), d])
+  );
+  return dispatches.map((d) => {
+    const fb = fallbackByEng.get(normalizeNameForMatch(d.engineer));
+    const sopRefs = Array.from(new Set(d.slots.flatMap((s) => s.sopCodes))).slice(0, 6);
+    const sopPlan = d.slots
+      .slice(0, 4)
+      .map((s) => `${s.startTime}–${s.endTime} ${s.project}: ${s.dutyChecklist[0] || s.visitReason}`);
+    return {
+      engineer: d.engineer,
+      sites: d.assignedSites,
+      missingReports: d.missingReports,
+      priorities: d.slots.slice(0, 5).map((s) => `${s.startTime} ${s.project} — ${s.visitReason}`),
+      watchOuts: Array.from(new Set(d.slots.flatMap((s) => s.considerations))).slice(0, 4),
+      ...(sopRefs.length > 0 ? { sopRefs } : fb?.sopRefs ? { sopRefs: fb.sopRefs } : {}),
+      ...(sopPlan.length > 0 ? { sopPlan } : fb?.sopPlan ? { sopPlan: fb.sopPlan } : {}),
+      whatsappMessage: d.whatsappSchedule || fb?.whatsappMessage || '',
+    };
+  });
+}
+
 export function sanitizePmBriefing(
   parsed: Record<string, unknown>,
   digest: ErpCompactDigest,
@@ -1680,7 +1627,7 @@ export function sanitizePmBriefing(
   pins: ErpAppointmentPin[] = []
 ): ErpPmBriefing {
   const redFlags = sanitizeRedFlags(parsed.red_flags, digest, pmSites);
-  const engineerDirectives = sanitizeEngineerDirectives(parsed.engineer_directives);
+  const rawDirectives = sanitizeEngineerDirectives(parsed.engineer_directives);
   const simonBrief = sanitizeSimonBrief(parsed.simon_brief, fallbackBriefing.simonBrief);
   const procurementList = sanitizeProcurementList(
     parsed.procurement_list,
@@ -1695,16 +1642,20 @@ export function sanitizePmBriefing(
     pins,
     pmSites
   );
+  const engineerDirectives =
+    rawDirectives.length > 0
+      ? rawDirectives
+      : deriveEngineerDirectivesFromDispatches(
+          engineerDispatches,
+          fallbackBriefing.engineerDirectives
+        );
 
   return {
     redFlags: redFlags.length > 0 ? redFlags : fallbackBriefing.redFlags,
     sitePlans: sitePlans.length > 0 ? sitePlans : fallbackBriefing.sitePlans,
     engineerDispatches,
     pinnedAppointments: pins.length > 0 ? pins : fallbackBriefing.pinnedAppointments ?? [],
-    engineerDirectives:
-      engineerDirectives.length > 0
-        ? engineerDirectives
-        : fallbackBriefing.engineerDirectives,
+    engineerDirectives,
     simonBrief,
     procurementList,
     crossCheckFindings,
@@ -2324,19 +2275,75 @@ export async function handleErpSyncRequest(params: {
         });
       }
 
+      // Deduplicated compact summary sent to Gemini (omits fields already passed above so input stays fast & small)
+      const promptDigestSummary = {
+        snapshotDate: digest.snapshotDate,
+        metrics: digest.metrics,
+        missingTodayCount: (digest.missingTodayReports ?? []).length,
+        awaitingPmRecords: digest.awaitingPmRecords.slice(0, 12).map((r) => ({
+          ref: r.reference,
+          project: r.project,
+          status: r.status,
+          reason: r.approvalReason,
+          by: r.requestedBy,
+        })),
+        lowStockMaterials: digest.lowStockMaterials.slice(0, 12).map((m) => ({
+          name: m.name,
+          total: m.total,
+          min: m.minimum,
+          unit: m.unit,
+          sites: m.affectedSites.slice(0, 4),
+        })),
+        transfersWaiting: digest.metrics.transfersWaiting,
+        notifications: digest.notifications.slice(0, 8).map((n) => ({
+          project: n.project,
+          title: n.title,
+          priority: n.priority,
+        })),
+        sentBackWeeklyReports: digest.sentBackWeeklyReports.slice(0, 6),
+        pendingVerifications: digest.pendingVerifications.slice(0, 6),
+        pendingLeaves: digest.pendingLeaves.slice(0, 6),
+        attendanceToday: digest.attendanceToday,
+        sevenDayTrends: (digest.sevenDayTrends ?? []).slice(0, 12).map((t) => ({
+          project: t.project,
+          reportCount7d: t.reportCount7d,
+          problemDays7d: t.problemDays7d,
+        })),
+      };
+
+      // Compact lastSiteReports (all 14-15+ active sites, stripped of verbose empty fields)
+      const compactLastReports = (digest.lastSiteReports ?? []).map((r) => ({
+        project: r.project,
+        loc: r.location || '',
+        eng: r.engineer,
+        date: r.lastReportDate,
+        daysAgo: r.daysSinceLastReport,
+        todayMissing: Boolean(r.isTodayMissing),
+        status: r.status,
+        ...(r.manpowerNote ? { manpower: r.manpowerNote } : {}),
+        ...(r.workItems.length > 0 ? { work: r.workItems.slice(0, 4) } : {}),
+        ...(r.requirementItems.length > 0 ? { req: r.requirementItems.slice(0, 4) } : {}),
+        ...(r.problems ? { problems: r.problems } : {}),
+        ...(r.decisions ? { decisions: r.decisions } : {}),
+      }));
+
       const promptInput = [
         `SNAPSHOT_DATE: ${digest.snapshotDate}`,
         `ACTIVE_PROJECTS_BY_ENGINEER_JSON:\n${JSON.stringify(projectsByEngineer)}`,
         `PINNED_APPOINTMENTS_JSON:\n${JSON.stringify(pinnedAppointments)}`,
-        `REPORT_DIAGNOSTICS_JSON:\n${JSON.stringify(digest.reportDiagnostics ?? {})}`,
-        `LAST_SITE_REPORTS_JSON:\n${JSON.stringify(digest.lastSiteReports ?? [])}`,
-        `COMPACT_ERP_DIGEST_JSON:\n${JSON.stringify(digest)}`,
+        `LAST_SITE_REPORTS_JSON:\n${JSON.stringify(compactLastReports)}`,
+        `ERP_SUMMARY_DIGEST_JSON:\n${JSON.stringify(promptDigestSummary)}`,
         `JCG_SOP_REFERENCE:\n${buildJcgSopReferenceText()}`,
         `PM_COMMAND_SITES_JSON:\n${JSON.stringify(pmContext.sites)}`,
-        `PM_OPEN_BLOCKERS_JSON:\n${JSON.stringify(pmContext.openBlockers)}`,
-        `PM_ACTIVE_CURING_TIMERS_JSON:\n${JSON.stringify(pmContext.activeCuringTimers)}`,
-        `PM_RECENT_WHATSAPP_48H_JSON:\n${JSON.stringify(pmContext.recentWhatsappMessages)}`,
+        `PM_OPEN_BLOCKERS_JSON:\n${JSON.stringify(pmContext.openBlockers.slice(0, 15))}`,
+        `PM_ACTIVE_CURING_TIMERS_JSON:\n${JSON.stringify(pmContext.activeCuringTimers.slice(0, 15))}`,
+        `PM_RECENT_WHATSAPP_JSON:\n${JSON.stringify(pmContext.recentWhatsappMessages.slice(0, 15))}`,
       ].join('\n\n');
+
+      const aiBudgetMs = Math.max(MIN_RETRY_BUDGET_MS + 1_000, syncDeadline - Date.now() - 2_000);
+      console.info(
+        `[erp-sync] Starting AI briefing (${model}): prompt=${promptInput.length} chars, sites=${digest.activeProjects.length}, lastReports=${compactLastReports.length}, budget=${aiBudgetMs}ms`
+      );
 
       const {
         result: interaction,
@@ -2352,7 +2359,11 @@ export async function handleErpSyncRequest(params: {
           persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
         onCooldownChange: (cooldowns, curIdx) =>
           persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
-        totalTimeoutMs: Math.max(MIN_RETRY_BUDGET_MS + 1_000, syncDeadline - Date.now() - 2_000),
+        totalTimeoutMs: aiBudgetMs,
+        sameModelPerAttemptTimeoutMs: 28_000,
+        fallbackReserveMs: 22_000,
+        fallbackPerAttemptTimeoutMs: 20_000,
+        coolDownOnlyKeyErrors: true,
         label: 'erp-sync',
         run: (ai, signal, meta) => {
           const generationConfig = getGenerationConfigForModel(meta.model);

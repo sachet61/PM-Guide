@@ -532,21 +532,32 @@ test('executeWithModelFallback guarantees reserve time for fallback after two sl
   assert.ok(calls.some((c) => c.isFallback && c.attemptTimeoutMs >= 2_000));
 
   // When primaryModel is already gemini-3.5-flash-lite, no fallback transition runs
-  const liteCalls: boolean[] = [];
+  const liteCalls: Array<{ isFallback: boolean; attemptTimeoutMs: number }> = [];
   const liteRes = await executeWithModelFallback({
     primaryModel: 'gemini-3.5-flash-lite',
     keys: ['k0', 'k1'],
-    totalTimeoutMs: 10_000,
+    totalTimeoutMs: 45_000,
+    sameModelPerAttemptTimeoutMs: 28_000,
+    coolDownOnlyKeyErrors: true,
     createClient: (apiKey) => ({ apiKey } as unknown as GoogleGenAI),
     run: async (_ai, _signal, meta) => {
-      liteCalls.push(meta.isFallback);
+      liteCalls.push({ isFallback: meta.isFallback, attemptTimeoutMs: meta.attemptTimeoutMs });
+      if (meta.attempt === 1) {
+        const abortErr = new Error('timed out');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       return 'lite-ok';
     },
   });
   assert.equal(liteRes.result, 'lite-ok');
   assert.equal(liteRes.fallbackUsed, false);
   assert.equal(liteRes.modelUsed, 'gemini-3.5-flash-lite');
-  assert.deepEqual(liteCalls, [false]);
+  assert.equal(liteCalls.length, 2);
+  assert.equal(liteCalls[0].isFallback, false);
+  assert.equal(liteCalls[0].attemptTimeoutMs, 28_000);
+  // Timeout on coolDownOnlyKeyErrors must NOT penalize healthy key slot
+  assert.equal(getOrderedKeySlotIndices(['k0', 'k1'], 0).cooledCount, 0);
 
   // 404 on primary model falls back; non-key 400 INVALID_ARGUMENT rethrows immediately
   const res404 = await executeWithModelFallback({
