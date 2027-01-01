@@ -10,10 +10,12 @@ import {
 } from './jadan-erp.ts';
 import {
   buildDeterministicEngineerDispatches,
+  buildDeterministicSiteAnalysis,
   buildFallbackErpInsights,
   extractAutoPinnedAppointments,
   normalizeLocationCluster,
   sanitizeManualPins,
+  sanitizeSiteAnalysis,
 } from './erp-server.ts';
 
 test('extractCookieHeaderFromResponse handles multiple Set-Cookie headers and Expires commas safely', () => {
@@ -999,3 +1001,172 @@ test('sanitizePmBriefing validates engineer_dispatches and restores omitted acti
   assert.match(prabinDir.whatsappMessage, /Site Alpha dhalan/);
   assert.ok(prabinDir.sopRefs?.includes('HP-06'));
 });
+
+test('lossless Thimi Residence DSR extraction, 3-report history, concrete column detection, and date-shift analysis', () => {
+  // Reading Dec 31 report on Jan 1 (2027-01-01 NPT)
+  const now = new Date('2027-01-01T02:00:00.000Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            {
+              id: 'p-thimi',
+              code: 'JCG-TH',
+              name: 'Thimi Residence',
+              location: 'Thimi, Madhyapur Thimi Municipality',
+              engineer: 'Rojal',
+              status: 'Active',
+            },
+          ],
+        },
+        reports: [
+          {
+            id: 'r-dec31-empty',
+            date: '2026-12-31',
+            projectId: 'p-thimi',
+            status: 'Draft',
+          },
+          {
+            id: 'r-dec31-full',
+            date: '2026-12-31',
+            projectId: 'p-thimi',
+            status: 'Submitted',
+            manpower: {
+              total: 8,
+              skilled: 4,
+              unskilled: 4,
+              details: '8 civil',
+            },
+            workCompleted: ['Shuttering alignment & rebar tying'],
+            workPlanToday: ['Concreting of 6 ground floor column', 'Tree cutting'],
+            workPlanTomorrow: ['Compound wall continue'],
+            materialStock: {
+              'OPC cement': '42 bags',
+              Sand: '3 tip',
+              Aggregate: '3 tip',
+              Bricks: '3,000 piece',
+              'Dandi 8/12/20mm': '1.2 ton',
+              'Binding wire': '25 kg',
+            },
+            receivedRows: [{ item: 'OPC cement', qty: 20, unit: 'bags' }],
+            extraSiteNote: 'Clear fallen branch near neighbor gate https://secret.example.com/tok?api_key=abc123',
+          },
+          {
+            id: 'r-dec30',
+            date: '2026-12-30',
+            projectId: 'p-thimi',
+            status: 'Approved',
+            workCompleted: ['Column starter pour'],
+          },
+          {
+            id: 'r-dec29',
+            date: '2026-12-29',
+            projectId: 'p-thimi',
+            status: 'Submitted',
+            workCompleted: ['Column rebar binding'],
+          },
+          {
+            id: 'r-dec28',
+            date: '2026-12-28',
+            projectId: 'p-thimi',
+            status: 'Approved',
+            workCompleted: ['Older report beyond 3-report cap'],
+          },
+        ],
+        records: [],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2027-01-01', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  assert.equal(digest.snapshotDate, '2027-01-01');
+  const hist = digest.siteReportHistories?.['Thimi Residence'];
+  assert.ok(hist);
+  assert.equal(hist.length, 3); // Capped at 3 unique dates
+  assert.equal(hist[0].date, '2026-12-31'); // Richest Dec 31 report won tie-break
+  assert.equal(hist[1].date, '2026-12-30');
+  assert.equal(hist[2].date, '2026-12-29');
+
+  const latest = hist[0];
+  assert.equal(latest.daysSinceSnapshot, 1);
+  assert.equal(latest.manpower?.total, 8);
+  assert.equal(latest.manpower?.skilled, 4);
+  assert.equal(latest.manpower?.unskilled, 4);
+  assert.match(latest.manpower?.details || '', /8 civil/);
+  assert.deepEqual(latest.workPlanToday, ['Concreting of 6 ground floor column', 'Tree cutting']);
+  assert.deepEqual(latest.workPlanTomorrow, ['Compound wall continue']);
+  assert.ok(latest.materialStock.some((s) => /OPC cement/i.test(s) && /42/.test(s)));
+  assert.ok(latest.receivedItems.some((s) => /OPC cement/i.test(s) && /20/.test(s)));
+  const rawFallback = latest.rawFallbackText ?? '';
+  assert.ok(rawFallback.includes('Clear fallen branch'));
+  assert.ok(!rawFallback.includes('https://'), 'URLs must be stripped from rawFallbackText');
+  assert.ok(!rawFallback.includes('abc123'), 'Potential tokens must be stripped from rawFallbackText');
+
+  const pmSites = [{ id: 'site-thimi', name: 'Thimi Residence', engineer_name: 'Rojal' }];
+  const project = digest.activeProjects[0];
+  const analysis = buildDeterministicSiteAnalysis(project, hist, digest, pmSites);
+
+  assert.equal(analysis.siteId, 'site-thimi');
+  assert.equal(analysis.priorityTag, 'Concrete Pour'); // Must NOT be downgraded to Routine QC / HP-07
+  assert.ok(analysis.matchedSopCodes.includes('HP-04'));
+  assert.ok(analysis.matchedSopCodes.includes('CURING-COL'));
+  assert.ok(!analysis.matchedSopCodes.includes('HP-07'));
+  assert.equal(analysis.concreteDetected.detected, true);
+  assert.equal(analysis.concreteDetected.elementType, 'Column/Beam');
+  assert.match(analysis.concreteDetected.elementLabel || '', /6 ground floor column/i);
+  assert.equal(analysis.concreteDetected.estimatedCastDate, '2026-12-31');
+  assert.match(analysis.shiftedInterpretation, /shifted forward/i);
+  assert.match(analysis.shiftedInterpretation, /Compound wall continue/i);
+  assert.equal(analysis.materialCheck.status, 'Tight');
+  assert.ok(analysis.watchOuts.some((w) => w.source === 'AI Advice' && /tree cutting/i.test(w.text)));
+  assert.ok(analysis.suggestedActions.some((a) => a.type === 'timer' && a.elementType === 'Column/Beam'));
+
+  // sanitizeSiteAnalysis validates enums and falls back safely
+  const sanitized = sanitizeSiteAnalysis(
+    {
+      priorityTag: 'BOGUS_PRIORITY',
+      concreteDetected: {
+        detected: true,
+        elementType: 'INVALID_TYPE',
+        elementLabel: '6 GF Columns',
+        estimatedCastDate: 'not-a-date',
+        summary: 'Verify pour completion',
+      },
+      materialCheck: {
+        status: 'BOGUS_STATUS',
+        summary: '42 bags cement covers columns tightly',
+        keyQuantities: ['OPC cement: 42 bags'],
+      },
+      checklist: [
+        { source: 'SOP', sopCode: 'CURING-COL', text: 'Cure 10d with wet gunny bag' },
+        { source: 'GUESS', text: 'Check wire clearance for tree cutting' },
+      ],
+      watchOuts: [{ source: 'OTHER', text: 'Inspect honeycombing after de-shutter' }],
+      suggestedActions: [
+        { type: 'timer', title: '6 GF Columns curing', elementType: 'Column/Beam', castDate: '2026-12-31' },
+        { type: 'invalid_action', title: 'Call mistri' },
+      ],
+    },
+    analysis,
+    'gemini-3.5-flash-lite'
+  );
+
+  assert.equal(sanitized.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(sanitized.priorityTag, 'Concrete Pour'); // Invalid enum fell back
+  assert.equal(sanitized.concreteDetected.elementType, undefined); // Invalid enum omitted
+  assert.equal(sanitized.concreteDetected.estimatedCastDate, '2026-12-31'); // Invalid date fell back to latestReportDate
+  assert.equal(sanitized.materialCheck.status, 'Tight'); // Invalid enum fell back
+  assert.equal(sanitized.checklist[0].source, 'SOP');
+  assert.equal(sanitized.checklist[1].source, 'AI Advice'); // Invalid source normalized to AI Advice
+  assert.equal(sanitized.watchOuts[0].source, 'AI Advice');
+  assert.equal(sanitized.suggestedActions[0].type, 'timer');
+  assert.equal(sanitized.suggestedActions[1].type, 'note'); // Invalid action normalized to note
+});
+

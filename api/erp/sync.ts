@@ -36,6 +36,11 @@ export default async function handler(
     headers: req.headers,
     clientIp,
     manualPins: bodyObj?.manualPins,
+    action: typeof bodyObj?.action === 'string' ? bodyObj.action : undefined,
+    snapshotId: typeof bodyObj?.snapshotId === 'string' ? bodyObj.snapshotId : undefined,
+    projectName: typeof bodyObj?.projectName === 'string' ? bodyObj.projectName : undefined,
+    slotHint: typeof bodyObj?.slotHint === 'number' ? bodyObj.slotHint : undefined,
+    siteAnalyses: bodyObj?.siteAnalyses,
   });
 
   if (result.headers) {

@@ -29,10 +29,12 @@ import {
   type ErpCompactDigest,
   type ErpCrossCheckFinding,
   type ErpDigestLastSiteReport,
+  type ErpDigestProject,
   type ErpDispatchPriority,
   type ErpDispatchSlot,
   type ErpEngineerDirective,
   type ErpEngineerDispatch,
+  type ErpManpowerBreakdown,
   type ErpPinSource,
   type ErpPmBriefing,
   type ErpPmCrossCheckSummary,
@@ -43,7 +45,14 @@ import {
   type ErpRedFlagSeverity,
   type ErpReportDiagnostics,
   type ErpSimonBrief,
+  type ErpSiteAnalysis,
+  type ErpSiteAnalysisChecklistItem,
+  type ErpSiteAnalysisWatchOut,
+  type ErpSiteConcreteDetected,
+  type ErpSiteMaterialCheck,
   type ErpSitePlan,
+  type ErpSiteReportEntry,
+  type ErpSiteSuggestedAction,
   type ErpSuggestedActionType,
 } from './jadan-erp.ts';
 import { CURING_RULES, HOLD_POINTS, JCG_SPECS } from './jcg-standards.ts';
@@ -62,6 +71,7 @@ export type {
   ErpDispatchSlot,
   ErpEngineerDirective,
   ErpEngineerDispatch,
+  ErpManpowerBreakdown,
   ErpPinSource,
   ErpPmBriefing,
   ErpPmCrossCheckSummary,
@@ -72,7 +82,14 @@ export type {
   ErpRedFlagSeverity,
   ErpReportDiagnostics,
   ErpSimonBrief,
+  ErpSiteAnalysis,
+  ErpSiteAnalysisChecklistItem,
+  ErpSiteAnalysisWatchOut,
+  ErpSiteConcreteDetected,
+  ErpSiteMaterialCheck,
   ErpSitePlan,
+  ErpSiteReportEntry,
+  ErpSiteSuggestedAction,
   ErpSuggestedActionType,
 };
 
@@ -1160,8 +1177,18 @@ function classifyDispatchPriority(
   isPinned: boolean
 ): ErpDispatchPriority {
   if (isPinned) return 'Pinned';
-  const text = `${rep?.workItems.join(' ') ?? ''} ${rep?.problems ?? ''} ${rep?.decisions ?? ''} ${rep?.requirementItems.join(' ') ?? ''}`.toLowerCase();
-  if (/\b(dhalan|pour|pouring|casting|slab cast|concrete pour)\b/.test(text)) {
+  const text = [
+    ...(rep?.workItems ?? []),
+    ...(rep?.workPlanToday ?? []),
+    ...(rep?.workPlanTomorrow ?? []),
+    rep?.problems ?? '',
+    rep?.decisions ?? '',
+    ...(rep?.requirementItems ?? []),
+    rep?.rawFallbackText ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (/\b(dhalan|pour|pouring|casting|cast\b|concret\w*|slab cast)\b/.test(text)) {
     return 'Concrete Pour';
   }
   if (plan?.matchedSopCodes.some((c) => /^HP-\d{2}/.test(c))) {
@@ -1667,18 +1694,33 @@ function inferSopGuidanceFromReport(
   digest: ErpCompactDigest,
   pmSites: PmSiteRef[]
 ): ErpSitePlan {
-  const text = `${rep.workItems.join(' ')} ${rep.problems} ${rep.requirementItems.join(' ')} ${rep.decisions}`.toLowerCase();
+  const text = [
+    ...rep.workItems,
+    ...(rep.workPlanToday ?? []),
+    ...(rep.workPlanTomorrow ?? []),
+    ...(rep.materialStock ?? []),
+    rep.problems,
+    ...rep.requirementItems,
+    rep.decisions,
+    rep.rawFallbackText ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
   const codes: string[] = [];
   const plan: string[] = [];
   const checks: string[] = [];
-  let stage = rep.workItems[0] || 'Routine site activity';
+  let stage =
+    (rep.workPlanToday && rep.workPlanToday[0]) ||
+    rep.workItems[0] ||
+    (rep.workPlanTomorrow && rep.workPlanTomorrow[0]) ||
+    'Routine site activity';
   let suggestedActionType: ErpSuggestedActionType = 'note';
   let suggestedTitle = `Follow up ${rep.project} (${rep.lastReportDate})`;
   let blockerCategory: ErpSitePlan['blockerCategory'];
   let suggestedElementType: ErpSitePlan['suggestedElementType'];
   let suggestedElementLabel: string | undefined;
 
-  if (/\b(slab|roof|roofing|dhalan|conduit|fan box|formwork|shuttering)\b/.test(text)) {
+  if (/\b(slab|roof|roofing|dhalan|conduit|fan box|formwork|shuttering)\b/.test(text) && !/\bcolumn\b/.test(text)) {
     codes.push('HP-06', 'CURING-SLAB', 'RATIO-1:2:3');
     stage = 'Slab / shuttering / dhalan stage';
     plan.push('Verify slab/beam rebar spacing, crank, laps, cover blocks & electrical conduits before dhalan (HP-06).');
@@ -1686,28 +1728,36 @@ function inferSopGuidanceFromReport(
     plan.push('Track slab curing timer: 3d water ponding + 21d curing/de-shutter.');
     checks.push('PPE helmets/jackets & tripal protection on neighbor property');
     checks.push('75%+ water tank stock confirmed');
-    if (/\b(dhalan|cast|casting|pour|pouring)\b/.test(text)) {
+    if (/\b(dhalan|cast|casting|pour|pouring|concret\w*)\b/.test(text)) {
       suggestedActionType = 'timer';
       suggestedElementType = 'Slab';
       suggestedElementLabel = `${rep.project} Slab`;
       suggestedTitle = `Start slab curing timer (${rep.lastReportDate})`;
     }
+  } else if (/\b(column|columns|tie beam|dpc|beam)\b/.test(text)) {
+    codes.push(/\b(dpc|upper)\b/.test(text) ? 'HP-05' : 'HP-04', 'CURING-COL', 'RATIO-1:2:3');
+    const colMatch = /(\d+\s*(?:ground|first|1st|second|2nd|gf|ff)?\s*(?:floor)?\s*columns?)/i.exec(text);
+    const colLabel = colMatch ? colMatch[1].trim() : 'Column/Beam';
+    stage = /\b(concret\w*|dhalan|pour|casting)\b/.test(text)
+      ? `Column concreting (${colLabel})`
+      : 'Column / tie beam / DPC stage';
+    plan.push(
+      /\b(concret\w*|dhalan|pour|casting)\b/.test(text) && (rep.daysSinceLastReport ?? 0) >= 1
+        ? `Verify whether ${rep.lastReportDate} planned ${colLabel} concreting finished; inspect honeycombing & start 24h de-shutter + 10d gunny-bag curing.`
+        : 'Check shuttering plumb/tightness, cover blocks & rebar size before concreting (HP-04/HP-05).'
+    );
+    plan.push('De-shutter column/tie beam after 24 hrs and cure 10 days with wet gunny bag.');
+    checks.push('1:2:3 mix ratio, OPC cement stock & before/after photos');
+    suggestedActionType = 'timer';
+    suggestedElementType = 'Column/Beam';
+    suggestedElementLabel = `${colLabel}`;
+    suggestedTitle = `${rep.project} ${colLabel} curing timer`;
   } else if (/\b(footing|excavat\w*|pcc|soling|foundation|layout|setback)\b/.test(text)) {
     codes.push(/\b(footing|rebar)\b/.test(text) ? 'HP-03' : 'HP-01/HP-02', 'RATIO-1:2:3');
     stage = 'Layout / excavation / footing stage';
     plan.push('Confirm ROW, setbacks, diagonal & benchmark level against approved naksha (HP-01/HP-02).');
     plan.push('Verify loose soil removed, dewatering done, cover blocks placed & 1:2:3 mix ratio before PCC/footing.');
     checks.push('Overall excavation/footing photo captured');
-  } else if (/\b(tie beam|dpc|column|beam)\b/.test(text)) {
-    codes.push(/\b(dpc|upper)\b/.test(text) ? 'HP-05' : 'HP-04', 'CURING-COL');
-    stage = 'Column / tie beam / DPC stage';
-    plan.push('Check shuttering plumb/tightness, cover blocks & rebar size before concreting (HP-04/HP-05).');
-    plan.push('De-shutter column/tie beam after 24 hrs and cure 10 days with gunny bag.');
-    checks.push('1:2:3 mix ratio & before/after photos');
-    suggestedActionType = 'timer';
-    suggestedElementType = 'Column/Beam';
-    suggestedElementLabel = `${rep.project} Column/Beam`;
-    suggestedTitle = `Column/Beam curing timer (${rep.lastReportDate})`;
   } else if (/\b(plumb\w*|pressure test|pipe|pipes|cpvc|drain\w*)\b/.test(text)) {
     codes.push('HP-08');
     stage = 'Plumbing / pressure test stage';
@@ -2120,12 +2170,511 @@ function authorizeBearerSecret(
   return expectedSecrets.some((secret) => secret && timingSafeMatch(token, secret));
 }
 
+const PER_SITE_ANALYSIS_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'shiftedInterpretation',
+    'headline',
+    'priorityTag',
+    'stageSummary',
+    'matchedSopCodes',
+    'concreteDetected',
+    'materialCheck',
+    'checklist',
+    'watchOuts',
+    'engineerDirective',
+    'suggestedActions',
+  ],
+  properties: {
+    shiftedInterpretation: { type: 'string' },
+    headline: { type: 'string' },
+    priorityTag: {
+      type: 'string',
+      enum: ['Concrete Pour', 'Hold Point', 'Pinned', 'Blocker', 'Stale DSR', 'Routine QC'],
+    },
+    stageSummary: { type: 'string' },
+    matchedSopCodes: { type: 'array', items: { type: 'string' } },
+    concreteDetected: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['detected', 'summary'],
+      properties: {
+        detected: { type: 'boolean' },
+        elementType: {
+          type: 'string',
+          enum: ['Slab', 'Staircase', 'Column/Beam', 'Wall/Plaster', 'Beam-Wall Joint'],
+        },
+        elementLabel: { type: 'string' },
+        estimatedCastDate: { type: 'string' },
+        summary: { type: 'string' },
+      },
+    },
+    materialCheck: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['status', 'summary', 'keyQuantities'],
+      properties: {
+        status: { type: 'string', enum: ['Sufficient', 'Tight', 'Shortage', 'Unknown'] },
+        summary: { type: 'string' },
+        keyQuantities: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    checklist: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['source', 'text'],
+        properties: {
+          source: { type: 'string', enum: ['SOP', 'AI Advice'] },
+          sopCode: { type: 'string' },
+          text: { type: 'string' },
+        },
+      },
+    },
+    watchOuts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['source', 'text'],
+        properties: {
+          source: { type: 'string', enum: ['SOP', 'AI Advice'] },
+          text: { type: 'string' },
+        },
+      },
+    },
+    engineerDirective: { type: 'string' },
+    suggestedActions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['type', 'title'],
+        properties: {
+          type: { type: 'string', enum: ['blocker', 'timer', 'note'] },
+          title: { type: 'string' },
+          reason: { type: 'string' },
+          blockerCategory: {
+            type: 'string',
+            enum: ['Drawing', 'Material', 'Machine', 'Safety', 'Client', 'Neighbor', 'General'],
+          },
+          elementType: {
+            type: 'string',
+            enum: ['Slab', 'Staircase', 'Column/Beam', 'Wall/Plaster', 'Beam-Wall Joint'],
+          },
+          elementLabel: { type: 'string' },
+          castDate: { type: 'string' },
+        },
+      },
+    },
+  },
+} as const;
+
+const PER_SITE_SYSTEM_INSTRUCTION = [
+  'You are a senior construction QA/QC engineer & PM assistant for Jadan Construction Group (Nepal).',
+  'Analyze ONLY this ONE site deeply using ALL sections of its last 3 Daily Site Reports (DSRs): `workCompleted`, `workPlanToday`, `workPlanTomorrow`, `materialStock`, `receivedItems`, `consumedItems`, `requirementItems`, `manpower`, `problems`, `decisions`, and `rawFallbackText`.',
+  'NEVER miss concrete pours, columns, slabs, stairs, compound walls, tree cutting, rebar, or stock quantities mentioned in ANY section (especially `workPlanToday` and `workPlanTomorrow`!).',
+  '',
+  'CRITICAL DATE-SHIFT RULE:',
+  '- Compare each report `date` to `TODAY_DATE`.',
+  '- If the latest report is from 1+ day ago (e.g., Dec 31 read on Jan 1):',
+  '  • Its `workPlanToday` items (e.g. "Concreting of 6 ground floor column") likely took place on that report date — state in `shiftedInterpretation` to VERIFY completion, de-shuttering & start curing today!',
+  '  • Its `workPlanTomorrow` items (e.g. "Compound wall continue") shift into TODAY\'s active work!',
+  '  • Do NOT treat a stale report\'s plan as unstarted without noting the date shift.',
+  '',
+  'SOP vs AI ADVICE RULE:',
+  '- Tag every `checklist` and `watchOuts` item strictly as `"SOP"` (backed by `JCG_SOP_REFERENCE`, citing exact `sopCode` like `HP-04`, `CURING-COL`, `RATIO-1:2:3`) OR `"AI Advice"` (practical general construction judgment beyond the manual, e.g., wire clearance for tree cutting, tie-rod tightness, starter alignment, honeycomb check).',
+  '',
+  'MATERIAL SUFFICIENCY RULE:',
+  '- Compare reported `materialStock` + `receivedItems` against planned concreting/masonry/rebar work.',
+  '- Give a concise engineering estimate (e.g., "42 bags OPC cement covers ~6 GF columns + modest compound wall; tight if beam pour follows"). Set `status` to `Sufficient`, `Tight`, `Shortage`, or `Unknown`.',
+  '',
+  '1-TAP ACTION RULE:',
+  '- If ANY column/beam/slab/stair concreting or dhalan was completed yesterday or planned on a past report, set `concreteDetected.detected = true` with exact `elementType`, `elementLabel` (e.g., "6 Ground Floor Columns"), and `estimatedCastDate`, AND include a `timer` item in `suggestedActions`.',
+  '- Include concise `blocker` or `note` actions where genuinely helpful (max 3 total actions).',
+  '',
+  'Return compact, crisp JSON strictly matching the schema. Use practical English with clear Nepali site terms (*dhalan*, *mistri*, *saria*, *farma*, *gitti/baluwa*, *pani halne*, *jodai*).',
+].join('\n');
+
+export function buildDeterministicSiteAnalysis(
+  project: ErpDigestProject,
+  history: ErpSiteReportEntry[],
+  digest: ErpCompactDigest,
+  pmSites: PmSiteRef[]
+): ErpSiteAnalysis {
+  const latest = history[0];
+  const siteId = matchProjectToSiteId(project.name, pmSites);
+  const lastDate = latest?.date ?? null;
+  const daysAgo = latest?.daysSinceSnapshot ?? null;
+  const isTodayMissing = !lastDate || lastDate !== digest.snapshotDate;
+
+  const repForPlan: ErpDigestLastSiteReport = {
+    project: project.name,
+    code: project.code,
+    location: project.location,
+    engineer: project.engineer,
+    lastReportDate: lastDate || digest.snapshotDate,
+    daysSinceLastReport: daysAgo,
+    isTodayMissing,
+    status: latest?.status || 'Missing',
+    weather: latest?.weather || '',
+    manpowerNote: latest?.manpowerNote || '',
+    ...(latest?.manpower ? { manpower: latest.manpower } : {}),
+    workItems: latest?.workCompleted ?? [],
+    workPlanToday: latest?.workPlanToday ?? [],
+    workPlanTomorrow: latest?.workPlanTomorrow ?? [],
+    materialStock: latest?.materialStock ?? [],
+    receivedItems: latest?.receivedItems ?? [],
+    consumedItems: latest?.consumedItems ?? [],
+    receivedSummary: latest?.receivedSummary ?? '',
+    consumedSummary: latest?.consumedSummary ?? '',
+    requirementItems: latest?.requirementItems ?? [],
+    problems: latest?.problems ?? '',
+    decisions: latest?.decisions ?? '',
+    reviewNote: latest?.reviewNote ?? '',
+    rawFallbackText: latest?.rawFallbackText ?? '',
+  };
+
+  const plan = inferSopGuidanceFromReport(repForPlan, digest, pmSites);
+  const priorityTag = classifyDispatchPriority(repForPlan, plan, false);
+
+  let shiftedInterpretation = '';
+  if (!latest) {
+    shiftedInterpretation = `No ERP daily report found yet for ${project.name}. Collect initial site stage, manpower, and stock update today.`;
+  } else if (isTodayMissing && (daysAgo ?? 0) >= 1) {
+    const parts: string[] = [];
+    if (latest.workPlanToday.length > 0) {
+      parts.push(
+        `${latest.date} plan (${latest.workPlanToday.slice(0, 2).join('; ')}) shifted forward — verify if completed & check curing/QC today`
+      );
+    }
+    if (latest.workPlanTomorrow.length > 0) {
+      parts.push(`carryover for today: ${latest.workPlanTomorrow.slice(0, 2).join('; ')}`);
+    }
+    shiftedInterpretation =
+      parts.length > 0
+        ? parts.join(' · ')
+        : `Using ${latest.date} report (${daysAgo}d ago); confirm today's active work and upload ${digest.snapshotDate} DSR.`;
+  } else {
+    shiftedInterpretation =
+      latest.workPlanToday.length > 0
+        ? `Active today from ${latest.date} DSR: ${latest.workPlanToday.slice(0, 2).join('; ')}.`
+        : `DSR filed for ${latest.date}.`;
+  }
+
+  const allText = [
+    ...(latest?.workCompleted ?? []),
+    ...(latest?.workPlanToday ?? []),
+    ...(latest?.workPlanTomorrow ?? []),
+    latest?.rawFallbackText ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  const colHit = /(\d+\s*(?:ground|first|1st|second|2nd|gf|ff)?\s*(?:floor)?\s*columns?)/i.exec(allText);
+  const hasConcrete = /\b(concret\w*|dhalan|pour|pouring|casting|slab cast)\b/.test(allText);
+
+  const concreteDetected: ErpSiteConcreteDetected = hasConcrete
+    ? {
+        detected: true,
+        elementType: /\bslab\b/.test(allText) && !/\bcolumn\b/.test(allText) ? 'Slab' : 'Column/Beam',
+        elementLabel: colHit ? colHit[1].trim() : /\bslab\b/.test(allText) ? 'Slab Pour' : 'Column/Beam Pour',
+        estimatedCastDate: latest?.date || digest.snapshotDate,
+        summary: `Detected concrete activity in ${latest?.date || 'latest'} DSR: ${(latest?.workPlanToday ?? latest?.workCompleted ?? []).find((w) => /concret|dhalan|pour|cast|column|slab/i.test(w)) || 'Concrete pour'}.`,
+      }
+    : { detected: false, summary: '' };
+
+  const stockList = latest?.materialStock ?? [];
+  const materialCheck: ErpSiteMaterialCheck =
+    stockList.length > 0
+      ? {
+          status: hasConcrete ? 'Tight' : 'Unknown',
+          summary: `${stockList.length} stock item(s) reported on ${latest?.date}. ${hasConcrete ? 'Verify cement/sand/gitti sufficiency against concrete pour volume.' : 'Cross-check stock vs planned work.'}`,
+          keyQuantities: stockList.slice(0, 6),
+        }
+      : { status: 'Unknown', summary: 'No material stock rows in latest DSR.', keyQuantities: [] };
+
+  const checklist: ErpSiteAnalysisChecklistItem[] = plan.actionPlan.slice(0, 4).map((text, idx) => ({
+    source: idx < 2 ? 'SOP' : 'AI Advice',
+    ...(idx < 2 && plan.matchedSopCodes[0] ? { sopCode: plan.matchedSopCodes[0] } : {}),
+    text,
+  }));
+
+  const watchOuts: ErpSiteAnalysisWatchOut[] = [];
+  if (latest?.manpowerNote) {
+    watchOuts.push({ source: 'AI Advice', text: `Last manpower: ${latest.manpowerNote}. Verify today's mistri/labor output.` });
+  }
+  if (/tree\s*cut/i.test(allText)) {
+    watchOuts.push({ source: 'AI Advice', text: 'Tree cutting planned — ensure electric wire/neighbor clearance & safety PPE.' });
+  }
+  if (isTodayMissing) {
+    watchOuts.push({ source: 'SOP', text: `Today's (${digest.snapshotDate}) DSR missing — remind ${project.engineer || 'engineer'} to submit by 5 PM.` });
+  }
+  if (plan.nextChecks[0]) {
+    watchOuts.push({ source: 'SOP', text: plan.nextChecks[0] });
+  }
+
+  const suggestedActions: ErpSiteSuggestedAction[] = [];
+  if (concreteDetected.detected) {
+    suggestedActions.push({
+      type: 'timer',
+      title: `Start curing timer: ${concreteDetected.elementLabel || 'Concrete element'}`,
+      elementType: concreteDetected.elementType || 'Column/Beam',
+      elementLabel: concreteDetected.elementLabel || 'Column/Beam',
+      castDate: concreteDetected.estimatedCastDate || digest.snapshotDate,
+      reason: concreteDetected.summary,
+    });
+  }
+  if (latest?.problems) {
+    suggestedActions.push({
+      type: 'blocker',
+      title: latest.problems.slice(0, 110),
+      blockerCategory: plan.blockerCategory || 'General',
+      reason: `Reported in ${latest.date} DSR`,
+    });
+  }
+  if (isTodayMissing) {
+    suggestedActions.push({
+      type: 'note',
+      title: `Verify ${project.name} status & collect ${digest.snapshotDate} DSR`,
+      reason: lastDate ? `Last DSR: ${lastDate} (${daysAgo}d ago)` : 'No DSR found yet',
+    });
+  }
+
+  return {
+    project: project.name,
+    siteId,
+    engineer: project.engineer,
+    location: project.location,
+    analyzedAt: new Date().toISOString(),
+    modelUsed: 'deterministic',
+    sourceReportDates: history.map((h) => h.date),
+    latestReportDate: lastDate,
+    daysSinceLastReport: daysAgo,
+    isTodayDsrMissing: isTodayMissing,
+    shiftedInterpretation,
+    headline: concreteDetected.detected
+      ? `Verify ${concreteDetected.elementLabel} & curing`
+      : plan.stageSummary,
+    priorityTag,
+    stageSummary: plan.stageSummary,
+    matchedSopCodes: plan.matchedSopCodes,
+    concreteDetected,
+    materialCheck,
+    checklist,
+    watchOuts: watchOuts.slice(0, 4),
+    engineerDirective: plan.engineerDirective,
+    suggestedActions: suggestedActions.slice(0, 3),
+  };
+}
+
+export function sanitizeSiteAnalysis(
+  parsed: Record<string, unknown>,
+  fallback: ErpSiteAnalysis,
+  modelUsed: string
+): ErpSiteAnalysis {
+  const priorityTag = VALID_DISPATCH_PRIORITIES.has(parsed.priorityTag as ErpDispatchPriority)
+    ? (parsed.priorityTag as ErpDispatchPriority)
+    : fallback.priorityTag;
+
+  const rawConcrete =
+    parsed.concreteDetected && typeof parsed.concreteDetected === 'object'
+      ? (parsed.concreteDetected as Record<string, unknown>)
+      : null;
+  const concreteDetected: ErpSiteConcreteDetected = rawConcrete
+    ? {
+        detected: Boolean(rawConcrete.detected),
+        ...(VALID_ELEMENT_TYPES.has(rawConcrete.elementType as NonNullable<ErpSiteConcreteDetected['elementType']>)
+          ? { elementType: rawConcrete.elementType as ErpSiteConcreteDetected['elementType'] }
+          : {}),
+        ...(typeof rawConcrete.elementLabel === 'string' && rawConcrete.elementLabel.trim()
+          ? { elementLabel: rawConcrete.elementLabel.trim().slice(0, 80) }
+          : {}),
+        ...(typeof rawConcrete.estimatedCastDate === 'string' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(rawConcrete.estimatedCastDate.trim())
+          ? { estimatedCastDate: rawConcrete.estimatedCastDate.trim() }
+          : fallback.latestReportDate
+            ? { estimatedCastDate: fallback.latestReportDate }
+            : {}),
+        summary:
+          typeof rawConcrete.summary === 'string' ? rawConcrete.summary.trim().slice(0, 220) : '',
+      }
+    : fallback.concreteDetected;
+
+  const rawMat =
+    parsed.materialCheck && typeof parsed.materialCheck === 'object'
+      ? (parsed.materialCheck as Record<string, unknown>)
+      : null;
+  const matStatus =
+    rawMat &&
+    (rawMat.status === 'Sufficient' ||
+      rawMat.status === 'Tight' ||
+      rawMat.status === 'Shortage' ||
+      rawMat.status === 'Unknown')
+      ? rawMat.status
+      : fallback.materialCheck.status;
+  const materialCheck: ErpSiteMaterialCheck = rawMat
+    ? {
+        status: matStatus,
+        summary:
+          typeof rawMat.summary === 'string' && rawMat.summary.trim()
+            ? rawMat.summary.trim().slice(0, 240)
+            : fallback.materialCheck.summary,
+        keyQuantities: sanitizeStringArray(rawMat.keyQuantities, 8, 80),
+      }
+    : fallback.materialCheck;
+
+  const checklist: ErpSiteAnalysisChecklistItem[] = [];
+  if (Array.isArray(parsed.checklist)) {
+    for (const entry of parsed.checklist.slice(0, 6)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const o = entry as Record<string, unknown>;
+      const text = typeof o.text === 'string' ? o.text.trim().slice(0, 220) : '';
+      if (!text) continue;
+      checklist.push({
+        source: o.source === 'SOP' ? 'SOP' : 'AI Advice',
+        ...(typeof o.sopCode === 'string' && o.sopCode.trim()
+          ? { sopCode: o.sopCode.trim().slice(0, 24) }
+          : {}),
+        text,
+      });
+    }
+  }
+
+  const watchOuts: ErpSiteAnalysisWatchOut[] = [];
+  if (Array.isArray(parsed.watchOuts)) {
+    for (const entry of parsed.watchOuts.slice(0, 5)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const o = entry as Record<string, unknown>;
+      const text = typeof o.text === 'string' ? o.text.trim().slice(0, 220) : '';
+      if (!text) continue;
+      watchOuts.push({
+        source: o.source === 'SOP' ? 'SOP' : 'AI Advice',
+        text,
+      });
+    }
+  }
+
+  const suggestedActions: ErpSiteSuggestedAction[] = [];
+  if (Array.isArray(parsed.suggestedActions)) {
+    for (const entry of parsed.suggestedActions.slice(0, 4)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const o = entry as Record<string, unknown>;
+      const type =
+        o.type === 'timer' || o.type === 'blocker' || o.type === 'note' ? o.type : 'note';
+      const title = typeof o.title === 'string' ? o.title.trim().slice(0, 120) : '';
+      if (!title) continue;
+      suggestedActions.push({
+        type,
+        title,
+        ...(typeof o.reason === 'string' && o.reason.trim()
+          ? { reason: o.reason.trim().slice(0, 180) }
+          : {}),
+        ...(VALID_BLOCKER_CATEGORIES.has(o.blockerCategory as NonNullable<ErpSiteSuggestedAction['blockerCategory']>)
+          ? { blockerCategory: o.blockerCategory as ErpSiteSuggestedAction['blockerCategory'] }
+          : {}),
+        ...(VALID_ELEMENT_TYPES.has(o.elementType as NonNullable<ErpSiteSuggestedAction['elementType']>)
+          ? { elementType: o.elementType as ErpSiteSuggestedAction['elementType'] }
+          : {}),
+        ...(typeof o.elementLabel === 'string' && o.elementLabel.trim()
+          ? { elementLabel: o.elementLabel.trim().slice(0, 80) }
+          : {}),
+        ...(typeof o.castDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(o.castDate.trim())
+          ? { castDate: o.castDate.trim() }
+          : {}),
+      });
+    }
+  }
+
+  return {
+    ...fallback,
+    analyzedAt: new Date().toISOString(),
+    modelUsed,
+    shiftedInterpretation:
+      typeof parsed.shiftedInterpretation === 'string' && parsed.shiftedInterpretation.trim()
+        ? parsed.shiftedInterpretation.trim().slice(0, 280)
+        : fallback.shiftedInterpretation,
+    headline:
+      typeof parsed.headline === 'string' && parsed.headline.trim()
+        ? parsed.headline.trim().slice(0, 110)
+        : fallback.headline,
+    priorityTag,
+    stageSummary:
+      typeof parsed.stageSummary === 'string' && parsed.stageSummary.trim()
+        ? parsed.stageSummary.trim().slice(0, 140)
+        : fallback.stageSummary,
+    matchedSopCodes:
+      sanitizeStringArray(parsed.matchedSopCodes, 6, 28).length > 0
+        ? sanitizeStringArray(parsed.matchedSopCodes, 6, 28)
+        : fallback.matchedSopCodes,
+    concreteDetected,
+    materialCheck,
+    checklist: checklist.length > 0 ? checklist : fallback.checklist,
+    watchOuts: watchOuts.length > 0 ? watchOuts : fallback.watchOuts,
+    engineerDirective:
+      typeof parsed.engineerDirective === 'string' && parsed.engineerDirective.trim()
+        ? parsed.engineerDirective.trim().slice(0, 340)
+        : fallback.engineerDirective,
+    suggestedActions: suggestedActions.length > 0 ? suggestedActions : fallback.suggestedActions,
+  };
+}
+
+function buildSitePlanFromAnalysis(analysis: ErpSiteAnalysis): ErpSitePlan {
+  const firstAction = analysis.suggestedActions[0];
+  return {
+    id: `sp-ai-${normalizeNameForMatch(analysis.project).slice(0, 16) || 'x'}`,
+    project: analysis.project,
+    siteId: analysis.siteId,
+    engineer: analysis.engineer,
+    lastReportDate: analysis.latestReportDate || '',
+    daysSinceLastReport: analysis.daysSinceLastReport,
+    stageSummary: analysis.stageSummary,
+    matchedSopCodes: analysis.matchedSopCodes,
+    actionPlan: analysis.checklist.map((c) => `[${c.source}${c.sopCode ? ` ${c.sopCode}` : ''}] ${c.text}`),
+    engineerDirective: analysis.engineerDirective,
+    nextChecks: analysis.watchOuts.map((w) => `[${w.source}] ${w.text}`),
+    suggestedActionType: firstAction?.type || 'note',
+    suggestedTitle: firstAction?.title || analysis.headline,
+    ...(firstAction?.blockerCategory ? { blockerCategory: firstAction.blockerCategory } : {}),
+    ...(analysis.concreteDetected.detected && analysis.concreteDetected.elementType
+      ? { suggestedElementType: analysis.concreteDetected.elementType }
+      : firstAction?.elementType
+        ? { suggestedElementType: firstAction.elementType }
+        : {}),
+    ...(analysis.concreteDetected.detected && analysis.concreteDetected.elementLabel
+      ? { suggestedElementLabel: analysis.concreteDetected.elementLabel }
+      : firstAction?.elementLabel
+        ? { suggestedElementLabel: firstAction.elementLabel }
+        : {}),
+    ...(analysis.concreteDetected.detected && analysis.concreteDetected.estimatedCastDate
+      ? { suggestedCastDate: analysis.concreteDetected.estimatedCastDate }
+      : firstAction?.castDate
+        ? { suggestedCastDate: firstAction.castDate }
+        : {}),
+  };
+}
+
 export async function handleErpSyncRequest(params: {
   headers: Record<string, string | string[] | undefined>;
   clientIp?: string;
   manualPins?: unknown;
+  action?: string;
+  snapshotId?: string;
+  projectName?: string;
+  slotHint?: number;
+  siteAnalyses?: unknown;
 }): Promise<AiHandlerResult> {
-  const { headers, clientIp = 'unknown', manualPins: rawManualPins } = params;
+  const {
+    headers,
+    clientIp = 'unknown',
+    manualPins: rawManualPins,
+    action = 'sync',
+    snapshotId,
+    projectName,
+    slotHint,
+    siteAnalyses: rawClientAnalyses,
+  } = params;
   const authHeader = getHeaderValue(headers, 'authorization');
   const erpSyncSecret = (process.env.ERP_SYNC_SECRET || '').trim();
   const cronSecret = (process.env.CRON_SECRET || '').trim();
@@ -2143,10 +2692,13 @@ export async function handleErpSyncRequest(params: {
         body: { error: caller.error ?? 'Authentication required.' },
       };
     }
+    const maxPerMin =
+      action === 'analyze-site' ? 60 : action === 'finalize-dispatch' ? 15 : 8;
+    const rateBucket = action === 'analyze-site' ? 'erp-site' : 'erp-sync';
     const rate = checkRateLimit(
-      `erp-sync:${caller.rateKey ?? clientIp}`,
+      `${rateBucket}:${caller.rateKey ?? clientIp}`,
       Date.now(),
-      6,
+      maxPerMin,
       60_000
     );
     if (!rate.allowed) {
@@ -2157,10 +2709,56 @@ export async function handleErpSyncRequest(params: {
           'Retry-After': String(rate.retryAfterSec),
         },
         body: {
-          error: `Please wait ${rate.retryAfterSec}s before running another ERP sync.`,
+          error: `Please wait ${rate.retryAfterSec}s before running another ERP sync request.`,
         },
       };
     }
+  }
+
+  const sb = createServiceSupabaseClient();
+  if (!sb) {
+    return {
+      status: 503,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error:
+          'Supabase service role is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+      },
+    };
+  }
+
+  // Action: analyze-site (dedicated 1-site deep prompt over last 3 full DSRs)
+  if (action === 'analyze-site') {
+    if (!snapshotId || !projectName) {
+      return {
+        status: 400,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { error: 'snapshotId and projectName are required for analyze-site.' },
+      };
+    }
+    return await handleErpAnalyzeSingleSite({
+      sb,
+      snapshotId,
+      projectName,
+      slotHint,
+    });
+  }
+
+  // Action: finalize-dispatch (lightweight synthesis across all completed per-site analyses)
+  if (action === 'finalize-dispatch') {
+    if (!snapshotId) {
+      return {
+        status: 400,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { error: 'snapshotId is required for finalize-dispatch.' },
+      };
+    }
+    return await handleErpFinalizeDispatch({
+      sb,
+      snapshotId,
+      rawManualPins,
+      rawClientAnalyses,
+    });
   }
 
   const erpConfig = getErpConfigFromEnv();
@@ -2175,16 +2773,9 @@ export async function handleErpSyncRequest(params: {
     };
   }
 
-  const sb = createServiceSupabaseClient();
-  if (!sb) {
-    return {
-      status: 503,
-      headers: { 'Cache-Control': 'no-store' },
-      body: {
-        error:
-          'Supabase service role is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
-      },
-    };
+  // Action: fetch (fast read-only ERP fetch + lossless 3-report history + deterministic baseline; browser then runs per-site queue)
+  if (action === 'fetch') {
+    return await handleErpFetchOnly({ sb, erpConfig, rawManualPins });
   }
 
   const syncDeadline = Date.now() + ERP_SYNC_TOTAL_TIMEOUT_MS;
@@ -2487,6 +3078,841 @@ export async function handleErpSyncRequest(params: {
         error: isAbort
           ? 'Timed out while saving ERP snapshot to Supabase.'
           : 'Failed to persist ERP snapshot.',
+      },
+    };
+  } finally {
+    clearTimeout(dbTimer);
+  }
+}
+
+const SNAPSHOT_SELECT_COLS =
+  'id, snapshot_date, created_at, summary_markdown, metrics, action_items, raw_digest';
+
+function filterPmContextForProject(
+  pmContext: PmCrossCheckContext,
+  projectName: string,
+  siteId: string
+): {
+  openBlockers: PmCrossCheckContext['openBlockers'];
+  activeCuringTimers: PmCrossCheckContext['activeCuringTimers'];
+  recentWhatsappMessages: PmCrossCheckContext['recentWhatsappMessages'];
+} {
+  const normProj = normalizeNameForMatch(projectName);
+  const tokens = normProj.split(' ').filter((t) => t.length >= 4);
+  const matchesSite = (siteLabel: string, textFallback = ''): boolean => {
+    const normLabel = normalizeNameForMatch(siteLabel);
+    if (siteId && siteLabel === siteId) return true;
+    if (normLabel && (normLabel === normProj || normProj.includes(normLabel) || (normLabel.length >= 4 && normLabel.includes(normProj)))) {
+      return true;
+    }
+    const hay = `${normLabel} ${normalizeNameForMatch(textFallback)}`;
+    return tokens.some((tok) => hay.includes(tok));
+  };
+
+  return {
+    openBlockers: pmContext.openBlockers.filter((b) => matchesSite(b.site, b.title)).slice(0, 8),
+    activeCuringTimers: pmContext.activeCuringTimers
+      .filter((t) => matchesSite(t.site, t.elementLabel))
+      .slice(0, 8),
+    recentWhatsappMessages: pmContext.recentWhatsappMessages
+      .filter((w) => matchesSite(w.site || w.group, w.summary))
+      .slice(0, 8),
+  };
+}
+
+function buildEnrichedSitePlansFromAnalyses(
+  digest: ErpCompactDigest,
+  pmSites: PmSiteRef[]
+): ErpSitePlan[] {
+  const analyses = digest.siteAnalyses ?? {};
+  const analysisByNorm = new Map(
+    Object.entries(analyses).map(([k, v]) => [normalizeNameForMatch(k), v])
+  );
+  const lastReportByNorm = new Map(
+    (digest.lastSiteReports ?? []).map((r) => [normalizeNameForMatch(r.project), r])
+  );
+
+  const plans: ErpSitePlan[] = [];
+  const seen = new Set<string>();
+
+  for (const proj of digest.activeProjects) {
+    const norm = normalizeNameForMatch(proj.name);
+    seen.add(norm);
+    const analysis = analysisByNorm.get(norm);
+    if (analysis) {
+      plans.push(buildSitePlanFromAnalysis(analysis));
+      continue;
+    }
+    const rep = lastReportByNorm.get(norm);
+    if (rep) {
+      plans.push(inferSopGuidanceFromReport(rep, digest, pmSites));
+    }
+  }
+
+  for (const [norm, analysis] of analysisByNorm.entries()) {
+    if (!seen.has(norm)) {
+      plans.push(buildSitePlanFromAnalysis(analysis));
+    }
+  }
+
+  return plans.slice(0, 25);
+}
+
+function enrichRedFlagsFromSiteAnalyses(
+  baseFlags: ErpRedFlag[],
+  analyses: Record<string, ErpSiteAnalysis>,
+  snapshotDate: string
+): ErpRedFlag[] {
+  const out: ErpRedFlag[] = [...baseFlags];
+  const existingKeys = new Set(
+    baseFlags.map((f) => `${normalizeNameForMatch(f.project)}::${f.category}`)
+  );
+
+  for (const analysis of Object.values(analyses)) {
+    const norm = normalizeNameForMatch(analysis.project);
+    if (analysis.concreteDetected.detected) {
+      const key = `${norm}::Quality / Curing`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        out.unshift({
+          id: `rf-pour-${norm.slice(0, 14) || 'x'}`,
+          severity: 'High',
+          category: 'Quality / Curing',
+          project: analysis.project,
+          siteId: analysis.siteId,
+          engineer: analysis.engineer,
+          title: `Concrete pour check & curing: ${analysis.concreteDetected.elementLabel || 'Element'}`,
+          evidence: analysis.concreteDetected.summary || analysis.shiftedInterpretation,
+          assumption: 'Confirm completion, inspect honeycombing/plumb, and start curing timer.',
+          suggestedActionType: 'timer',
+          suggestedTitle: `Start curing timer: ${analysis.concreteDetected.elementLabel || analysis.project}`,
+          suggestedElementType: analysis.concreteDetected.elementType || 'Column/Beam',
+          suggestedElementLabel: analysis.concreteDetected.elementLabel || 'Column/Beam',
+          suggestedCastDate:
+            analysis.concreteDetected.estimatedCastDate || analysis.latestReportDate || snapshotDate,
+        });
+      }
+    }
+
+    if (analysis.materialCheck.status === 'Shortage' || analysis.materialCheck.status === 'Tight') {
+      const key = `${norm}::Material Risk`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        out.push({
+          id: `rf-mat-${norm.slice(0, 14) || 'x'}`,
+          severity: analysis.materialCheck.status === 'Shortage' ? 'Critical' : 'Medium',
+          category: 'Material Risk',
+          project: analysis.project,
+          siteId: analysis.siteId,
+          engineer: analysis.engineer,
+          title: `Stock ${analysis.materialCheck.status.toLowerCase()}: ${analysis.project}`,
+          evidence: analysis.materialCheck.summary,
+          assumption: 'Replenish or confirm transfer before planned work halts.',
+          suggestedActionType: 'blocker',
+          suggestedTitle: `Verify/order material for ${analysis.project}`,
+          blockerCategory: 'Material',
+        });
+      }
+    }
+  }
+
+  const rank: Record<ErpRedFlagSeverity, number> = {
+    Critical: 0,
+    High: 1,
+    Medium: 2,
+    Low: 3,
+  };
+  return out.sort((a, b) => rank[a.severity] - rank[b.severity]).slice(0, 16);
+}
+
+async function fetchSnapshotRowById(
+  sb: SupabaseClient,
+  snapshotId: string
+): Promise<{ row: ErpSnapshotRow | null; error?: string; status?: number }> {
+  const cleanId = snapshotId.trim();
+  if (!cleanId || cleanId.length > 80) {
+    return { row: null, status: 400, error: 'Invalid snapshotId.' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ERP_DB_QUERY_TIMEOUT_MS);
+  try {
+    const res = await sb
+      .from('erp_daily_snapshots')
+      .select(SNAPSHOT_SELECT_COLS)
+      .eq('id', cleanId)
+      .abortSignal(controller.signal)
+      .maybeSingle();
+    if (res.error) {
+      if (isMissingErpTableError(res.error)) {
+        return {
+          row: null,
+          status: 503,
+          error:
+            'Table erp_daily_snapshots is missing. Run supabase/migrations/erp_insights.sql in Supabase SQL Editor first.',
+        };
+      }
+      return { row: null, status: 502, error: 'Failed to load ERP snapshot from Supabase.' };
+    }
+    if (!res.data) {
+      return { row: null, status: 404, error: 'ERP snapshot not found.' };
+    }
+    return { row: res.data as unknown as ErpSnapshotRow };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      row: null,
+      status: isAbort ? 504 : 502,
+      error: isAbort
+        ? 'Timed out reading ERP snapshot from Supabase.'
+        : 'Unable to read ERP snapshot.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleErpFetchOnly(params: {
+  sb: SupabaseClient;
+  erpConfig: NonNullable<ReturnType<typeof getErpConfigFromEnv>>;
+  rawManualPins: unknown;
+}): Promise<AiHandlerResult> {
+  const { sb, erpConfig, rawManualPins } = params;
+
+  let rawPayloads;
+  let pmContext: PmCrossCheckContext;
+  try {
+    [rawPayloads, pmContext] = await Promise.all([
+      fetchJadanErpRawPayloads(erpConfig),
+      loadPmCrossCheckContext(sb),
+    ]);
+  } catch (err) {
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 502;
+    return {
+      status,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error:
+          err instanceof Error
+            ? redactPotentialApiKeys(err.message)
+            : 'Unable to fetch data from Jadan ERP.',
+      },
+    };
+  }
+
+  const digest = buildCompactErpDigest(rawPayloads);
+  digest.pmCrossCheck = pmContext.summary;
+  const manualPins = sanitizeManualPins(rawManualPins);
+  const pinnedAppointments = extractAutoPinnedAppointments(
+    digest,
+    pmContext.recentWhatsappMessages,
+    manualPins
+  );
+  digest.pinnedAppointments = pinnedAppointments;
+  digest.siteAnalyses = {};
+
+  const fallback = buildFallbackErpInsights(digest, undefined, pmContext.sites, pinnedAppointments);
+  const rawDigestToStore: ErpCompactDigest = {
+    ...digest,
+    pmBriefing: fallback.pmBriefing,
+  };
+
+  const controller = new AbortController();
+  const dbTimer = setTimeout(() => controller.abort(), ERP_DB_QUERY_TIMEOUT_MS);
+  try {
+    const insertRes = await sb
+      .from('erp_daily_snapshots')
+      .insert({
+        snapshot_date: digest.snapshotDate,
+        summary_markdown: fallback.summary_markdown,
+        metrics: digest.metrics,
+        action_items: fallback.action_items,
+        raw_digest: rawDigestToStore,
+      })
+      .select(SNAPSHOT_SELECT_COLS)
+      .abortSignal(controller.signal)
+      .single();
+
+    if (insertRes.error) {
+      if (isMissingErpTableError(insertRes.error)) {
+        return {
+          status: 503,
+          headers: { 'Cache-Control': 'no-store' },
+          body: {
+            error:
+              'Table erp_daily_snapshots is missing. Run supabase/migrations/erp_insights.sql in Supabase SQL Editor first.',
+            schemaReady: false,
+          },
+        };
+      }
+      return {
+        status: 502,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { error: 'Failed to save ERP snapshot into Supabase.' },
+      };
+    }
+
+    const siteNames = digest.activeProjects.map((p) => p.name);
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        schemaReady: true,
+        snapshot: insertRes.data,
+        totalSites: siteNames.length,
+        siteNames,
+        keyPoolSize: parseGeminiApiKeys().length,
+        ...(digest.warnings.length > 0 ? { erpWarnings: digest.warnings } : {}),
+        ...(pmContext.summary.warning ? { crossCheckWarning: pmContext.summary.warning } : {}),
+      },
+    };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      status: isAbort ? 504 : 502,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error: isAbort
+          ? 'Timed out while saving ERP snapshot to Supabase.'
+          : 'Failed to persist ERP snapshot.',
+      },
+    };
+  } finally {
+    clearTimeout(dbTimer);
+  }
+}
+
+async function handleErpAnalyzeSingleSite(params: {
+  sb: SupabaseClient;
+  snapshotId: string;
+  projectName: string;
+  slotHint?: number;
+}): Promise<AiHandlerResult> {
+  const { sb, snapshotId, projectName, slotHint } = params;
+  const loaded = await fetchSnapshotRowById(sb, snapshotId);
+  if (!loaded.row) {
+    return {
+      status: loaded.status ?? 404,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: loaded.error ?? 'ERP snapshot not found.' },
+    };
+  }
+
+  const digest = loaded.row.raw_digest;
+  const targetNorm = normalizeNameForMatch(projectName);
+  const project: ErpDigestProject | undefined = digest.activeProjects.find(
+    (p) => normalizeNameForMatch(p.name) === targetNorm
+  );
+  if (!project) {
+    return {
+      status: 404,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: `Project "${projectName}" was not found in snapshot.` },
+    };
+  }
+
+  // Gather last 3 full DSRs for this site (fall back to lastSiteReports single entry if legacy snapshot)
+  const historyMap = digest.siteReportHistories ?? {};
+  const matchedHistKey =
+    Object.keys(historyMap).find((k) => normalizeNameForMatch(k) === targetNorm) ?? '';
+  let siteHistory: ErpSiteReportEntry[] = matchedHistKey ? historyMap[matchedHistKey] ?? [] : [];
+  if (siteHistory.length === 0) {
+    const single = (digest.lastSiteReports ?? []).find(
+      (r) => normalizeNameForMatch(r.project) === targetNorm
+    );
+    if (single) {
+      siteHistory = [
+        {
+          id: `legacy-${targetNorm.slice(0, 12)}`,
+          date: single.lastReportDate,
+          daysSinceSnapshot: single.daysSinceLastReport ?? 0,
+          status: single.status,
+          weather: single.weather,
+          manpowerNote: single.manpowerNote,
+          ...(single.manpower ? { manpower: single.manpower } : {}),
+          workCompleted: single.workItems ?? [],
+          workPlanToday: single.workPlanToday ?? [],
+          workPlanTomorrow: single.workPlanTomorrow ?? [],
+          materialStock: single.materialStock ?? [],
+          receivedItems: single.receivedItems ?? [],
+          consumedItems: single.consumedItems ?? [],
+          receivedSummary: single.receivedSummary ?? '',
+          consumedSummary: single.consumedSummary ?? '',
+          requirementItems: single.requirementItems ?? [],
+          problems: single.problems ?? '',
+          decisions: single.decisions ?? '',
+          reviewNote: single.reviewNote ?? '',
+          rawFallbackText: single.rawFallbackText ?? '',
+        },
+      ];
+    }
+  }
+
+  const pmContext = await loadPmCrossCheckContext(sb);
+  const fallback = buildDeterministicSiteAnalysis(project, siteHistory, digest, pmContext.sites);
+  const sitePmContext = filterPmContextForProject(pmContext, project.name, fallback.siteId);
+
+  let siteAnalysis: ErpSiteAnalysis = fallback;
+  let modelUsed = 'deterministic';
+  let slotIndex = 0;
+  let aiWarning: string | undefined;
+
+  const apiKeys = parseGeminiApiKeys();
+  if (apiKeys.length === 0) {
+    aiWarning = 'GEMINI_API_KEY is not configured; used deterministic SOP analysis.';
+  } else {
+    try {
+      const [{ settings: appSettings }, keyState] = await Promise.all([
+        loadServerAppSettings(sb),
+        getWorkingAiKeyStateFromDb(sb, apiKeys.length),
+      ]);
+      const model = resolveCostEfficientModel(appSettings.model || process.env.AI_MODEL);
+      const startIndex =
+        typeof slotHint === 'number' && Number.isFinite(slotHint)
+          ? Math.abs(Math.floor(slotHint)) % apiKeys.length
+          : keyState.activeIndex;
+      slotIndex = startIndex;
+
+      const promptInput = [
+        `TODAY_DATE: ${digest.snapshotDate}`,
+        `PROJECT: ${JSON.stringify({
+          name: project.name,
+          code: project.code,
+          location: project.location,
+          engineer: project.engineer,
+          targetDate: project.targetDate,
+        })}`,
+        `SITE_REPORTS_LAST_3_JSON:\n${JSON.stringify(siteHistory.slice(0, 3))}`,
+        `JCG_SOP_REFERENCE:\n${buildJcgSopReferenceText()}`,
+        `PM_COMMAND_SITE_CONTEXT:\n${JSON.stringify(sitePmContext)}`,
+      ].join('\n\n');
+
+      const {
+        result: interaction,
+        modelUsed: resolvedModel,
+        slotIndex: resolvedSlotIndex,
+      } = await executeWithModelFallback({
+        primaryModel: model,
+        keys: apiKeys,
+        dbActiveIndex: startIndex,
+        dbCooldowns: keyState.cooldowns,
+        onWorkingIndexChange: (newIdx, cooldowns) => {
+          if (typeof slotHint !== 'number') {
+            return persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns);
+          }
+          return Promise.resolve();
+        },
+        onCooldownChange: (cooldowns, curIdx) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+        totalTimeoutMs: 36_000,
+        sameModelPerAttemptTimeoutMs: 20_000,
+        fallbackReserveMs: 14_000,
+        fallbackPerAttemptTimeoutMs: 14_000,
+        coolDownOnlyKeyErrors: true,
+        label: `erp-site:${project.code || project.name.slice(0, 12)}`,
+        run: (ai, signal, meta) => {
+          const generationConfig = getGenerationConfigForModel(meta.model);
+          return ai.interactions.create(
+            {
+              model: meta.model,
+              input: promptInput,
+              system_instruction: PER_SITE_SYSTEM_INSTRUCTION,
+              ...(generationConfig ? { generation_config: generationConfig } : {}),
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: PER_SITE_ANALYSIS_JSON_SCHEMA as unknown as Record<string, unknown>,
+              },
+              store: false,
+            },
+            buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
+          );
+        },
+      });
+
+      modelUsed = resolvedModel;
+      slotIndex = resolvedSlotIndex;
+
+      const rawText = interaction.output_text?.trim();
+      if (rawText) {
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        siteAnalysis = sanitizeSiteAnalysis(parsed, fallback, resolvedModel);
+      } else {
+        aiWarning = `Empty AI response for ${project.name}; saved deterministic SOP analysis.`;
+      }
+    } catch (err) {
+      aiWarning =
+        err instanceof GeminiKeyPoolExhaustedError
+          ? err.message
+          : err instanceof Error
+            ? redactPotentialApiKeys(err.message).slice(0, 180)
+            : `AI unavailable for ${project.name}; saved deterministic analysis.`;
+    }
+  }
+
+  // Merge safely into fresh raw_digest (retry once if sibling parallel worker updated concurrently)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const fresh = await fetchSnapshotRowById(sb, snapshotId);
+    if (!fresh.row) break;
+    const freshDigest: ErpCompactDigest = { ...fresh.row.raw_digest };
+    const nextAnalyses: Record<string, ErpSiteAnalysis> = {
+      ...(freshDigest.siteAnalyses ?? {}),
+      [project.name]: siteAnalysis,
+    };
+    freshDigest.siteAnalyses = nextAnalyses;
+
+    if (freshDigest.pmBriefing) {
+      const updatedPlan = buildSitePlanFromAnalysis(siteAnalysis);
+      const existingPlans = freshDigest.pmBriefing.sitePlans ?? [];
+      const idx = existingPlans.findIndex(
+        (p) => normalizeNameForMatch(p.project) === targetNorm
+      );
+      const nextPlans = [...existingPlans];
+      if (idx >= 0) nextPlans[idx] = updatedPlan;
+      else nextPlans.push(updatedPlan);
+      freshDigest.pmBriefing = {
+        ...freshDigest.pmBriefing,
+        sitePlans: nextPlans,
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ERP_DB_QUERY_TIMEOUT_MS);
+    try {
+      const upd = await sb
+        .from('erp_daily_snapshots')
+        .update({ raw_digest: freshDigest })
+        .eq('id', snapshotId)
+        .abortSignal(controller.signal);
+      if (!upd.error) break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    body: {
+      ok: true,
+      snapshotId,
+      projectName: project.name,
+      siteAnalysis,
+      modelUsed,
+      slotIndex,
+      ...(aiWarning ? { aiWarning } : {}),
+    },
+  };
+}
+
+async function handleErpFinalizeDispatch(params: {
+  sb: SupabaseClient;
+  snapshotId: string;
+  rawManualPins: unknown;
+  rawClientAnalyses: unknown;
+}): Promise<AiHandlerResult> {
+  const { sb, snapshotId, rawManualPins, rawClientAnalyses } = params;
+  const loaded = await fetchSnapshotRowById(sb, snapshotId);
+  if (!loaded.row) {
+    return {
+      status: loaded.status ?? 404,
+      headers: { 'Cache-Control': 'no-store' },
+      body: { error: loaded.error ?? 'ERP snapshot not found.' },
+    };
+  }
+
+  const pmContext = await loadPmCrossCheckContext(sb);
+  const digest: ErpCompactDigest = { ...loaded.row.raw_digest };
+
+  // Merge any client-passed analyses if newer (guard against parallel worker write race)
+  const mergedAnalyses: Record<string, ErpSiteAnalysis> = {
+    ...(digest.siteAnalyses ?? {}),
+  };
+  if (rawClientAnalyses && typeof rawClientAnalyses === 'object' && !Array.isArray(rawClientAnalyses)) {
+    const activeByNorm = new Map(
+      digest.activeProjects.map((p) => [normalizeNameForMatch(p.name), p])
+    );
+    for (const [k, val] of Object.entries(rawClientAnalyses as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const proj = activeByNorm.get(normalizeNameForMatch(k));
+      if (!proj) continue;
+      const v = val as Record<string, unknown>;
+      const existing = mergedAnalyses[proj.name];
+      const incomingAt = typeof v.analyzedAt === 'string' ? v.analyzedAt : '';
+      if (!existing || (incomingAt && incomingAt > existing.analyzedAt)) {
+        const hist = digest.siteReportHistories?.[proj.name] ?? [];
+        const fb = buildDeterministicSiteAnalysis(proj, hist, digest, pmContext.sites);
+        mergedAnalyses[proj.name] = sanitizeSiteAnalysis(
+          v,
+          fb,
+          typeof v.modelUsed === 'string' ? v.modelUsed : 'client-sync'
+        );
+      }
+    }
+  }
+  digest.siteAnalyses = mergedAnalyses;
+
+  const manualPins = sanitizeManualPins(rawManualPins);
+  const pinnedAppointments = extractAutoPinnedAppointments(
+    digest,
+    pmContext.recentWhatsappMessages,
+    manualPins
+  );
+  digest.pinnedAppointments = pinnedAppointments;
+
+  // Build deterministic baseline enriched with per-site analyses
+  const enrichedPlans = buildEnrichedSitePlansFromAnalyses(digest, pmContext.sites);
+  const baseFallback = buildFallbackErpInsights(digest, undefined, pmContext.sites, pinnedAppointments);
+  const enrichedDispatches = buildDeterministicEngineerDispatches(
+    digest,
+    enrichedPlans,
+    pinnedAppointments,
+    pmContext.sites
+  );
+  const enrichedRedFlags = enrichRedFlagsFromSiteAnalyses(
+    baseFallback.pmBriefing.redFlags,
+    mergedAnalyses,
+    digest.snapshotDate
+  );
+
+  // Add shortage/tight material items from siteAnalyses into procurement list
+  const extraProcItems: ErpProcurementItem[] = [];
+  for (const a of Object.values(mergedAnalyses)) {
+    if (a.materialCheck.status === 'Shortage' || a.materialCheck.status === 'Tight') {
+      extraProcItems.push({
+        item: a.materialCheck.keyQuantities[0] || 'Site materials',
+        project: a.project,
+        reason: a.materialCheck.summary,
+        urgency: a.materialCheck.status === 'Shortage' ? 'Critical' : 'Medium',
+      });
+    }
+  }
+  const combinedProcItems = [
+    ...baseFallback.pmBriefing.procurementList.urgentItems,
+    ...extraProcItems.slice(0, 6),
+  ].slice(0, 12);
+
+  const enrichedFallbackBriefing: ErpPmBriefing = {
+    ...baseFallback.pmBriefing,
+    sitePlans: enrichedPlans,
+    engineerDispatches: enrichedDispatches,
+    engineerDirectives: deriveEngineerDirectivesFromDispatches(
+      enrichedDispatches,
+      baseFallback.pmBriefing.engineerDirectives
+    ),
+    redFlags: enrichedRedFlags,
+    procurementList: {
+      ...baseFallback.pmBriefing.procurementList,
+      urgentItems: combinedProcItems,
+    },
+  };
+
+  let summaryMarkdown = baseFallback.summary_markdown;
+  let actionItems: ErpActionItem[] = baseFallback.action_items;
+  let pmBriefing: ErpPmBriefing = enrichedFallbackBriefing;
+  let modelUsed: string | undefined;
+  let fallbackUsed = false;
+  let aiWarning: string | undefined;
+
+  const apiKeys = parseGeminiApiKeys();
+  if (apiKeys.length === 0) {
+    aiWarning = 'GEMINI_API_KEY is not configured; built schedule directly from per-site analyses.';
+  } else {
+    try {
+      const [{ settings: appSettings }, keyState] = await Promise.all([
+        loadServerAppSettings(sb),
+        getWorkingAiKeyStateFromDb(sb, apiKeys.length),
+      ]);
+      const model = resolveCostEfficientModel(appSettings.model || process.env.AI_MODEL);
+
+      const projectsByEngineer: Record<string, Array<{ name: string; location: string; cluster: string }>> = {};
+      for (const p of digest.activeProjects) {
+        const eng = p.engineer.trim() || 'Unassigned';
+        if (!projectsByEngineer[eng]) projectsByEngineer[eng] = [];
+        projectsByEngineer[eng].push({
+          name: p.name,
+          location: p.location,
+          cluster: normalizeLocationCluster(p.location, p.name),
+        });
+      }
+
+      // Lightweight synthesis input: ONLY compact analyzed site summaries (zero raw DSR dumps!)
+      const compactAnalyzedSites = digest.activeProjects.map((p) => {
+        const a = mergedAnalyses[p.name];
+        if (!a) {
+          return {
+            project: p.name,
+            eng: p.engineer,
+            loc: p.location,
+            analyzed: false,
+            todayMissing: true,
+          };
+        }
+        return {
+          project: a.project,
+          eng: a.engineer,
+          loc: a.location,
+          priority: a.priorityTag,
+          lastDate: a.latestReportDate,
+          daysAgo: a.daysSinceLastReport,
+          todayMissing: a.isTodayDsrMissing,
+          headline: a.headline,
+          shifted: a.shiftedInterpretation.slice(0, 140),
+          concrete: a.concreteDetected.detected ? a.concreteDetected.elementLabel || 'Yes' : 'No',
+          stock: `${a.materialCheck.status}: ${a.materialCheck.summary.slice(0, 90)}`,
+          sop: a.matchedSopCodes.slice(0, 3),
+          topChecks: a.checklist.slice(0, 2).map((c) => `[${c.source}] ${c.text.slice(0, 90)}`),
+        };
+      });
+
+      const promptInput = [
+        `SNAPSHOT_DATE: ${digest.snapshotDate}`,
+        `ACTIVE_PROJECTS_BY_ENGINEER_JSON:\n${JSON.stringify(projectsByEngineer)}`,
+        `PINNED_APPOINTMENTS_JSON:\n${JSON.stringify(pinnedAppointments)}`,
+        `ANALYZED_SITE_SUMMARIES_JSON:\n${JSON.stringify(compactAnalyzedSites)}`,
+        `METRICS_AND_APPROVALS:\n${JSON.stringify({
+          metrics: digest.metrics,
+          awaitingPm: digest.awaitingPmRecords.slice(0, 10).map((r) => ({
+            ref: r.reference,
+            project: r.project,
+            reason: r.approvalReason,
+          })),
+          lowStock: digest.lowStockMaterials.slice(0, 10).map((m) => ({
+            name: m.name,
+            total: m.total,
+            min: m.minimum,
+            unit: m.unit,
+          })),
+          transfersWaiting: digest.metrics.transfersWaiting,
+        })}`,
+        `PM_COMMAND_SITES_JSON:\n${JSON.stringify(pmContext.sites)}`,
+      ].join('\n\n');
+
+      const {
+        result: interaction,
+        modelUsed: resolvedModel,
+        fallbackUsed: didFallback,
+      } = await executeWithModelFallback({
+        primaryModel: model,
+        keys: apiKeys,
+        dbActiveIndex: keyState.activeIndex,
+        dbCooldowns: keyState.cooldowns,
+        onWorkingIndexChange: (newIdx, cooldowns) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, newIdx, apiKeys.length, cooldowns),
+        onCooldownChange: (cooldowns, curIdx) =>
+          persistWorkingAiKeyIndexNonBlocking(sb, curIdx, apiKeys.length, cooldowns),
+        totalTimeoutMs: 42_000,
+        sameModelPerAttemptTimeoutMs: 24_000,
+        fallbackReserveMs: 18_000,
+        fallbackPerAttemptTimeoutMs: 18_000,
+        coolDownOnlyKeyErrors: true,
+        label: 'erp-finalize',
+        run: (ai, signal, meta) => {
+          const generationConfig = getGenerationConfigForModel(meta.model);
+          return ai.interactions.create(
+            {
+              model: meta.model,
+              input: promptInput,
+              system_instruction: ERP_SYSTEM_INSTRUCTION,
+              ...(generationConfig ? { generation_config: generationConfig } : {}),
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: ERP_INSIGHTS_JSON_SCHEMA as unknown as Record<string, unknown>,
+              },
+              store: false,
+            },
+            buildGeminiInteractionRequestOptions(signal, meta.attemptTimeoutMs)
+          );
+        },
+      });
+
+      modelUsed = resolvedModel;
+      fallbackUsed = didFallback;
+      const rawText = interaction.output_text?.trim();
+      if (rawText) {
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        if (typeof parsed.summary_markdown === 'string' && parsed.summary_markdown.trim()) {
+          summaryMarkdown = parsed.summary_markdown.trim().slice(0, 8_000);
+        }
+        const sanitizedItems = sanitizeActionItems(parsed.action_items);
+        if (sanitizedItems.length > 0) actionItems = sanitizedItems;
+
+        const sanitized = sanitizePmBriefing(
+          parsed,
+          digest,
+          enrichedFallbackBriefing,
+          pmContext.sites,
+          pinnedAppointments
+        );
+        // Preserve rich per-site analyses inside sitePlans!
+        pmBriefing = {
+          ...sanitized,
+          sitePlans: enrichedPlans,
+        };
+      }
+    } catch (err) {
+      aiWarning =
+        err instanceof GeminiKeyPoolExhaustedError
+          ? err.message
+          : err instanceof Error
+            ? redactPotentialApiKeys(err.message).slice(0, 180)
+            : 'Final schedule AI synthesis failed; built route directly from per-site analyses.';
+    }
+  }
+
+  const finalDigest: ErpCompactDigest = {
+    ...digest,
+    pmBriefing,
+  };
+
+  const controller = new AbortController();
+  const dbTimer = setTimeout(() => controller.abort(), ERP_DB_QUERY_TIMEOUT_MS);
+  try {
+    const updRes = await sb
+      .from('erp_daily_snapshots')
+      .update({
+        summary_markdown: summaryMarkdown,
+        action_items: actionItems,
+        raw_digest: finalDigest,
+      })
+      .eq('id', snapshotId)
+      .select(SNAPSHOT_SELECT_COLS)
+      .abortSignal(controller.signal)
+      .single();
+
+    if (updRes.error) {
+      return {
+        status: 502,
+        headers: { 'Cache-Control': 'no-store' },
+        body: { error: 'Failed to save finalized ERP schedule to Supabase.' },
+      };
+    }
+
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        schemaReady: true,
+        snapshot: updRes.data,
+        ...(modelUsed ? { modelUsed, fallbackUsed } : {}),
+        ...(aiWarning ? { aiWarning } : {}),
+      },
+    };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      status: isAbort ? 504 : 502,
+      headers: { 'Cache-Control': 'no-store' },
+      body: {
+        error: isAbort
+          ? 'Timed out while saving finalized ERP schedule.'
+          : 'Failed to persist finalized ERP schedule.',
       },
     };
   } finally {

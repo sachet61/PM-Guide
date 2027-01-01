@@ -107,6 +107,95 @@ export interface ErpRedFlag {
   suggestedCastDate?: string;
 }
 
+export interface ErpManpowerBreakdown {
+  total?: number;
+  skilled?: number;
+  unskilled?: number;
+  details: string;
+}
+
+export interface ErpSiteReportEntry {
+  id: string;
+  date: string;
+  daysSinceSnapshot: number | null;
+  status: string;
+  weather: string;
+  manpowerNote: string;
+  manpower?: ErpManpowerBreakdown;
+  workCompleted: string[];
+  workPlanToday: string[];
+  workPlanTomorrow: string[];
+  materialStock: string[];
+  receivedItems: string[];
+  consumedItems: string[];
+  requirementItems: string[];
+  receivedSummary: string;
+  consumedSummary: string;
+  problems: string;
+  decisions: string;
+  reviewNote: string;
+  rawFallbackText?: string;
+}
+
+export interface ErpSiteAnalysisChecklistItem {
+  source: 'SOP' | 'AI Advice';
+  sopCode?: string;
+  text: string;
+}
+
+export interface ErpSiteAnalysisWatchOut {
+  source: 'SOP' | 'AI Advice';
+  text: string;
+}
+
+export interface ErpSiteMaterialCheck {
+  status: 'Sufficient' | 'Tight' | 'Shortage' | 'Unknown';
+  summary: string;
+  keyQuantities: string[];
+}
+
+export interface ErpSiteConcreteDetected {
+  detected: boolean;
+  elementType?: 'Slab' | 'Staircase' | 'Column/Beam' | 'Wall/Plaster' | 'Beam-Wall Joint';
+  elementLabel?: string;
+  estimatedCastDate?: string;
+  summary: string;
+}
+
+export interface ErpSiteSuggestedAction {
+  type: ErpSuggestedActionType;
+  title: string;
+  reason?: string;
+  blockerCategory?: 'Drawing' | 'Material' | 'Machine' | 'Safety' | 'Client' | 'Neighbor' | 'General';
+  elementType?: 'Slab' | 'Staircase' | 'Column/Beam' | 'Wall/Plaster' | 'Beam-Wall Joint';
+  elementLabel?: string;
+  castDate?: string;
+}
+
+export interface ErpSiteAnalysis {
+  project: string;
+  siteId: string;
+  engineer: string;
+  location: string;
+  analyzedAt: string;
+  modelUsed: string;
+  sourceReportDates: string[];
+  latestReportDate: string | null;
+  daysSinceLastReport: number | null;
+  isTodayDsrMissing: boolean;
+  shiftedInterpretation: string;
+  headline: string;
+  priorityTag: ErpDispatchPriority;
+  stageSummary: string;
+  matchedSopCodes: string[];
+  concreteDetected: ErpSiteConcreteDetected;
+  materialCheck: ErpSiteMaterialCheck;
+  checklist: ErpSiteAnalysisChecklistItem[];
+  watchOuts: ErpSiteAnalysisWatchOut[];
+  engineerDirective: string;
+  suggestedActions: ErpSiteSuggestedAction[];
+}
+
 export interface ErpDigestLastSiteReport {
   project: string;
   code: string;
@@ -118,13 +207,20 @@ export interface ErpDigestLastSiteReport {
   status: string;
   weather: string;
   manpowerNote: string;
+  manpower?: ErpManpowerBreakdown;
   workItems: string[];
+  workPlanToday?: string[];
+  workPlanTomorrow?: string[];
+  materialStock?: string[];
+  receivedItems?: string[];
+  consumedItems?: string[];
   receivedSummary: string;
   consumedSummary: string;
   requirementItems: string[];
   problems: string;
   decisions: string;
   reviewNote: string;
+  rawFallbackText?: string;
 }
 
 export interface ErpSitePlan {
@@ -354,6 +450,8 @@ export interface ErpCompactDigest {
   activeProjects: ErpDigestProject[];
   reports: ErpDigestReport[];
   lastSiteReports?: ErpDigestLastSiteReport[];
+  siteReportHistories?: Record<string, ErpSiteReportEntry[]>;
+  siteAnalyses?: Record<string, ErpSiteAnalysis>;
   missingTodayReports?: ErpDigestMissingReport[];
   sevenDayTrends?: ErpDigestProjectTrend[];
   reportDiagnostics?: ErpReportDiagnostics;
@@ -762,6 +860,155 @@ function summarizeReportRows(val: unknown, maxItems = 6, maxTotalLen = 220): str
   return `${items.join('; ')}${extra}`.slice(0, maxTotalLen);
 }
 
+function extractManpowerBreakdown(obj: Record<string, unknown>): {
+  manpowerNote: string;
+  manpower?: ErpManpowerBreakdown;
+} {
+  const rawMp = obj.manpower ?? obj.manpowerBreakdown ?? obj.manpower_breakdown ?? obj.labor;
+  const noteStr = asStr(obj.manpowerNote ?? obj.manpower_note ?? obj.laborSummary ?? obj.labourSummary, 160);
+  if (rawMp && typeof rawMp === 'object' && !Array.isArray(rawMp)) {
+    const mpObj = asRecord(rawMp);
+    const total = Number.isFinite(Number(mpObj.total)) ? Number(mpObj.total) : undefined;
+    const skilled = Number.isFinite(Number(mpObj.skilled)) ? Number(mpObj.skilled) : undefined;
+    const unskilled = Number.isFinite(Number(mpObj.unskilled)) ? Number(mpObj.unskilled) : undefined;
+    const details = asStr(mpObj.details ?? mpObj.note ?? mpObj.summary ?? noteStr, 140);
+    const parts: string[] = [];
+    if (total !== undefined) parts.push(`Total ${total}`);
+    if (skilled !== undefined) parts.push(`Skilled ${skilled}`);
+    if (unskilled !== undefined) parts.push(`Unskilled ${unskilled}`);
+    if (details) parts.push(details);
+    return {
+      manpowerNote: parts.join(' · ').slice(0, 160),
+      manpower: {
+        ...(total !== undefined ? { total } : {}),
+        ...(skilled !== undefined ? { skilled } : {}),
+        ...(unskilled !== undefined ? { unskilled } : {}),
+        details,
+      },
+    };
+  }
+  const directSkilled = Number(obj.skilled ?? obj.skilledCount ?? obj.skilled_count);
+  const directUnskilled = Number(obj.unskilled ?? obj.unskilledCount ?? obj.unskilled_count);
+  const directTotal = Number(
+    obj.manpowerTotal ?? obj.manpower_total ?? (typeof rawMp === 'number' || typeof rawMp === 'string' ? rawMp : NaN)
+  );
+  const hasNums =
+    Number.isFinite(directTotal) || Number.isFinite(directSkilled) || Number.isFinite(directUnskilled);
+  const rawStr = typeof rawMp === 'string' ? rawMp.trim().slice(0, 160) : '';
+  const combinedNote = noteStr || rawStr || (hasNums ? [
+    Number.isFinite(directTotal) ? `Total ${directTotal}` : '',
+    Number.isFinite(directSkilled) ? `Skilled ${directSkilled}` : '',
+    Number.isFinite(directUnskilled) ? `Unskilled ${directUnskilled}` : '',
+  ].filter(Boolean).join(' · ') : '');
+
+  if (hasNums) {
+    return {
+      manpowerNote: combinedNote.slice(0, 160),
+      manpower: {
+        ...(Number.isFinite(directTotal) ? { total: directTotal } : {}),
+        ...(Number.isFinite(directSkilled) ? { skilled: directSkilled } : {}),
+        ...(Number.isFinite(directUnskilled) ? { unskilled: directUnskilled } : {}),
+        details: noteStr || (typeof rawMp === 'string' && !Number.isFinite(Number(rawMp)) ? rawMp.slice(0, 120) : ''),
+      },
+    };
+  }
+  return { manpowerNote: combinedNote.slice(0, 160) };
+}
+
+function extractFlexibleLineItems(val: unknown, maxItems = 14, maxItemLen = 100): string[] {
+  if (!val) return [];
+  if (typeof val === 'string') {
+    return val
+      .split(/\r?\n|;+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, maxItems)
+      .map((s) => s.slice(0, maxItemLen));
+  }
+  if (Array.isArray(val)) {
+    return extractRowLabelList(val, maxItems, maxItemLen);
+  }
+  if (typeof val === 'object') {
+    // Handle object maps like { "OPC cement": "42 bags", "Sand": "3 tip" }
+    const entries: string[] = [];
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v === null || v === undefined || v === '') continue;
+      if (typeof v === 'object') {
+        const sub = formatSingleReportRow(v, maxItemLen);
+        if (sub) entries.push(sub.includes(k) ? sub : `${k}: ${sub}`.slice(0, maxItemLen));
+      } else {
+        const vs = String(v).trim();
+        if (vs) entries.push(`${k} = ${vs}`.slice(0, maxItemLen));
+      }
+      if (entries.length >= maxItems) break;
+    }
+    return entries;
+  }
+  return [];
+}
+
+const KNOWN_SKIPPED_FALLBACK_KEYS = new Set([
+  'id', 'uuid', '_id', 'projectId', 'project_id', 'siteId', 'site_id', 'code', 'projectCode', 'project_code',
+  'project', 'projectName', 'project_name', 'site', 'siteName', 'site_name', 'engineer', 'engineerName', 'engineer_name',
+  'date', 'reportDate', 'report_date', 'dsrDate', 'dsr_date', 'entryDate', 'entry_date', 'submittedAt', 'submitted_at',
+  'approvedAtPrecise', 'approved_at', 'createdAt', 'created_at', 'updatedAt', 'updated_at', 'deleted', 'isDeleted', 'is_deleted',
+  'status', 'approvalStatus', 'reportStatus', 'weather',
+  'workItems', 'work_items', 'works', 'workDone', 'work_done', 'workCompleted', 'work_completed', 'workCompletedYesterday', 'work_completed_yesterday', 'completedWork', 'completed_work', 'activities', 'tasks',
+  'workPlanToday', 'work_plan_today', 'todayPlan', 'today_plan', 'planToday', 'plan_today', 'todaysPlan', 'plannedToday', 'planForToday', 'workPlanForToday',
+  'workPlanTomorrow', 'work_plan_tomorrow', 'tomorrowPlan', 'tomorrow_plan', 'planTomorrow', 'plan_tomorrow', 'tomorrowsPlan', 'plannedTomorrow', 'planForTomorrow', 'workPlanForTomorrow',
+  'materialStock', 'material_stock', 'stockRows', 'stock_rows', 'stockItems', 'siteStock', 'currentStock', 'materialsStock', 'stock',
+  'receivedRows', 'received_rows', 'materialsReceived', 'materials_received', 'receivedYesterday', 'materials_received_yesterday',
+  'consumedRows', 'consumed_rows', 'materialsConsumed', 'materials_consumed', 'usedRows',
+  'requirementRows', 'requirement_rows', 'requirements',
+  'problems', 'issues', 'challenges', 'blockers', 'decisions', 'remarks', 'notes',
+  'manpower', 'manpowerNote', 'manpower_note', 'manpowerBreakdown', 'manpower_breakdown', 'labor', 'laborSummary', 'labourSummary',
+  'skilled', 'skilledCount', 'skilled_count', 'unskilled', 'unskilledCount', 'unskilled_count', 'manpowerTotal', 'manpower_total',
+  'reviewNote', 'review_note', 'pmNote',
+  'photos', 'images', 'attachments', 'files', 'signature', 'signatures', 'token', 'cookie', 'password', 'secret', 'apiKey',
+]);
+
+function extractRawFallbackText(obj: Record<string, unknown>, maxLen = 900): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (KNOWN_SKIPPED_FALLBACK_KEYS.has(k)) continue;
+    if (/photo|image|attachment|file|url|avatar|token|secret|cookie|password|signature|base64/i.test(k)) {
+      continue;
+    }
+    if (v === null || v === undefined || v === '' || v === false) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    let rendered = '';
+    if (typeof v === 'string') {
+      rendered = v.replace(/https?:\/\/\S+/g, '[link]').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      rendered = String(v);
+    } else if (Array.isArray(v)) {
+      rendered = extractFlexibleLineItems(v, 8, 80).join('; ');
+    } else if (typeof v === 'object') {
+      rendered = extractFlexibleLineItems(v, 8, 80).join('; ');
+    }
+    if (!rendered || rendered.length < 2) continue;
+    if (rendered.length > 260) rendered = `${rendered.slice(0, 260)}...`;
+    parts.push(`${k}: ${rendered}`);
+    if (parts.join(' | ').length >= maxLen) break;
+  }
+  return parts.join(' | ').slice(0, maxLen);
+}
+
+function scoreReportRichness(e: ErpSiteReportEntry): number {
+  return (
+    e.workCompleted.length +
+    e.workPlanToday.length * 2 +
+    e.workPlanTomorrow.length +
+    e.materialStock.length +
+    e.receivedItems.length +
+    e.consumedItems.length +
+    e.requirementItems.length +
+    (e.problems ? 2 : 0) +
+    (e.decisions ? 1 : 0) +
+    (e.rawFallbackText ? 1 : 0)
+  );
+}
+
 function diffDaysISO(fromDateISO: string, toDateISO: string): number | null {
   const fromMs = Date.parse(`${fromDateISO}T00:00:00Z`);
   const toMs = Date.parse(`${toDateISO}T00:00:00Z`);
@@ -891,22 +1138,7 @@ export function buildCompactErpDigest(
   const candidateReports: Array<{ sortKey: string; report: ErpDigestReport }> = [];
   const todayReportedKeys = new Set<string>();
   const lastReportDateByKey = new Map<string, string>();
-  const latestReportByKey = new Map<
-    string,
-    {
-      date: string;
-      status: string;
-      weather: string;
-      manpowerNote: string;
-      workItems: string[];
-      receivedSummary: string;
-      consumedSummary: string;
-      requirementItems: string[];
-      problems: string;
-      decisions: string;
-      reviewNote: string;
-    }
-  >();
+  const reportHistoryByKey = new Map<string, ErpSiteReportEntry[]>();
   const trendBuckets = new Map<string, { project: string; engineer: string; days: ErpDigestReportTrendDay[] }>();
 
   const recordProjectDate = (key: string, dateStr: string) => {
@@ -986,29 +1218,90 @@ export function buildCompactErpDigest(
       }
     }
 
-    const workItems = extractRowLabelList(
-      obj.workItems ?? obj.work_items ?? obj.works ?? obj.workDone ?? obj.work_done ?? obj.activities ?? obj.tasks,
+    const workItems = extractFlexibleLineItems(
+      obj.workItems ??
+        obj.work_items ??
+        obj.workCompletedYesterday ??
+        obj.work_completed_yesterday ??
+        obj.workCompleted ??
+        obj.work_completed ??
+        obj.completedWork ??
+        obj.completed_work ??
+        obj.works ??
+        obj.workDone ??
+        obj.work_done ??
+        obj.activities ??
+        obj.tasks,
+      10,
+      100
+    );
+    const workPlanToday = extractFlexibleLineItems(
+      obj.workPlanToday ??
+        obj.work_plan_today ??
+        obj.todayPlan ??
+        obj.today_plan ??
+        obj.planToday ??
+        obj.plan_today ??
+        obj.todaysPlan ??
+        obj.plannedToday ??
+        obj.planForToday ??
+        obj.workPlanForToday,
+      10,
+      110
+    );
+    const workPlanTomorrow = extractFlexibleLineItems(
+      obj.workPlanTomorrow ??
+        obj.work_plan_tomorrow ??
+        obj.tomorrowPlan ??
+        obj.tomorrow_plan ??
+        obj.planTomorrow ??
+        obj.plan_tomorrow ??
+        obj.tomorrowsPlan ??
+        obj.plannedTomorrow ??
+        obj.planForTomorrow ??
+        obj.workPlanForTomorrow,
       8,
-      80
+      110
     );
-    const receivedSummary = summarizeReportRows(
-      obj.receivedRows ?? obj.received_rows ?? obj.materialsReceived ?? obj.materials_received,
-      6,
-      200
+    const materialStock = extractFlexibleLineItems(
+      obj.materialStock ??
+        obj.material_stock ??
+        obj.stockRows ??
+        obj.stock_rows ??
+        obj.stockItems ??
+        obj.siteStock ??
+        obj.currentStock ??
+        obj.materialsStock ??
+        obj.stock,
+      18,
+      90
     );
-    const consumedSummary = summarizeReportRows(
-      obj.consumedRows ?? obj.consumed_rows ?? obj.materialsConsumed ?? obj.materials_consumed,
-      6,
-      200
-    );
+    const receivedSrc =
+      obj.receivedRows ??
+      obj.received_rows ??
+      obj.materialsReceived ??
+      obj.materials_received ??
+      obj.receivedYesterday ??
+      obj.materials_received_yesterday;
+    const receivedItems = extractFlexibleLineItems(receivedSrc, 12, 90);
+    const receivedSummary = summarizeReportRows(receivedSrc, 6, 200);
+    const consumedSrc =
+      obj.consumedRows ??
+      obj.consumed_rows ??
+      obj.materialsConsumed ??
+      obj.materials_consumed ??
+      obj.usedRows;
+    const consumedItems = extractFlexibleLineItems(consumedSrc, 12, 90);
+    const consumedSummary = summarizeReportRows(consumedSrc, 6, 200);
     const reqSource = obj.requirementRows ?? obj.requirement_rows ?? obj.requirements;
-    const requirementItems = extractRowLabelList(reqSource, 8, 72);
-    const reqCount = asArray(reqSource).length;
-    const problems = compactValueToText(obj.problems ?? obj.issues ?? obj.challenges ?? obj.blockers, 200);
-    const decisions = compactValueToText(obj.decisions ?? obj.remarks ?? obj.notes, 180);
-    const manpowerNote = asStr(obj.manpowerNote ?? obj.manpower_note ?? obj.manpower ?? obj.laborSummary, 120);
-    const reviewNote = asStr(obj.reviewNote ?? obj.review_note ?? obj.pmNote, 140);
+    const requirementItems = extractFlexibleLineItems(reqSource, 10, 90);
+    const reqCount = Array.isArray(reqSource) ? reqSource.length : requirementItems.length;
+    const problems = compactValueToText(obj.problems ?? obj.issues ?? obj.challenges ?? obj.blockers, 260);
+    const decisions = compactValueToText(obj.decisions ?? obj.remarks ?? obj.notes, 240);
+    const { manpowerNote, manpower } = extractManpowerBreakdown(obj);
+    const reviewNote = asStr(obj.reviewNote ?? obj.review_note ?? obj.pmNote, 180);
     const weather = asStr(obj.weather, 40);
+    const rawFallbackText = extractRawFallbackText(obj, 900);
 
     if (dateStr) {
       if (rawProjectId) recordProjectDate(rawProjectId, dateStr);
@@ -1024,40 +1317,48 @@ export function buildCompactErpDigest(
         if (projectName) todayReportedKeys.add(projectNorm);
       }
 
-      const snapshotEntry = {
+      const fullEntry: ErpSiteReportEntry = {
+        id: asStr(obj.id, 64),
         date: dateStr,
+        daysSinceSnapshot: diffDaysISO(dateStr, snapshotDate),
         status: status || 'Unspecified',
         weather,
         manpowerNote,
-        workItems: workItems.slice(0, 6),
-        receivedSummary: receivedSummary.slice(0, 140),
-        consumedSummary: consumedSummary.slice(0, 140),
-        requirementItems: requirementItems.slice(0, 6),
-        problems: problems.slice(0, 160),
-        decisions: decisions.slice(0, 140),
-        reviewNote: reviewNote.slice(0, 120),
+        ...(manpower ? { manpower } : {}),
+        workCompleted: workItems,
+        workPlanToday,
+        workPlanTomorrow,
+        materialStock,
+        receivedItems,
+        consumedItems,
+        requirementItems,
+        receivedSummary: receivedSummary.slice(0, 180),
+        consumedSummary: consumedSummary.slice(0, 180),
+        problems,
+        decisions,
+        reviewNote,
+        ...(rawFallbackText ? { rawFallbackText } : {}),
       };
-      const storeLatest = (key: string) => {
+      const pushHistory = (key: string) => {
         if (!key) return;
         const norm = normalizeProjectKey(key);
-        const existing = latestReportByKey.get(norm);
-        if (!existing || dateStr >= existing.date) {
-          // On same-day ties prefer the entry with richer work/problem content
-          if (
-            existing &&
-            dateStr === existing.date &&
-            existing.workItems.length + (existing.problems ? 1 : 0) >
-              snapshotEntry.workItems.length + (snapshotEntry.problems ? 1 : 0)
-          ) {
-            return;
+        const arr = reportHistoryByKey.get(norm) ?? [];
+        // Replace same-date entry if richer, else append
+        const sameIdx = arr.findIndex((x) => x.date === fullEntry.date);
+        if (sameIdx >= 0) {
+          if (scoreReportRichness(fullEntry) > scoreReportRichness(arr[sameIdx])) {
+            arr[sameIdx] = fullEntry;
           }
-          latestReportByKey.set(norm, snapshotEntry);
+        } else {
+          arr.push(fullEntry);
         }
+        arr.sort((a, b) => b.date.localeCompare(a.date));
+        reportHistoryByKey.set(norm, arr.slice(0, 3));
       };
-      if (rawProjectId) storeLatest(rawProjectId);
-      if (matchedProject?.id) storeLatest(matchedProject.id);
-      if (matchedProject?.name) storeLatest(matchedProject.name);
-      if (projectName) storeLatest(projectName);
+      if (rawProjectId) pushHistory(rawProjectId);
+      if (matchedProject?.id) pushHistory(matchedProject.id);
+      if (matchedProject?.name) pushHistory(matchedProject.name);
+      if (projectName) pushHistory(projectName);
     }
 
     const reportMs = dateStr ? Date.parse(`${dateStr}T23:59:59Z`) : NaN;
@@ -1134,6 +1435,7 @@ export function buildCompactErpDigest(
   // Deterministic missing-today-report detection & actual latest report per active project (ALL 14-15+ sites)
   const missingTodayReports: ErpDigestMissingReport[] = [];
   const lastSiteReports: ErpDigestLastSiteReport[] = [];
+  const siteReportHistories: Record<string, ErpSiteReportEntry[]> = {};
   for (const p of activeProjects) {
     const idKey = p.id ? normalizeProjectKey(p.id) : '';
     const codeKey = p.code ? normalizeProjectKey(p.code) : '';
@@ -1144,20 +1446,23 @@ export function buildCompactErpDigest(
       (codeKey && todayReportedKeys.has(codeKey)) ||
       todayReportedKeys.has(nameKey);
 
-    const latestCandidates = [
-      idKey ? latestReportByKey.get(idKey) : undefined,
-      codeKey ? latestReportByKey.get(codeKey) : undefined,
-      latestReportByKey.get(nameKey),
-    ].filter((x): x is NonNullable<typeof x> => Boolean(x));
+    // Merge up to last 3 unique-date full DSRs across id/code/name keys
+    const mergedByDate = new Map<string, ErpSiteReportEntry>();
+    for (const k of [idKey, codeKey, nameKey]) {
+      if (!k) continue;
+      for (const entry of reportHistoryByKey.get(k) ?? []) {
+        const prev = mergedByDate.get(entry.date);
+        if (!prev || scoreReportRichness(entry) > scoreReportRichness(prev)) {
+          mergedByDate.set(entry.date, entry);
+        }
+      }
+    }
+    const historyList = Array.from(mergedByDate.values())
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .slice(0, 3);
+    siteReportHistories[p.name] = historyList;
 
-    const chosenLatest = latestCandidates.sort((a, b) => {
-      if (a.date !== b.date) return b.date.localeCompare(a.date);
-      return (
-        b.workItems.length +
-        (b.problems ? 1 : 0) -
-        (a.workItems.length + (a.problems ? 1 : 0))
-      );
-    })[0];
+    const chosenLatest = historyList[0];
 
     if (chosenLatest) {
       lastSiteReports.push({
@@ -1171,13 +1476,20 @@ export function buildCompactErpDigest(
         status: chosenLatest.status,
         weather: chosenLatest.weather,
         manpowerNote: chosenLatest.manpowerNote,
-        workItems: chosenLatest.workItems,
+        ...(chosenLatest.manpower ? { manpower: chosenLatest.manpower } : {}),
+        workItems: chosenLatest.workCompleted,
+        ...(chosenLatest.workPlanToday.length > 0 ? { workPlanToday: chosenLatest.workPlanToday } : {}),
+        ...(chosenLatest.workPlanTomorrow.length > 0 ? { workPlanTomorrow: chosenLatest.workPlanTomorrow } : {}),
+        ...(chosenLatest.materialStock.length > 0 ? { materialStock: chosenLatest.materialStock } : {}),
+        ...(chosenLatest.receivedItems.length > 0 ? { receivedItems: chosenLatest.receivedItems } : {}),
+        ...(chosenLatest.consumedItems.length > 0 ? { consumedItems: chosenLatest.consumedItems } : {}),
         receivedSummary: chosenLatest.receivedSummary,
         consumedSummary: chosenLatest.consumedSummary,
         requirementItems: chosenLatest.requirementItems,
         problems: chosenLatest.problems,
         decisions: chosenLatest.decisions,
         reviewNote: chosenLatest.reviewNote,
+        ...(chosenLatest.rawFallbackText ? { rawFallbackText: chosenLatest.rawFallbackText } : {}),
       });
     }
 
@@ -1465,6 +1777,7 @@ export function buildCompactErpDigest(
         return (b.daysSinceLastReport ?? 0) - (a.daysSinceLastReport ?? 0);
       })
       .slice(0, 40),
+    siteReportHistories,
     missingTodayReports: missingTodayReports.slice(0, 40),
     sevenDayTrends,
     reportDiagnostics,

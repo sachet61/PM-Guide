@@ -22,7 +22,9 @@ import {
   PackageX,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Square,
   StickyNote,
   Timer,
   Trash2,
@@ -56,7 +58,10 @@ import type {
   ErpRedFlagSeverity,
   ErpReportDiagnostics,
   ErpSimonBrief,
+  ErpSiteAnalysis,
   ErpSitePlan,
+  ErpSiteReportEntry,
+  ErpSiteSuggestedAction,
 } from '../lib/jadan-erp';
 import type { ErpActionItem, ErpActionPriority, ErpSnapshotRow } from '../lib/erp-server';
 
@@ -71,7 +76,200 @@ interface ErpInsightsTabProps {
 }
 
 const CLIENT_SYNC_TIMEOUT_MS = 58_000;
+const CLIENT_SITE_TIMEOUT_MS = 45_000;
 const CLIENT_LOAD_TIMEOUT_MS = 12_000;
+const SITE_QUEUE_CONCURRENCY = 2;
+
+type SiteQueueStatus = 'queued' | 'running' | 'done' | 'error';
+
+interface SiteQueueState {
+  active: boolean;
+  stage: 'idle' | 'fetching' | 'analyzing' | 'finalizing' | 'done' | 'stopped';
+  snapshotId: string | null;
+  siteNames: string[];
+  statuses: Record<string, SiteQueueStatus>;
+  errors: Record<string, string>;
+  completed: number;
+  total: number;
+  currentSite: string;
+}
+
+const INITIAL_QUEUE_STATE: SiteQueueState = {
+  active: false,
+  stage: 'idle',
+  snapshotId: null,
+  siteNames: [],
+  statuses: {},
+  errors: {},
+  completed: 0,
+  total: 0,
+  currentSite: '',
+};
+
+function normSiteKey(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function stockStatusTextClass(status: ErpSiteAnalysis['materialCheck']['status']): string {
+  switch (status) {
+    case 'Shortage':
+      return 'text-red-700';
+    case 'Tight':
+      return 'text-[#C2410C]';
+    case 'Sufficient':
+      return 'text-emerald-700';
+    default:
+      return 'text-slate-500';
+  }
+}
+
+function suggestedActionToFlag(
+  project: string,
+  siteId: string,
+  engineer: string,
+  snapshotDate: string,
+  action: ErpSiteSuggestedAction,
+  idx: number
+): ErpRedFlag {
+  const safeId = `sa-${normSiteKey(project).slice(0, 14) || 'site'}-${idx}-${action.type}`;
+  return {
+    id: safeId,
+    severity: action.type === 'blocker' ? 'High' : 'Medium',
+    category: action.type === 'timer' ? 'Quality / Curing' : 'Slow Progress / Manpower',
+    project,
+    siteId,
+    engineer,
+    title: action.title,
+    evidence: action.reason || `${project} (${snapshotDate})`,
+    assumption: action.reason || action.title,
+    suggestedActionType: action.type,
+    suggestedTitle: action.title,
+    ...(action.blockerCategory ? { blockerCategory: action.blockerCategory } : {}),
+    ...(action.elementType ? { suggestedElementType: action.elementType } : {}),
+    ...(action.elementLabel ? { suggestedElementLabel: action.elementLabel } : {}),
+    ...(action.castDate ? { suggestedCastDate: action.castDate } : {}),
+  };
+}
+
+function FullDsrHistoryDrawer({ reports }: { reports: ErpSiteReportEntry[] }) {
+  if (reports.length === 0) {
+    return (
+      <div className="mt-2 pt-2.5 border-t border-slate-200 bg-slate-50/70 rounded-lg px-3 py-2.5 text-xs text-slate-500">
+        No saved ERP daily reports found for this site.
+      </div>
+    );
+  }
+  return (
+    <div className="mt-2 border-t border-slate-200 bg-slate-50/70 rounded-lg px-3 py-2.5 space-y-3 text-xs">
+      {reports.map((rep, idx) => (
+        <div
+          key={rep.id || `${rep.date}-${idx}`}
+          className={idx > 0 ? 'pt-3 border-t border-slate-200 space-y-1.5' : 'space-y-1.5'}
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="font-mono tabular-nums font-bold text-slate-900">
+              {rep.date}
+              {rep.daysSinceSnapshot === 0
+                ? ' (Today)'
+                : ` (${rep.daysSinceSnapshot}d ago)`}
+            </span>
+            <span className="text-[11px] font-mono text-slate-600">
+              {[rep.status, rep.weather].filter(Boolean).join(' · ') || 'Saved'}
+            </span>
+          </div>
+
+          {(rep.manpower || rep.manpowerNote) && (
+            <p className="text-slate-700 leading-relaxed">
+              <span className="font-semibold text-slate-900">Manpower:</span>{' '}
+              {rep.manpower
+                ? [
+                    typeof rep.manpower.total === 'number' ? `Total ${rep.manpower.total}` : '',
+                    typeof rep.manpower.skilled === 'number' ? `Skilled ${rep.manpower.skilled}` : '',
+                    typeof rep.manpower.unskilled === 'number' ? `Unskilled ${rep.manpower.unskilled}` : '',
+                    rep.manpower.details || '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : rep.manpowerNote}
+            </p>
+          )}
+
+          {rep.workCompleted.length > 0 && (
+            <p className="text-slate-700 leading-relaxed">
+              <span className="font-semibold text-slate-900">Work completed:</span>{' '}
+              {rep.workCompleted.join('; ')}
+            </p>
+          )}
+
+          {rep.workPlanToday.length > 0 && (
+            <p className="text-slate-800 leading-relaxed">
+              <span className="font-semibold text-[#C2410C]">Plan for report day:</span>{' '}
+              {rep.workPlanToday.join('; ')}
+            </p>
+          )}
+
+          {rep.workPlanTomorrow.length > 0 && (
+            <p className="text-slate-700 leading-relaxed">
+              <span className="font-semibold text-slate-900">Plan for next day:</span>{' '}
+              {rep.workPlanTomorrow.join('; ')}
+            </p>
+          )}
+
+          {rep.materialStock.length > 0 && (
+            <p className="text-slate-700 leading-relaxed font-mono text-[11px]">
+              <span className="font-sans font-semibold text-slate-900 text-xs">Material stock:</span>{' '}
+              {rep.materialStock.join(' · ')}
+            </p>
+          )}
+
+          {(rep.receivedItems.length > 0 || rep.receivedSummary) && (
+            <p className="text-emerald-800 leading-relaxed">
+              <span className="font-semibold">Received:</span>{' '}
+              {rep.receivedItems.length > 0 ? rep.receivedItems.join(' · ') : rep.receivedSummary}
+            </p>
+          )}
+
+          {(rep.consumedItems.length > 0 || rep.consumedSummary) && (
+            <p className="text-slate-700 leading-relaxed">
+              <span className="font-semibold text-slate-900">Consumed:</span>{' '}
+              {rep.consumedItems.length > 0 ? rep.consumedItems.join(' · ') : rep.consumedSummary}
+            </p>
+          )}
+
+          {rep.requirementItems.length > 0 && (
+            <p className="text-[#C2410C] leading-relaxed">
+              <span className="font-semibold">Requirements:</span>{' '}
+              {rep.requirementItems.join(' · ')}
+            </p>
+          )}
+
+          {rep.problems && (
+            <p className="text-red-700 leading-relaxed">
+              <span className="font-semibold">Problems:</span> {rep.problems}
+            </p>
+          )}
+
+          {rep.decisions && (
+            <p className="text-slate-700 leading-relaxed">
+              <span className="font-semibold text-slate-900">Decisions:</span> {rep.decisions}
+            </p>
+          )}
+
+          {rep.reviewNote && (
+            <p className="text-slate-500 italic">Review: {rep.reviewNote}</p>
+          )}
+
+          {rep.rawFallbackText && (
+            <p className="text-slate-500 leading-relaxed font-mono text-[11px] break-words">
+              <span className="font-sans font-semibold text-slate-700">Extra DSR fields:</span>{' '}
+              {rep.rawFallbackText}
+            </p>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function formatRelativeTime(iso: string): string {
   const ms = Date.parse(iso);
@@ -366,9 +564,17 @@ export function ErpInsightsTab({
     flagId: string;
     kind: ConvertActionKind;
     siteId: string;
+    flag?: ErpRedFlag;
   } | null>(null);
   const [actionErrorByFlag, setActionErrorByFlag] = useState<Record<string, string>>({});
   const [showAllSitePlans, setShowAllSitePlans] = useState(false);
+
+  // Per-site step-by-step live queue, single-site re-analyze, and full DSR drawers
+  const [queueState, setQueueState] = useState<SiteQueueState>(INITIAL_QUEUE_STATE);
+  const queueStopRef = useRef(false);
+  const [reanalyzingSite, setReanalyzingSite] = useState<Record<string, boolean>>({});
+  const [expandedDsrSites, setExpandedDsrSites] = useState<Record<string, boolean>>({});
+  const [finalizing, setFinalizing] = useState(false);
 
   // Dispatch schedule filter, diagnostics drawer, and manual time-pinned appointments
   const [selectedEngineer, setSelectedEngineer] = useState<string>('ALL');
@@ -465,12 +671,307 @@ export function ErpInsightsTab({
     void loadLatest();
   }, [loadLatest, useSupabase]);
 
+  const applySiteAnalysisLocally = useCallback(
+    (snapshotId: string, projectName: string, analysis: ErpSiteAnalysis) => {
+      const mergeRow = (row: ErpSnapshotRow): ErpSnapshotRow => {
+        if (row.id !== snapshotId) return row;
+        const targetNorm = normSiteKey(projectName);
+        const nextAnalyses: Record<string, ErpSiteAnalysis> = {
+          ...(row.raw_digest.siteAnalyses ?? {}),
+          [projectName]: analysis,
+        };
+        const updatedPlan: ErpSitePlan = {
+          id: `sp-ai-${targetNorm.slice(0, 16) || 'x'}`,
+          project: analysis.project,
+          siteId: analysis.siteId,
+          engineer: analysis.engineer,
+          lastReportDate: analysis.latestReportDate || '',
+          daysSinceLastReport: analysis.daysSinceLastReport,
+          stageSummary: analysis.stageSummary,
+          matchedSopCodes: analysis.matchedSopCodes,
+          actionPlan: analysis.checklist.map(
+            (c) => `[${c.source}${c.sopCode ? ` ${c.sopCode}` : ''}] ${c.text}`
+          ),
+          engineerDirective: analysis.engineerDirective,
+          nextChecks: analysis.watchOuts.map((w) => `[${w.source}] ${w.text}`),
+          suggestedActionType: analysis.suggestedActions[0]?.type || 'note',
+          suggestedTitle: analysis.suggestedActions[0]?.title || analysis.headline,
+          ...(analysis.suggestedActions[0]?.blockerCategory
+            ? { blockerCategory: analysis.suggestedActions[0].blockerCategory }
+            : {}),
+          ...(analysis.concreteDetected.detected && analysis.concreteDetected.elementType
+            ? { suggestedElementType: analysis.concreteDetected.elementType }
+            : {}),
+          ...(analysis.concreteDetected.detected && analysis.concreteDetected.elementLabel
+            ? { suggestedElementLabel: analysis.concreteDetected.elementLabel }
+            : {}),
+          ...(analysis.concreteDetected.detected && analysis.concreteDetected.estimatedCastDate
+            ? { suggestedCastDate: analysis.concreteDetected.estimatedCastDate }
+            : {}),
+        };
+        const prevBrief = row.raw_digest.pmBriefing;
+        let nextBrief = prevBrief;
+        if (prevBrief) {
+          const prevPlans = prevBrief.sitePlans ?? [];
+          const idx = prevPlans.findIndex((p) => normSiteKey(p.project) === targetNorm);
+          const nextPlans = [...prevPlans];
+          if (idx >= 0) nextPlans[idx] = updatedPlan;
+          else nextPlans.push(updatedPlan);
+          nextBrief = { ...prevBrief, sitePlans: nextPlans };
+        }
+        return {
+          ...row,
+          raw_digest: {
+            ...row.raw_digest,
+            siteAnalyses: nextAnalyses,
+            ...(nextBrief ? { pmBriefing: nextBrief } : {}),
+          },
+        };
+      };
+      setLatest((prev) => (prev ? mergeRow(prev) : prev));
+      setHistory((prev) => prev.map(mergeRow));
+    },
+    []
+  );
+
+  const runFinalizeDispatch = useCallback(
+    async (snapshotId: string, pinsToSend: ErpAppointmentPin[]) => {
+      setFinalizing(true);
+      setQueueState((prev) => ({
+        ...prev,
+        active: true,
+        stage: 'finalizing',
+        currentSite: 'Building engineer schedules…',
+      }));
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), CLIENT_SYNC_TIMEOUT_MS);
+      try {
+        const headers = {
+          ...(await buildAuthHeaders()),
+          'Content-Type': 'application/json',
+        };
+        const resp = await fetch('/api/erp/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'finalize-dispatch',
+            snapshotId,
+            manualPins: pinsToSend,
+          }),
+          signal: controller.signal,
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          snapshot?: ErpSnapshotRow;
+          aiWarning?: string;
+        };
+        if (!resp.ok) {
+          setWarningMessage(
+            json.error || 'Per-site analyses saved, but final schedule synthesis failed.'
+          );
+          return false;
+        }
+        if (json.snapshot) {
+          const saved = json.snapshot;
+          setLatest(saved);
+          setSelectedId(saved.id);
+          setPinsDirty(false);
+          setHistory((prev) => [saved, ...prev.filter((row) => row.id !== saved.id)].slice(0, 20));
+        }
+        if (json.aiWarning) {
+          setWarningMessage((prev) =>
+            prev ? `${prev} · Schedule note: ${json.aiWarning}` : `Schedule note: ${json.aiWarning}`
+          );
+        }
+        return true;
+      } catch {
+        setWarningMessage('Per-site analyses saved, but schedule rebuild timed out.');
+        return false;
+      } finally {
+        window.clearTimeout(timer);
+        setFinalizing(false);
+      }
+    },
+    []
+  );
+
+  const analyzeOneSiteRequest = useCallback(
+    async (snapshotId: string, projectName: string, slotHint: number) => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), CLIENT_SITE_TIMEOUT_MS);
+      try {
+        const headers = {
+          ...(await buildAuthHeaders()),
+          'Content-Type': 'application/json',
+        };
+        const resp = await fetch('/api/erp/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'analyze-site',
+            snapshotId,
+            projectName,
+            slotHint,
+          }),
+          signal: controller.signal,
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          siteAnalysis?: ErpSiteAnalysis;
+          aiWarning?: string;
+        };
+        if (!resp.ok || !json.siteAnalysis) {
+          return {
+            ok: false as const,
+            error: json.error || `Failed to analyze ${projectName}`,
+          };
+        }
+        applySiteAnalysisLocally(snapshotId, projectName, json.siteAnalysis);
+        return {
+          ok: true as const,
+          analysis: json.siteAnalysis,
+          ...(json.aiWarning ? { aiWarning: json.aiWarning } : {}),
+        };
+      } catch (err) {
+        return {
+          ok: false as const,
+          error:
+            err instanceof Error && err.name === 'AbortError'
+              ? `Timed out analyzing ${projectName}`
+              : `Network error analyzing ${projectName}`,
+        };
+      } finally {
+        window.clearTimeout(timer);
+      }
+    },
+    [applySiteAnalysisLocally]
+  );
+
+  const runSiteQueue = useCallback(
+    async (
+      snapshotId: string,
+      names: string[],
+      initialStatuses?: Record<string, SiteQueueStatus>,
+      baseErrors?: Record<string, string>
+    ) => {
+      if (names.length === 0) {
+        await runFinalizeDispatch(snapshotId, manualPins);
+        setQueueState((prev) => ({ ...prev, active: false, stage: 'done', currentSite: '' }));
+        return;
+      }
+
+      queueStopRef.current = false;
+      const startStatuses: Record<string, SiteQueueStatus> = { ...(initialStatuses ?? {}) };
+      for (const n of names) startStatuses[n] = 'queued';
+      const nextErrors: Record<string, string> = { ...(baseErrors ?? {}) };
+      for (const n of names) delete nextErrors[n];
+
+      const total = Object.keys(startStatuses).length || names.length;
+      const alreadyDone = Object.values(startStatuses).filter((s) => s === 'done').length;
+
+      setQueueState({
+        active: true,
+        stage: 'analyzing',
+        snapshotId,
+        siteNames: Object.keys(startStatuses).length > 0 ? Object.keys(startStatuses) : names,
+        statuses: startStatuses,
+        errors: nextErrors,
+        completed: alreadyDone,
+        total,
+        currentSite: names[0] || '',
+      });
+
+      let cursor = 0;
+      const warningsCollected: string[] = [];
+      let failedCount = 0;
+
+      const worker = async () => {
+        while (!queueStopRef.current) {
+          const myIdx = cursor++;
+          if (myIdx >= names.length) return;
+          const siteName = names[myIdx];
+
+          setQueueState((prev) => ({
+            ...prev,
+            currentSite: siteName,
+            statuses: { ...prev.statuses, [siteName]: 'running' },
+          }));
+
+          const result = await analyzeOneSiteRequest(snapshotId, siteName, myIdx);
+
+          if (result.ok) {
+            if (result.aiWarning) warningsCollected.push(result.aiWarning);
+            setQueueState((prev) => ({
+              ...prev,
+              completed: prev.completed + 1,
+              statuses: { ...prev.statuses, [siteName]: 'done' },
+            }));
+          } else {
+            failedCount++;
+            setQueueState((prev) => ({
+              ...prev,
+              completed: prev.completed + 1,
+              statuses: { ...prev.statuses, [siteName]: 'error' },
+              errors: { ...prev.errors, [siteName]: result.error },
+            }));
+          }
+        }
+      };
+
+      const workerCount = Math.min(SITE_QUEUE_CONCURRENCY, names.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      if (queueStopRef.current) {
+        setQueueState((prev) => ({
+          ...prev,
+          active: false,
+          stage: 'stopped',
+          currentSite: 'Paused by PM',
+        }));
+        setWarningMessage('Per-site analysis paused. Completed sites are saved.');
+        return;
+      }
+
+      if (warningsCollected.length > 0) {
+        setWarningMessage(
+          `${warningsCollected.length} site(s) used deterministic SOP fallback (AI busy). Tap Re-analyze on any site to retry.`
+        );
+      }
+      if (failedCount > 0) {
+        setWarningMessage(
+          `${failedCount} site(s) failed to analyze. Tap Retry Failed or Re-analyze per site.`
+        );
+      }
+
+      await runFinalizeDispatch(snapshotId, manualPins);
+      setQueueState((prev) => ({
+        ...prev,
+        active: false,
+        stage: 'done',
+        currentSite: '',
+      }));
+      setSuccessMessage(
+        failedCount > 0
+          ? `Analyzed ${names.length - failedCount}/${names.length} sites and rebuilt engineer schedule.`
+          : `Analyzed all ${names.length} site(s) step-by-step and built today's engineer schedule.`
+      );
+    },
+    [analyzeOneSiteRequest, manualPins, runFinalizeDispatch]
+  );
+
   const handleSyncNow = async () => {
-    if (syncing) return;
+    if (syncing || queueState.active) return;
     setSyncing(true);
     setErrorMessage(null);
     setWarningMessage(null);
     setSuccessMessage(null);
+    setQueueState({
+      ...INITIAL_QUEUE_STATE,
+      active: true,
+      stage: 'fetching',
+      currentSite: 'Fetching Jadan ERP reports…',
+    });
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), CLIENT_SYNC_TIMEOUT_MS);
@@ -482,41 +983,37 @@ export function ErpInsightsTab({
       const resp = await fetch('/api/erp/sync', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ manualPins }),
+        body: JSON.stringify({ action: 'fetch', manualPins }),
         signal: controller.signal,
       });
       const json = (await resp.json().catch(() => ({}))) as {
         error?: string;
         schemaReady?: boolean;
         snapshot?: ErpSnapshotRow;
-        aiWarning?: string;
+        siteNames?: string[];
         erpWarnings?: string[];
         crossCheckWarning?: string;
-        modelUsed?: string;
-        fallbackUsed?: boolean;
       };
 
       if (json.schemaReady === false) {
         setSchemaReady(false);
       }
 
-      if (!resp.ok) {
+      if (!resp.ok || !json.snapshot) {
         setErrorMessage(json.error || 'ERP sync failed. Please check server configuration.');
+        setQueueState(INITIAL_QUEUE_STATE);
         return;
       }
 
-      if (json.snapshot) {
-        const saved = json.snapshot;
-        setSchemaReady(true);
-        setLatest(saved);
-        setSelectedId(saved.id);
-        setAddedKeys({});
-        setPinsDirty(false);
-        setHistory((prev) => [saved, ...prev.filter((row) => row.id !== saved.id)].slice(0, 20));
-      }
+      const saved = json.snapshot;
+      setSchemaReady(true);
+      setLatest(saved);
+      setSelectedId(saved.id);
+      setAddedKeys({});
+      setPinsDirty(false);
+      setHistory((prev) => [saved, ...prev.filter((row) => row.id !== saved.id)].slice(0, 20));
 
       const warnings: string[] = [];
-      if (json.aiWarning) warnings.push(`AI note: ${json.aiWarning}`);
       if (json.crossCheckWarning) warnings.push(json.crossCheckWarning);
       if (Array.isArray(json.erpWarnings) && json.erpWarnings.length > 0) {
         warnings.push(`Partial ERP endpoints: ${json.erpWarnings.join(', ')}`);
@@ -524,16 +1021,68 @@ export function ErpInsightsTab({
       if (warnings.length > 0) {
         setWarningMessage(warnings.join(' · '));
       }
-      setSuccessMessage('Synced fresh read-only snapshot & updated engineer routes.');
+
+      const names =
+        Array.isArray(json.siteNames) && json.siteNames.length > 0
+          ? json.siteNames
+          : (saved.raw_digest.activeProjects ?? []).map((p) => p.name);
+
+      setSyncing(false);
+      await runSiteQueue(saved.id, names);
     } catch (err) {
+      setQueueState(INITIAL_QUEUE_STATE);
       if (err instanceof Error && err.name === 'AbortError') {
-        setErrorMessage('ERP sync timed out after 58s. Please try again in a moment.');
+        setErrorMessage('ERP fetch timed out after 58s. Please try again in a moment.');
       } else {
-        setErrorMessage('Network error while triggering ERP sync.');
+        setErrorMessage('Network error while fetching Jadan ERP.');
       }
     } finally {
       window.clearTimeout(timer);
       setSyncing(false);
+    }
+  };
+
+  const handleStopQueue = () => {
+    queueStopRef.current = true;
+  };
+
+  const handleRetryFailedSites = async () => {
+    if (!queueState.snapshotId || queueState.active) return;
+    const failedNames = Object.entries(queueState.statuses)
+      .filter(([, s]) => s === 'error' || s === 'queued')
+      .map(([name]) => name);
+    if (failedNames.length === 0) return;
+    setErrorMessage(null);
+    await runSiteQueue(queueState.snapshotId, failedNames, queueState.statuses, queueState.errors);
+  };
+
+  const handleReanalyzeSite = async (projectName: string) => {
+    if (!activeSnapshot || reanalyzingSite[projectName]) return;
+    setReanalyzingSite((prev) => ({ ...prev, [projectName]: true }));
+    setErrorMessage(null);
+    const slotHint = Math.floor(Math.random() * 7);
+    try {
+      const result = await analyzeOneSiteRequest(activeSnapshot.id, projectName, slotHint);
+      if (!result.ok) {
+        setErrorMessage(result.error);
+      } else if (result.aiWarning) {
+        setWarningMessage(result.aiWarning);
+      } else {
+        setSuccessMessage(`Re-analyzed ${projectName} using its last 3 DSRs.`);
+      }
+    } finally {
+      setReanalyzingSite((prev) => ({ ...prev, [projectName]: false }));
+    }
+  };
+
+  const handleRebuildScheduleOnly = async () => {
+    if (!activeSnapshot || finalizing || queueState.active) return;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    const ok = await runFinalizeDispatch(activeSnapshot.id, manualPins);
+    setQueueState((prev) => ({ ...prev, active: false, stage: 'done', currentSite: '' }));
+    if (ok) {
+      setSuccessMessage("Rebuilt today's engineer schedule from saved per-site analyses.");
     }
   };
 
@@ -573,6 +1122,7 @@ export function ErpInsightsTab({
             flagId: flag.id,
             kind,
             siteId: activeSites[0].id,
+            flag,
           });
           setActionErrorByFlag((prev) => ({
             ...prev,
@@ -688,6 +1238,28 @@ export function ErpInsightsTab({
   const procurementList: ErpProcurementList | null = pmBriefing?.procurementList ?? null;
   const crossCheckFindings: ErpCrossCheckFinding[] = pmBriefing?.crossCheckFindings ?? [];
   const visibleSitePlans = showAllSitePlans ? sitePlans : sitePlans.slice(0, 6);
+
+  const siteAnalysisByNorm = useMemo(() => {
+    const map = new Map<string, ErpSiteAnalysis>();
+    for (const [key, val] of Object.entries(digest?.siteAnalyses ?? {})) {
+      map.set(normSiteKey(key), val);
+    }
+    return map;
+  }, [digest?.siteAnalyses]);
+
+  const siteHistoryByNorm = useMemo(() => {
+    const map = new Map<string, ErpSiteReportEntry[]>();
+    for (const [key, val] of Object.entries(digest?.siteReportHistories ?? {})) {
+      map.set(normSiteKey(key), val);
+    }
+    return map;
+  }, [digest?.siteReportHistories]);
+
+  const failedQueueCount = useMemo(
+    () =>
+      Object.values(queueState.statuses).filter((s) => s === 'error' || s === 'queued').length,
+    [queueState.statuses]
+  );
 
   const visibleDispatches = useMemo(() => {
     if (selectedEngineer === 'ALL') return engineerDispatches;
@@ -806,19 +1378,83 @@ export function ErpInsightsTab({
             )}
             <button
               type="button"
-              disabled={syncing || loading}
+              disabled={syncing || queueState.active || loading}
               onClick={() => void handleSyncNow()}
               className="min-h-[44px] px-4 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
-              {syncing ? (
+              {syncing || queueState.active ? (
                 <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
               ) : (
                 <RefreshCw className="w-4 h-4" aria-hidden="true" />
               )}
-              <span>{syncing ? 'Syncing ERP…' : 'Sync Now'}</span>
+              <span>
+                {queueState.stage === 'fetching'
+                  ? 'Fetching ERP…'
+                  : queueState.stage === 'analyzing'
+                    ? `Analyzing ${queueState.completed}/${queueState.total}…`
+                    : queueState.stage === 'finalizing'
+                      ? 'Building Routes…'
+                      : 'Sync Now'}
+              </span>
             </button>
           </div>
         </div>
+
+        {/* Live Per-Site Queue Progress Bar */}
+        {(queueState.active || queueState.stage === 'stopped' || (queueState.stage === 'done' && failedQueueCount > 0)) && (
+          <div className="rounded-xl bg-white/10 border border-white/15 px-3.5 py-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-mono tabular-nums text-white">
+                {queueState.stage === 'fetching'
+                  ? 'Step 1/3 · Reading Jadan ERP & last 3 DSRs per site…'
+                  : queueState.stage === 'analyzing'
+                    ? `Step 2/3 · Analyzing ${queueState.completed} / ${queueState.total} sites${
+                        queueState.currentSite ? ` · ${queueState.currentSite}` : ''
+                      }`
+                    : queueState.stage === 'finalizing'
+                      ? 'Step 3/3 · Building 09:00–17:00 engineer schedules…'
+                      : queueState.stage === 'stopped'
+                        ? `Paused at ${queueState.completed} / ${queueState.total} sites`
+                        : `${failedQueueCount} site(s) need retry`}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {queueState.active && queueState.stage === 'analyzing' && (
+                  <button
+                    type="button"
+                    onClick={handleStopQueue}
+                    className="min-h-[36px] px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3" aria-hidden="true" />
+                    <span>Stop</span>
+                  </button>
+                )}
+                {!queueState.active && failedQueueCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRetryFailedSites()}
+                    className="min-h-[36px] px-2.5 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    <span>Retry Failed ({failedQueueCount})</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {queueState.total > 0 && (
+              <div className="h-1.5 w-full rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full bg-[#FB923C] transition-all duration-300"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((queueState.completed / queueState.total) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Status / Alert banners */}
         {errorMessage && (
@@ -1060,21 +1696,23 @@ export function ErpInsightsTab({
                     <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Pin Appointment</span>
                   </button>
-                  {pinsDirty && (
-                    <button
-                      type="button"
-                      disabled={syncing}
-                      onClick={() => void handleSyncNow()}
-                      className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                    >
-                      {syncing ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                      )}
-                      <span>Re-route Schedule</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={finalizing || queueState.active}
+                    onClick={() => void handleRebuildScheduleOnly()}
+                    className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                      pinsDirty
+                        ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white'
+                        : 'border border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    {finalizing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>{pinsDirty ? 'Re-route Schedule' : 'Rebuild Schedule'}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1275,70 +1913,144 @@ export function ErpInsightsTab({
                         </div>
 
                         <ul className="divide-y divide-slate-100">
-                          {disp.slots.map((slot) => (
-                            <li key={slot.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
-                              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-                                <p className="text-xs text-slate-600">
-                                  <span className="font-mono tabular-nums font-bold text-slate-900">
-                                    {slot.startTime}–{slot.endTime}
-                                  </span>
-                                  {' · '}
-                                  <span
-                                    className={`font-bold uppercase tracking-wide ${dispatchPriorityTextClass(
-                                      slot.priorityTag
-                                    )}`}
-                                  >
-                                    {slot.priorityTag}
-                                  </span>
-                                  {slot.isPinned && slot.pinSource ? (
-                                    <span className="text-slate-500"> ({slot.pinSource})</span>
-                                  ) : null}
+                          {disp.slots.map((slot) => {
+                            const slotAnalysis = siteAnalysisByNorm.get(normSiteKey(slot.project));
+                            const isReanalyzing = Boolean(reanalyzingSite[slot.project]);
+                            const slotPriority = slotAnalysis?.priorityTag ?? slot.priorityTag;
+                            return (
+                              <li key={slot.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
+                                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                                  <p className="text-xs text-slate-600">
+                                    <span className="font-mono tabular-nums font-bold text-slate-900">
+                                      {slot.startTime}–{slot.endTime}
+                                    </span>
+                                    {' · '}
+                                    <span
+                                      className={`font-bold uppercase tracking-wide ${dispatchPriorityTextClass(
+                                        slotPriority
+                                      )}`}
+                                    >
+                                      {slotPriority}
+                                    </span>
+                                    {slot.isPinned && slot.pinSource ? (
+                                      <span className="text-slate-500"> ({slot.pinSource})</span>
+                                    ) : null}
+                                  </p>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {(slotAnalysis?.matchedSopCodes ?? slot.sopCodes).length > 0 && (
+                                      <span className="font-mono text-[11px] font-semibold text-[#C2410C]">
+                                        {(slotAnalysis?.matchedSopCodes ?? slot.sopCodes).join(' · ')}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={isReanalyzing || queueState.active}
+                                      onClick={() => void handleReanalyzeSite(slot.project)}
+                                      aria-label={`Re-analyze ${slot.project}`}
+                                      title={`Re-analyze ${slot.project}`}
+                                      className="min-h-[32px] px-1.5 rounded text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                    >
+                                      {isReanalyzing ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                      )}
+                                      <span className="hidden sm:inline">Re-analyze</span>
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <p className="text-sm font-semibold text-slate-900 leading-snug flex flex-wrap items-center gap-x-1.5">
+                                  <span>{slot.project}</span>
+                                  {slot.location && (
+                                    <span className="inline-flex items-center gap-0.5 text-xs font-normal text-slate-500">
+                                      <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                      {slot.location}
+                                    </span>
+                                  )}
                                 </p>
-                                {slot.sopCodes.length > 0 && (
-                                  <span className="font-mono text-[11px] font-semibold text-[#C2410C]">
-                                    {slot.sopCodes.join(' · ')}
-                                  </span>
+
+                                {slot.isTodayDsrMissing && (
+                                  <p className="text-[11px] text-amber-800 font-medium">
+                                    {slot.sourceReportDate
+                                      ? `Shifted from ${slot.sourceReportDate} DSR (${slot.daysSinceLastReport ?? '?'}d ago) · Today's DSR missing`
+                                      : "No ERP report yet · Submit today's DSR"}
+                                  </p>
                                 )}
-                              </div>
 
-                              <p className="text-sm font-semibold text-slate-900 leading-snug flex flex-wrap items-center gap-x-1.5">
-                                <span>{slot.project}</span>
-                                {slot.location && (
-                                  <span className="inline-flex items-center gap-0.5 text-xs font-normal text-slate-500">
-                                    <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                    {slot.location}
-                                  </span>
+                                <p className="text-xs text-slate-800 font-medium leading-relaxed">
+                                  {slotAnalysis?.headline || slot.visitReason}
+                                </p>
+
+                                {slotAnalysis?.shiftedInterpretation && (
+                                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                                    {slotAnalysis.shiftedInterpretation}
+                                  </p>
                                 )}
-                              </p>
 
-                              {slot.isTodayDsrMissing && (
-                                <p className="text-[11px] text-amber-800 font-medium">
-                                  {slot.sourceReportDate
-                                    ? `Using ${slot.sourceReportDate} DSR (${slot.daysSinceLastReport ?? '?'}d ago) · Today's DSR missing`
-                                    : "No ERP report yet · Submit today's DSR"}
-                                </p>
-                              )}
+                                {slotAnalysis?.concreteDetected.detected && (
+                                  <p className="text-[11px] text-[#C2410C] font-semibold">
+                                    Concrete: {slotAnalysis.concreteDetected.elementLabel || 'Pour detected'}
+                                    {slotAnalysis.concreteDetected.estimatedCastDate
+                                      ? ` (est. ${slotAnalysis.concreteDetected.estimatedCastDate})`
+                                      : ''}
+                                  </p>
+                                )}
 
-                              <p className="text-xs text-slate-700 leading-relaxed">
-                                {slot.visitReason}
-                              </p>
+                                {slotAnalysis && slotAnalysis.materialCheck.status !== 'Unknown' && (
+                                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                                    <span
+                                      className={`font-bold uppercase tracking-wide ${stockStatusTextClass(
+                                        slotAnalysis.materialCheck.status
+                                      )}`}
+                                    >
+                                      Stock {slotAnalysis.materialCheck.status}
+                                    </span>
+                                    {' · '}
+                                    {slotAnalysis.materialCheck.summary}
+                                  </p>
+                                )}
 
-                              {slot.dutyChecklist.length > 0 && (
-                                <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-600 leading-relaxed">
-                                  {slot.dutyChecklist.map((duty, idx) => (
-                                    <li key={idx}>{duty}</li>
-                                  ))}
-                                </ul>
-                              )}
+                                {slotAnalysis ? (
+                                  <ul className="space-y-0.5 text-xs text-slate-600 leading-relaxed pl-1">
+                                    {slotAnalysis.checklist.slice(0, 3).map((item, idx) => (
+                                      <li key={idx}>
+                                        <span
+                                          className={`font-mono text-[10px] font-bold uppercase mr-1.5 ${
+                                            item.source === 'SOP'
+                                              ? 'text-[#C2410C]'
+                                              : 'text-slate-500'
+                                          }`}
+                                        >
+                                          {item.source === 'SOP'
+                                            ? item.sopCode
+                                              ? `SOP ${item.sopCode}`
+                                              : 'SOP'
+                                            : 'AI Advice'}
+                                        </span>
+                                        {item.text}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  slot.dutyChecklist.length > 0 && (
+                                    <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-600 leading-relaxed">
+                                      {slot.dutyChecklist.map((duty, idx) => (
+                                        <li key={idx}>{duty}</li>
+                                      ))}
+                                    </ul>
+                                  )
+                                )}
 
-                              {slot.considerations.length > 0 && (
-                                <p className="text-[11px] text-slate-500 leading-relaxed">
-                                  <span className="font-semibold text-slate-700">Consider:</span>{' '}
-                                  {slot.considerations.join(' · ')}
-                                </p>
-                              )}
-                            </li>
-                          ))}
+                                {!slotAnalysis && slot.considerations.length > 0 && (
+                                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                                    <span className="font-semibold text-slate-700">Consider:</span>{' '}
+                                    {slot.considerations.join(' · ')}
+                                  </p>
+                                )}
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
 
@@ -1634,21 +2346,32 @@ export function ErpInsightsTab({
 
               <ul className="divide-y divide-slate-100">
                 {visibleSitePlans.map((plan) => {
+                  const normKey = normSiteKey(plan.project);
+                  const siteAnalysis = siteAnalysisByNorm.get(normKey);
+                  const siteHistory = siteHistoryByNorm.get(normKey) ?? [];
+                  const isReanalyzing = Boolean(reanalyzingSite[plan.project]);
+                  const isDsrOpen = Boolean(expandedDsrSites[plan.project]);
+                  const qStatus = queueState.statuses[plan.project];
+
                   const flagAdapter = sitePlanToConvertibleFlag(plan);
                   const matchedSiteId = resolveFlagSiteId(flagAdapter);
                   const matchedSite = matchedSiteId ? siteById.get(matchedSiteId) : undefined;
                   const blockerKey = `${activeSnapshot.id}:${plan.id}:blocker`;
                   const timerKey = `${activeSnapshot.id}:${plan.id}:timer`;
                   const noteKey = `${activeSnapshot.id}:${plan.id}:note`;
-                  const showPicker = pickerState?.flagId === plan.id;
+                  const saFlagPrefix = `sa-${normKey.slice(0, 14) || 'site'}-`;
+                  const showPicker =
+                    pickerState?.flagId === plan.id ||
+                    Boolean(pickerState?.flagId?.startsWith(saFlagPrefix));
                   const isStale =
-                    plan.daysSinceLastReport !== null && plan.daysSinceLastReport >= 2;
-                  const offerTimer = shouldOfferTimerForPlan(plan);
+                    plan.daysSinceLastReport !== null && plan.daysSinceLastReport >= 1;
+                  const offerTimer =
+                    shouldOfferTimerForPlan(plan) || Boolean(siteAnalysis?.concreteDetected.detected);
 
                   return (
                     <li key={plan.id} className="py-4 first:pt-0 last:pb-0 space-y-2.5">
                       <div className="space-y-1">
-                        <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
+                        <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1.5">
                           <p className="text-xs text-slate-500 font-medium">
                             <span className="text-sm font-bold text-slate-900">{plan.project}</span>
                             {plan.engineer ? ` · ${plan.engineer}` : ''}
@@ -1657,126 +2380,305 @@ export function ErpInsightsTab({
                                 {' · '}
                                 <span
                                   className={`font-mono tabular-nums ${
-                                    isStale ? 'text-red-700 font-semibold' : 'text-slate-600'
+                                    isStale ? 'text-amber-700 font-semibold' : 'text-slate-600'
                                   }`}
                                 >
                                   {plan.daysSinceLastReport === 0
                                     ? 'Today'
                                     : plan.daysSinceLastReport !== null
-                                      ? `${plan.daysSinceLastReport}d ago (${plan.lastReportDate})`
+                                      ? `Shifted from ${plan.lastReportDate} (${plan.daysSinceLastReport}d ago)`
                                       : plan.lastReportDate}
                                 </span>
                               </>
                             ) : null}
                             {matchedSite ? ` · Linked: ${matchedSite.name}` : ''}
+                            {qStatus === 'running' ? ' · Analyzing…' : ''}
+                            {qStatus === 'error' ? ' · Retry needed' : ''}
                           </p>
-                          {plan.matchedSopCodes.length > 0 && (
-                            <p className="text-[11px] font-mono font-semibold text-[#C2410C] shrink-0">
-                              {plan.matchedSopCodes.join(' · ')}
-                            </p>
-                          )}
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {(siteAnalysis?.matchedSopCodes ?? plan.matchedSopCodes).length > 0 && (
+                              <span className="text-[11px] font-mono font-semibold text-[#C2410C]">
+                                {(siteAnalysis?.matchedSopCodes ?? plan.matchedSopCodes).join(' · ')}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isReanalyzing || queueState.active}
+                              onClick={() => void handleReanalyzeSite(plan.project)}
+                              className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              {isReanalyzing ? (
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                              )}
+                              <span>Re-analyze</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-expanded={isDsrOpen}
+                              onClick={() =>
+                                setExpandedDsrSites((prev) => ({
+                                  ...prev,
+                                  [plan.project]: !prev[plan.project],
+                                }))
+                              }
+                              className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <FileText className="w-3 h-3" aria-hidden="true" />
+                              <span>Full DSR ({siteHistory.length})</span>
+                            </button>
+                          </div>
                         </div>
-                        {plan.stageSummary && (
-                          <p className="text-sm text-slate-800 leading-snug">{plan.stageSummary}</p>
+                        <p className="text-sm font-semibold text-slate-900 leading-snug">
+                          {siteAnalysis?.headline || plan.stageSummary}
+                        </p>
+                        {siteAnalysis?.shiftedInterpretation && (
+                          <p className="text-xs text-slate-700 leading-relaxed">
+                            {siteAnalysis.shiftedInterpretation}
+                          </p>
                         )}
                       </div>
 
-                      {plan.actionPlan.length > 0 && (
-                        <div className="space-y-1">
-                          <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                            SOP Action Plan
-                          </p>
-                          <ol className="list-decimal pl-4 space-y-1 text-xs text-slate-700 leading-relaxed">
-                            {plan.actionPlan.map((step, idx) => (
-                              <li key={idx}>{step}</li>
-                            ))}
-                          </ol>
-                        </div>
+                      {siteAnalysis?.concreteDetected.detected && (
+                        <p className="text-xs text-[#C2410C] font-medium leading-relaxed">
+                          <span className="font-bold uppercase tracking-wide">Concrete detected</span>
+                          {' · '}
+                          {siteAnalysis.concreteDetected.elementLabel || 'Element'}
+                          {siteAnalysis.concreteDetected.estimatedCastDate
+                            ? ` (est. ${siteAnalysis.concreteDetected.estimatedCastDate})`
+                            : ''}
+                          {siteAnalysis.concreteDetected.summary
+                            ? ` — ${siteAnalysis.concreteDetected.summary}`
+                            : ''}
+                        </p>
                       )}
 
-                      {plan.engineerDirective && (
+                      {siteAnalysis && (siteAnalysis.materialCheck.summary || siteAnalysis.materialCheck.keyQuantities.length > 0) && (
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          <span
+                            className={`font-bold uppercase tracking-wide ${stockStatusTextClass(
+                              siteAnalysis.materialCheck.status
+                            )}`}
+                          >
+                            Stock {siteAnalysis.materialCheck.status}
+                          </span>
+                          {' · '}
+                          {siteAnalysis.materialCheck.summary}
+                          {siteAnalysis.materialCheck.keyQuantities.length > 0 ? (
+                            <span className="font-mono text-[11px] text-slate-500 block mt-0.5">
+                              {siteAnalysis.materialCheck.keyQuantities.join(' · ')}
+                            </span>
+                          ) : null}
+                        </p>
+                      )}
+
+                      {siteAnalysis ? (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                            Action Checklist (SOP &amp; AI Advice)
+                          </p>
+                          <ul className="space-y-1 text-xs text-slate-700 leading-relaxed">
+                            {siteAnalysis.checklist.map((item, idx) => (
+                              <li key={idx}>
+                                <span
+                                  className={`font-mono text-[10px] font-bold uppercase mr-1.5 ${
+                                    item.source === 'SOP' ? 'text-[#C2410C]' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {item.source === 'SOP'
+                                    ? item.sopCode
+                                      ? `SOP ${item.sopCode}`
+                                      : 'SOP'
+                                    : 'AI Advice'}
+                                </span>
+                                {item.text}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : (
+                        plan.actionPlan.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                              SOP Action Plan
+                            </p>
+                            <ol className="list-decimal pl-4 space-y-1 text-xs text-slate-700 leading-relaxed">
+                              {plan.actionPlan.map((step, idx) => (
+                                <li key={idx}>{step}</li>
+                              ))}
+                            </ol>
+                          </div>
+                        )
+                      )}
+
+                      {(siteAnalysis?.engineerDirective || plan.engineerDirective) && (
                         <p className="text-xs text-slate-700 leading-relaxed">
                           <span className="font-semibold text-slate-900">Directive:</span>{' '}
-                          {plan.engineerDirective}
+                          {siteAnalysis?.engineerDirective || plan.engineerDirective}
                         </p>
                       )}
 
-                      {plan.nextChecks.length > 0 && (
-                        <p className="text-xs text-slate-600 leading-relaxed">
-                          <span className="font-semibold text-slate-800">QC checks:</span>{' '}
-                          {plan.nextChecks.join(' · ')}
-                        </p>
+                      {siteAnalysis && siteAnalysis.watchOuts.length > 0 ? (
+                        <div className="space-y-1 text-xs text-slate-600 leading-relaxed">
+                          <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                            Watch-Outs
+                          </p>
+                          <ul className="space-y-0.5">
+                            {siteAnalysis.watchOuts.map((w, idx) => (
+                              <li key={idx}>
+                                <span
+                                  className={`font-mono text-[10px] font-bold uppercase mr-1.5 ${
+                                    w.source === 'SOP' ? 'text-[#C2410C]' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {w.source}
+                                </span>
+                                {w.text}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : (
+                        plan.nextChecks.length > 0 && (
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            <span className="font-semibold text-slate-800">QC checks:</span>{' '}
+                            {plan.nextChecks.join(' · ')}
+                          </p>
+                        )
                       )}
 
                       {onApplyActions && (
                         <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            disabled={pendingActionKey === blockerKey || addedKeys[blockerKey]}
-                            onClick={() => void executeFlagConversion(flagAdapter, 'blocker')}
-                            className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                              addedKeys[blockerKey]
-                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                : plan.suggestedActionType === 'blocker'
-                                  ? 'bg-[#EA580C] border-[#EA580C] text-white hover:bg-[#C2410C]'
-                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            {pendingActionKey === blockerKey ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                            ) : addedKeys[blockerKey] ? (
-                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                            ) : (
-                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                            )}
-                            <span>{addedKeys[blockerKey] ? 'Added Blocker' : 'Add Blocker'}</span>
-                          </button>
-
-                          {offerTimer && (
-                            <button
-                              type="button"
-                              disabled={pendingActionKey === timerKey || addedKeys[timerKey]}
-                              onClick={() => void executeFlagConversion(flagAdapter, 'timer')}
-                              className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                                addedKeys[timerKey]
-                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                  : plan.suggestedActionType === 'timer'
+                          {siteAnalysis && siteAnalysis.suggestedActions.some((a) => a.type !== 'none') ? (
+                            siteAnalysis.suggestedActions
+                              .filter((sa): sa is typeof sa & { type: ConvertActionKind } => sa.type !== 'none')
+                              .map((sa, idx) => {
+                                const saFlag = suggestedActionToFlag(
+                                  plan.project,
+                                  siteAnalysis.siteId || plan.siteId,
+                                  siteAnalysis.engineer || plan.engineer,
+                                  activeSnapshot.snapshot_date,
+                                  sa,
+                                  idx
+                                );
+                                const saKey = `${activeSnapshot.id}:${saFlag.id}:${sa.type}`;
+                                const isPrimary =
+                                  sa.type === 'timer'
                                     ? 'bg-[#0F172A] border-[#0F172A] text-white hover:bg-slate-800'
-                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                              }`}
-                            >
-                              {pendingActionKey === timerKey ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                              ) : addedKeys[timerKey] ? (
-                                <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                              ) : (
-                                <Timer className="w-3.5 h-3.5" aria-hidden="true" />
-                              )}
-                              <span>{addedKeys[timerKey] ? 'Added Timer' : 'Add Timer'}</span>
-                            </button>
-                          )}
+                                    : sa.type === 'blocker'
+                                      ? 'bg-[#EA580C] border-[#EA580C] text-white hover:bg-[#C2410C]'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50';
+                                return (
+                                  <button
+                                    key={saKey}
+                                    type="button"
+                                    disabled={pendingActionKey === saKey || addedKeys[saKey]}
+                                    onClick={() => void executeFlagConversion(saFlag, sa.type)}
+                                    className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                                      addedKeys[saKey]
+                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                        : isPrimary
+                                    }`}
+                                  >
+                                  {pendingActionKey === saKey ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                  ) : addedKeys[saKey] ? (
+                                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                  ) : sa.type === 'timer' ? (
+                                    <Timer className="w-3.5 h-3.5" aria-hidden="true" />
+                                  ) : sa.type === 'blocker' ? (
+                                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <StickyNote className="w-3.5 h-3.5" aria-hidden="true" />
+                                  )}
+                                  <span className="truncate max-w-[200px]">
+                                    {addedKeys[saKey]
+                                      ? `Added ${sa.type}`
+                                      : `+ ${
+                                          sa.type === 'timer'
+                                            ? `Timer: ${sa.elementLabel || 'Pour'}`
+                                            : sa.type === 'blocker'
+                                              ? 'Blocker'
+                                              : 'Note'
+                                        }`}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={pendingActionKey === blockerKey || addedKeys[blockerKey]}
+                                onClick={() => void executeFlagConversion(flagAdapter, 'blocker')}
+                                className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                                  addedKeys[blockerKey]
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                    : plan.suggestedActionType === 'blocker'
+                                      ? 'bg-[#EA580C] border-[#EA580C] text-white hover:bg-[#C2410C]'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                {pendingActionKey === blockerKey ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                ) : addedKeys[blockerKey] ? (
+                                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                ) : (
+                                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                                )}
+                                <span>{addedKeys[blockerKey] ? 'Added Blocker' : 'Add Blocker'}</span>
+                              </button>
 
-                          <button
-                            type="button"
-                            disabled={pendingActionKey === noteKey || addedKeys[noteKey]}
-                            onClick={() => void executeFlagConversion(flagAdapter, 'note')}
-                            className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                              addedKeys[noteKey]
-                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            {pendingActionKey === noteKey ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                            ) : addedKeys[noteKey] ? (
-                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                            ) : (
-                              <StickyNote className="w-3.5 h-3.5" aria-hidden="true" />
-                            )}
-                            <span>{addedKeys[noteKey] ? 'Added Note' : 'Add Site Note'}</span>
-                          </button>
+                              {offerTimer && (
+                                <button
+                                  type="button"
+                                  disabled={pendingActionKey === timerKey || addedKeys[timerKey]}
+                                  onClick={() => void executeFlagConversion(flagAdapter, 'timer')}
+                                  className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                                    addedKeys[timerKey]
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                      : plan.suggestedActionType === 'timer'
+                                        ? 'bg-[#0F172A] border-[#0F172A] text-white hover:bg-slate-800'
+                                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {pendingActionKey === timerKey ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                  ) : addedKeys[timerKey] ? (
+                                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <Timer className="w-3.5 h-3.5" aria-hidden="true" />
+                                  )}
+                                  <span>{addedKeys[timerKey] ? 'Added Timer' : 'Add Timer'}</span>
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                disabled={pendingActionKey === noteKey || addedKeys[noteKey]}
+                                onClick={() => void executeFlagConversion(flagAdapter, 'note')}
+                                className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                                  addedKeys[noteKey]
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                {pendingActionKey === noteKey ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                ) : addedKeys[noteKey] ? (
+                                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                ) : (
+                                  <StickyNote className="w-3.5 h-3.5" aria-hidden="true" />
+                                )}
+                                <span>{addedKeys[noteKey] ? 'Added Note' : 'Add Site Note'}</span>
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
+
+                      {isDsrOpen && <FullDsrHistoryDrawer reports={siteHistory} />}
 
                       {actionErrorByFlag[plan.id] && (
                         <p className="text-xs text-amber-800">{actionErrorByFlag[plan.id]}</p>
@@ -1804,7 +2706,7 @@ export function ErpInsightsTab({
                             type="button"
                             onClick={() =>
                               void executeFlagConversion(
-                                flagAdapter,
+                                pickerState.flag ?? flagAdapter,
                                 pickerState.kind,
                                 pickerState.siteId
                               )
