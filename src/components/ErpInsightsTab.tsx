@@ -543,6 +543,19 @@ function shouldOfferTimerForPlan(plan: ErpSitePlan): boolean {
 
 type ErpSubTab = 'schedule' | 'sites' | 'alerts' | 'more';
 
+function readApiError(raw: unknown, fallback: string): string {
+  if (typeof raw === 'string' && raw.trim()) return raw;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { code?: unknown; message?: unknown };
+    const msg = typeof obj.message === 'string' && obj.message.trim() ? obj.message.trim() : '';
+    const code = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : '';
+    if (msg && code) return `${msg} (${code})`;
+    if (msg) return msg;
+    if (code) return code;
+  }
+  return fallback;
+}
+
 const ERP_SUBTAB_STORAGE_KEY = 'jcg_erp_subtab';
 
 function readErpSubTabFromStorage(): ErpSubTab {
@@ -678,7 +691,7 @@ export function ErpInsightsTab({
       }
 
       if (!resp.ok) {
-        setErrorMessage(json.error || 'Could not load ERP snapshots.');
+        setErrorMessage(readApiError(json.error, 'Could not load ERP snapshots.'));
         return;
       }
 
@@ -805,7 +818,10 @@ export function ErpInsightsTab({
         };
         if (!resp.ok) {
           setWarningMessage(
-            json.error || 'Per-site analyses saved, but final schedule synthesis failed.'
+            readApiError(
+              json.error,
+              'Per-site analyses saved, but final schedule synthesis failed.'
+            )
           );
           return { ok: false, ragNote: '' };
         }
@@ -875,7 +891,7 @@ export function ErpInsightsTab({
         if (!resp.ok || !json.siteAnalysis) {
           return {
             ok: false as const,
-            error: json.error || `Failed to analyze ${projectName}`,
+            error: readApiError(json.error, `Failed to analyze ${projectName}`),
           };
         }
         applySiteAnalysisLocally(snapshotId, projectName, json.siteAnalysis);
@@ -1052,7 +1068,9 @@ export function ErpInsightsTab({
       }
 
       if (!resp.ok || !json.snapshot) {
-        setErrorMessage(json.error || 'ERP sync failed. Please check server configuration.');
+        setErrorMessage(
+          readApiError(json.error, 'ERP sync failed. Please check server configuration.')
+        );
         setQueueState(INITIAL_QUEUE_STATE);
         return;
       }

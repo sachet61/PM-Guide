@@ -13,7 +13,7 @@ import {
   TOTAL_ROUTINE_ITEMS,
   type RoutineItemDef,
   type SiteToggleKey,
-} from './jcg-standards';
+} from './jcg-standards.ts';
 
 /**
  * Returns local calendar date formatted as YYYY-MM-DD.
