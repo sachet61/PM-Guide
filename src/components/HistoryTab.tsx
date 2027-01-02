@@ -87,7 +87,7 @@ export function HistoryTab({
         kind: 'site-log',
         siteId: l.site_id,
         title: `${site?.name ?? 'Site'} — Site Log`,
-        subtitle: `${site?.engineer_name ?? ''} · ${checks}/6 checks${
+        subtitle: `Legacy (Read-only) · ${site?.engineer_name ?? ''} · ${checks}/6 checks${
           l.focus_tag !== 'Normal' ? ` · ${l.focus_tag}` : ''
         }`,
         body: l.pm_log_note.trim(),

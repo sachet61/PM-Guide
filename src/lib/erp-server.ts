@@ -20,6 +20,7 @@ import {
   persistWorkingAiKeyIndexNonBlocking,
 } from './gemini-keys-db.ts';
 import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
+import { buildTomorrowEngineerPlan } from './dispatch-planner.ts';
 import {
   buildCompactErpDigest,
   fetchJadanErpRawPayloads,
@@ -1846,6 +1847,12 @@ export function sanitizePmBriefing(
           engineerDispatches,
           fallbackBriefing.engineerDirectives
         );
+  const tomorrowPlan = buildTomorrowEngineerPlan({
+    snapshotDate: digest.snapshotDate,
+    digest,
+    todayDispatches: engineerDispatches,
+    todayDirectives: engineerDirectives,
+  });
 
   return {
     redFlags: redFlags.length > 0 ? redFlags : fallbackBriefing.redFlags,
@@ -1853,6 +1860,8 @@ export function sanitizePmBriefing(
     engineerDispatches,
     pinnedAppointments: pins.length > 0 ? pins : fallbackBriefing.pinnedAppointments ?? [],
     engineerDirectives,
+    tomorrowEngineerDispatches: tomorrowPlan.engineerDispatches,
+    tomorrowEngineerDirectives: tomorrowPlan.engineerDirectives,
     simonBrief,
     procurementList,
     crossCheckFindings,
@@ -2359,6 +2368,13 @@ export function buildFallbackErpInsights(
     `- **${m.pendingVerificationsCount}** pending verifications and **${m.pendingLeaveCount}** pending leave requests.`,
   ];
 
+  const tomorrowPlan = buildTomorrowEngineerPlan({
+    snapshotDate: digest.snapshotDate,
+    digest,
+    todayDispatches: engineerDispatches,
+    todayDirectives: engineerDirectives,
+  });
+
   return {
     summary_markdown: summaryLines.join('\n'),
     action_items: actionItems.slice(0, 15),
@@ -2368,6 +2384,8 @@ export function buildFallbackErpInsights(
       engineerDispatches,
       pinnedAppointments: pins,
       engineerDirectives,
+      tomorrowEngineerDispatches: tomorrowPlan.engineerDispatches,
+      tomorrowEngineerDirectives: tomorrowPlan.engineerDirectives,
       simonBrief,
       procurementList,
       crossCheckFindings: [],
@@ -4043,14 +4061,24 @@ async function handleErpFinalizeDispatch(params: {
     ...extraProcItems.slice(0, 6),
   ].slice(0, 12);
 
+  const enrichedDirectives = deriveEngineerDirectivesFromDispatches(
+    enrichedDispatches,
+    baseFallback.pmBriefing.engineerDirectives
+  );
+  const enrichedTomorrowPlan = buildTomorrowEngineerPlan({
+    snapshotDate: digest.snapshotDate,
+    digest,
+    todayDispatches: enrichedDispatches,
+    todayDirectives: enrichedDirectives,
+  });
+
   const enrichedFallbackBriefing: ErpPmBriefing = {
     ...baseFallback.pmBriefing,
     sitePlans: enrichedPlans,
     engineerDispatches: enrichedDispatches,
-    engineerDirectives: deriveEngineerDirectivesFromDispatches(
-      enrichedDispatches,
-      baseFallback.pmBriefing.engineerDirectives
-    ),
+    engineerDirectives: enrichedDirectives,
+    tomorrowEngineerDispatches: enrichedTomorrowPlan.engineerDispatches,
+    tomorrowEngineerDirectives: enrichedTomorrowPlan.engineerDirectives,
     redFlags: enrichedRedFlags,
     procurementList: {
       ...baseFallback.pmBriefing.procurementList,

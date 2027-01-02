@@ -461,8 +461,8 @@ export function SettingsDrawer({ open, useSupabase, onClose }: SettingsDrawerPro
 
                 <ToggleRow
                   id="toggle-auto-summary"
-                  label="Auto Daily & Next-Day Brief"
-                  description="Update today's Daily Summary & Tomorrow's Priorities automatically after each batch."
+                  label="Generate Draft Daily & Next-Day Brief"
+                  description="Save a reviewable draft in WA Inbox after each batch. Never overwrites your Daily Log until you tap Accept."
                   checked={settings.autoDailySummaryEnabled}
                   onChange={(v) => update('autoDailySummaryEnabled', v)}
                 />

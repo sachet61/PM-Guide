@@ -22,8 +22,11 @@ import {
   DEFAULT_APP_SETTINGS,
   SETTINGS_DEDUPE_KEY,
   SETTINGS_LOCAL_KEY,
+  WA_SUMMARY_DRAFT_DEDUPE_KEY,
   sanitizeAppSettings,
+  sanitizeWhatsappDailySummaryDraft,
   type AppSettings,
+  type WhatsappDailySummaryDraft,
 } from '../lib/app-settings';
 import { formatDateShort } from '../lib/domain-utils';
 import { supabase } from '../lib/supabase';
@@ -34,6 +37,7 @@ import {
   matchWhatsappContact,
   shiftIsoDate,
   stripSelfWhatsappPrefix,
+  upsertManagedContextBlock,
 } from '../lib/whatsapp-context';
 import type { WhatsappInboxItem, WorkspaceData } from '../types/database';
 
@@ -44,6 +48,14 @@ interface WhatsappInboxPanelProps {
   onApplyActions: (
     actions: AiChatAction[],
     options?: { targetDate?: string }
+  ) => Promise<void>;
+  onSaveSummary?: (
+    targetDate: string,
+    payload: {
+      general_log: string;
+      ceo_simon_sync_notes: string;
+      tomorrow_priorities: string;
+    }
   ) => Promise<void>;
   onPendingCountChange?: (count: number) => void;
 }
@@ -64,6 +76,7 @@ export function WhatsappInboxPanel({
   useSupabase,
   workspace,
   onApplyActions,
+  onSaveSummary,
   onPendingCountChange,
 }: WhatsappInboxPanelProps) {
   const [items, setItems] = useState<WhatsappInboxItem[]>([]);
@@ -76,6 +89,8 @@ export function WhatsappInboxPanel({
   const [guideOpen, setGuideOpen] = useState(false);
   const [dailyRecap, setDailyRecap] = useState('');
   const [nextDayBrief, setNextDayBrief] = useState('');
+  const [summaryDraft, setSummaryDraft] = useState<WhatsappDailySummaryDraft | null>(null);
+  const [draftBusy, setDraftBusy] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings>(() => {
     try {
       const raw = window.localStorage.getItem(SETTINGS_LOCAL_KEY);
@@ -176,13 +191,14 @@ export function WhatsappInboxPanel({
       setItems([]);
       setDailyRecap('');
       setNextDayBrief('');
+      setSummaryDraft(null);
       onPendingCountChange?.(0);
       return;
     }
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [inboxRes, summaryRes] = await Promise.all([
+      const [inboxRes, summaryRes, draftRes] = await Promise.all([
         supabase
           .from('whatsapp_inbox')
           .select('*')
@@ -193,6 +209,11 @@ export function WhatsappInboxPanel({
           .from('pm_daily_summaries')
           .select('general_log, tomorrow_priorities')
           .eq('log_date', logDate)
+          .maybeSingle(),
+        supabase
+          .from('whatsapp_inbox')
+          .select('ai_actions_json')
+          .eq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY)
           .maybeSingle(),
       ]);
       if (inboxRes.error) {
@@ -208,6 +229,9 @@ export function WhatsappInboxPanel({
       } | null;
       setDailyRecap(extractManagedContextBlock(summaryRow?.general_log));
       setNextDayBrief(extractManagedContextBlock(summaryRow?.tomorrow_priorities));
+
+      const rawDraft = (draftRes.data as { ai_actions_json?: unknown } | null)?.ai_actions_json;
+      setSummaryDraft(sanitizeWhatsappDailySummaryDraft(rawDraft));
     } catch (err) {
       setErrorMessage(
         err instanceof Error
@@ -228,6 +252,7 @@ export function WhatsappInboxPanel({
         .select('*')
         .eq('status', 'Applied')
         .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+        .neq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY)
         .order('processed_at', { ascending: false })
         .limit(30);
       if (error) throw new Error(error.message);
@@ -429,6 +454,7 @@ export function WhatsappInboxPanel({
         remainingPending?: number;
         contextMessagesRead?: number;
         dailyContextUpdated?: boolean;
+        dailyContextDraftSaved?: boolean;
         cooldownActive?: boolean;
         waitSeconds?: number;
         reason?: string;
@@ -467,9 +493,11 @@ export function WhatsappInboxPanel({
           (data.remainingPending ?? 0) > 0
             ? ` · ${data.remainingPending} still queued.`
             : '';
-        const summaryNote = data.dailyContextUpdated
-          ? ' Daily brief updated.'
-          : '';
+        const summaryNote = data.dailyContextDraftSaved
+          ? ' Draft daily brief ready for review.'
+          : data.dailyContextUpdated
+            ? ' Daily brief updated.'
+            : '';
         setStatusMessage(
           `Processed ${data.processed} message${data.processed === 1 ? '' : 's'}${ctxNote}${archiveNote}.${remNote}${summaryNote}`
         );
@@ -555,7 +583,8 @@ export function WhatsappInboxPanel({
         .from('whatsapp_inbox')
         .delete()
         .eq('id', itemId)
-        .neq('dedupe_key', SETTINGS_DEDUPE_KEY);
+        .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+        .neq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY);
       if (error) throw new Error(error.message);
       setArchivedItems((prev) => prev.filter((r) => r.id !== itemId));
     } catch (err) {
@@ -564,6 +593,94 @@ export function WhatsappInboxPanel({
       );
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleAcceptSummaryDraft = async () => {
+    if (!supabase || !summaryDraft || draftBusy) return;
+    setDraftBusy(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const targetDate = summaryDraft.logDate || logDate;
+      const { data: existingRow, error: readErr } = await supabase
+        .from('pm_daily_summaries')
+        .select('general_log, ceo_simon_sync_notes, tomorrow_priorities')
+        .eq('log_date', targetDate)
+        .maybeSingle();
+      if (readErr) throw new Error(readErr.message);
+
+      const cur = existingRow as {
+        general_log?: string | null;
+        ceo_simon_sync_notes?: string | null;
+        tomorrow_priorities?: string | null;
+      } | null;
+
+      const nextGeneralLog = summaryDraft.generalBlock
+        ? upsertManagedContextBlock(cur?.general_log, summaryDraft.generalBlock)
+        : (cur?.general_log ?? '');
+      const nextTomorrowPriorities = summaryDraft.tomorrowBlock
+        ? upsertManagedContextBlock(cur?.tomorrow_priorities, summaryDraft.tomorrowBlock)
+        : (cur?.tomorrow_priorities ?? '');
+      const nextPayload = {
+        general_log: nextGeneralLog,
+        ceo_simon_sync_notes: cur?.ceo_simon_sync_notes ?? '',
+        tomorrow_priorities: nextTomorrowPriorities,
+      };
+
+      if (onSaveSummary) {
+        await onSaveSummary(targetDate, nextPayload);
+      } else {
+        const { error: saveErr } = await supabase.from('pm_daily_summaries').upsert(
+          {
+            log_date: targetDate,
+            ...nextPayload,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'log_date' }
+        );
+        if (saveErr) throw new Error(saveErr.message);
+      }
+
+      const { error: delErr } = await supabase
+        .from('whatsapp_inbox')
+        .delete()
+        .eq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY);
+      if (delErr) throw new Error(delErr.message);
+
+      setSummaryDraft(null);
+      if (targetDate === logDate) {
+        setDailyRecap(extractManagedContextBlock(nextGeneralLog));
+        setNextDayBrief(extractManagedContextBlock(nextTomorrowPriorities));
+      }
+      setStatusMessage(`Accepted WhatsApp daily brief into ${formatDateShort(targetDate)}.`);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not accept draft daily brief.'
+      );
+    } finally {
+      setDraftBusy(false);
+    }
+  };
+
+  const handleDismissSummaryDraft = async () => {
+    if (!supabase || !summaryDraft || draftBusy) return;
+    setDraftBusy(true);
+    setErrorMessage(null);
+    try {
+      const { error } = await supabase
+        .from('whatsapp_inbox')
+        .delete()
+        .eq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY);
+      if (error) throw new Error(error.message);
+      setSummaryDraft(null);
+      setStatusMessage('Dismissed draft daily brief.');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not dismiss draft daily brief.'
+      );
+    } finally {
+      setDraftBusy(false);
     }
   };
 
@@ -576,7 +693,8 @@ export function WhatsappInboxPanel({
         .from('whatsapp_inbox')
         .delete()
         .eq('status', 'Applied')
-        .neq('dedupe_key', SETTINGS_DEDUPE_KEY);
+        .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+        .neq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY);
       if (error) throw new Error(error.message);
       setArchivedItems([]);
       setConfirmClearArchived(false);
@@ -812,7 +930,60 @@ export function WhatsappInboxPanel({
         </div>
       )}
 
-      {/* Rolling Daily Context & Next-Day Brief */}
+      {/* Draft Daily Brief (Awaiting PM Review — never auto-written) */}
+      {useSupabase && summaryDraft && (
+        <div className="bg-amber-50/70 border border-amber-300 rounded-2xl p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-slate-900">
+                Draft Daily Brief · {formatDateShort(summaryDraft.logDate)}
+              </p>
+              <p className="text-[11px] text-amber-800">
+                Awaiting review · generated {formatRelativeTime(summaryDraft.generatedAt) || 'recently'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={draftBusy}
+                onClick={() => void handleDismissSummaryDraft()}
+                className="min-h-[32px] px-2.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                disabled={draftBusy}
+                onClick={() => void handleAcceptSummaryDraft()}
+                className="min-h-[32px] px-3 rounded-lg bg-[#0F172A] text-white text-[11px] font-semibold hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+              >
+                {draftBusy ? (
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Check className="w-3 h-3" aria-hidden="true" />
+                )}
+                <span>Accept to Daily Log</span>
+              </button>
+            </div>
+          </div>
+          {summaryDraft.generalBlock && (
+            <div className="text-xs text-slate-800 bg-white border border-amber-200/80 rounded-xl px-3 py-2 whitespace-pre-wrap leading-relaxed">
+              {summaryDraft.generalBlock}
+            </div>
+          )}
+          {summaryDraft.tomorrowBlock && (
+            <div className="text-xs text-slate-800 bg-white border border-orange-200/80 rounded-xl px-3 py-2 whitespace-pre-wrap leading-relaxed">
+              {summaryDraft.tomorrowBlock}
+            </div>
+          )}
+          <p className="text-[11px] text-slate-600">
+            Accepting merges this draft into your Daily Summary &amp; Tomorrow&apos;s Priorities
+            without overwriting your hand-typed notes.
+          </p>
+        </div>
+      )}
+
+      {/* Accepted Rolling Daily Context & Next-Day Brief */}
       {useSupabase && (dailyRecap || nextDayBrief) && (
         <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -853,8 +1024,8 @@ export function WhatsappInboxPanel({
             </div>
           )}
           <p className="text-[11px] text-slate-500">
-            Synced automatically into your Routine tab&apos;s Daily Summary &amp; Tomorrow&apos;s
-            Priorities without touching your manual notes.
+            Accepted into your Routine tab&apos;s Daily Summary &amp; Tomorrow&apos;s Priorities
+            without touching your manual notes.
           </p>
         </div>
       )}
@@ -1417,12 +1588,16 @@ export function WhatsappInboxPanel({
 
             <div className="pt-2 border-t border-slate-100 space-y-2">
               <p className="font-semibold text-slate-900">
-                Macro 2 — Scheduled Batch Timer (Replaces Vercel Cron)
+                Macro 2 — Afternoon Batch Timer (Pairs with Morning Vercel Cron)
+              </p>
+              <p className="text-[11px] text-slate-600">
+                Vercel Hobby runs one daily morning batch at <strong>08:45 NPT</strong> (03:00 UTC).
+                Use MacroDroid for afternoon runs.
               </p>
               <ol className="list-decimal list-inside space-y-1">
                 <li>
-                  Trigger: <strong>Date/Time → Regular Interval</strong> every{' '}
-                  <strong>15 minutes</strong> (or 30 min).
+                  Trigger: <strong>Date/Time → Time of Day</strong> (e.g., <strong>13:00</strong> and{' '}
+                  <strong>17:30 NPT</strong>, or a Regular Interval).
                 </li>
                 <li>
                   Action: <strong>HTTP Request → POST</strong> to the URL below with the

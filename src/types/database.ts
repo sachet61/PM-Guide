@@ -80,6 +80,7 @@ export interface Blocker {
   status: BlockerStatus;
   created_at: string;
   resolved_at: string | null;
+  archived_at?: string | null;
 }
 
 export interface SiteHoldPoint {

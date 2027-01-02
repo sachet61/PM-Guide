@@ -277,6 +277,57 @@ export async function deleteResolvedBlockers(useSupabase: boolean): Promise<void
   }
 }
 
+function normalizeBlockerArchiveError(err: { code?: string; message?: string }): Error {
+  const msg = err.message || 'Could not update blocker archive status.';
+  if (err.code === '42703' || /archived_at/i.test(msg)) {
+    return new Error(
+      'Blocker archiving requires running supabase/migrations/20270102_blocker_archive.sql in Supabase SQL Editor.'
+    );
+  }
+  return new Error(msg);
+}
+
+export async function archiveBlocker(
+  useSupabase: boolean,
+  id: string
+): Promise<string> {
+  const archived_at = new Date().toISOString();
+  if (useSupabase && supabase) {
+    const { error } = await supabase
+      .from('blockers')
+      .update({ archived_at })
+      .eq('id', id);
+    if (error) throw normalizeBlockerArchiveError(error);
+  }
+  return archived_at;
+}
+
+export async function archiveResolvedBlockers(useSupabase: boolean): Promise<string> {
+  const archived_at = new Date().toISOString();
+  if (useSupabase && supabase) {
+    const { error } = await supabase
+      .from('blockers')
+      .update({ archived_at })
+      .eq('status', 'Resolved')
+      .is('archived_at', null);
+    if (error) throw normalizeBlockerArchiveError(error);
+  }
+  return archived_at;
+}
+
+export async function restoreArchivedBlocker(
+  useSupabase: boolean,
+  id: string
+): Promise<void> {
+  if (useSupabase && supabase) {
+    const { error } = await supabase
+      .from('blockers')
+      .update({ archived_at: null })
+      .eq('id', id);
+    if (error) throw normalizeBlockerArchiveError(error);
+  }
+}
+
 export async function upsertHoldPoint(
   useSupabase: boolean,
   record: Omit<SiteHoldPoint, 'id' | 'updated_at'>

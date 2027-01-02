@@ -33,6 +33,8 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { supabase } from '../lib/supabase';
+import { buildTomorrowEngineerPlan } from '../lib/dispatch-planner';
+import { addDaysISO } from '../lib/domain-utils';
 import type { AiChatAction } from '../lib/ai-actions';
 import type { Site } from '../types/database';
 import type {
@@ -329,8 +331,8 @@ function renderInlineMarkdown(text: string): ReactNode[] {
 /**
  * Safe React-based markdown renderer (zero dangerouslySetInnerHTML).
  */
-function SafeSummaryMarkdown({ markdown }: { markdown: string }) {
-  const lines = markdown.split(/\r?\n/);
+function SafeSummaryMarkdown({ markdown }: { markdown?: string | null }) {
+  const lines = (markdown ?? '').split(/\r?\n/);
   const blocks: ReactNode[] = [];
   let listBuffer: string[] = [];
   let key = 0;
@@ -544,7 +546,7 @@ type ErpSubTab = 'schedule' | 'sites' | 'alerts' | 'more';
 const ERP_SUBTAB_STORAGE_KEY = 'jcg_erp_subtab';
 
 function readErpSubTabFromStorage(): ErpSubTab {
-  if (typeof window === 'undefined') return 'schedule';
+  if (typeof window === 'undefined') return 'alerts';
   try {
     const raw = window.localStorage.getItem(ERP_SUBTAB_STORAGE_KEY);
     if (raw === 'schedule' || raw === 'sites' || raw === 'alerts' || raw === 'more') {
@@ -553,7 +555,7 @@ function readErpSubTabFromStorage(): ErpSubTab {
   } catch {
     // Ignore storage access errors (private mode, sandboxed iframe).
   }
-  return 'schedule';
+  return 'alerts';
 }
 
 export function ErpInsightsTab({
@@ -598,7 +600,8 @@ export function ErpInsightsTab({
   const [expandedDsrSites, setExpandedDsrSites] = useState<Record<string, boolean>>({});
   const [finalizing, setFinalizing] = useState(false);
 
-  // Dispatch schedule filter, diagnostics drawer, and manual time-pinned appointments
+  // Dispatch schedule filter, Today/Tomorrow toggle, diagnostics drawer, and manual time-pinned appointments
+  const [scheduleDay, setScheduleDay] = useState<'today' | 'tomorrow'>('today');
   const [selectedEngineer, setSelectedEngineer] = useState<string>('ALL');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showPinForm, setShowPinForm] = useState(false);
@@ -1320,10 +1323,60 @@ export function ErpInsightsTab({
     [queueState.statuses]
   );
 
+  const scheduleSnapshotDate = activeSnapshot?.snapshot_date || logDate || new Date().toISOString().slice(0, 10);
+  const tomorrowScheduleDate = useMemo(
+    () => addDaysISO(scheduleSnapshotDate, 1),
+    [scheduleSnapshotDate]
+  );
+
+  const computedTomorrowPlan = useMemo(() => {
+    const savedDispatches = pmBriefing?.tomorrowEngineerDispatches;
+    const savedDirectives = pmBriefing?.tomorrowEngineerDirectives;
+    if (savedDispatches && savedDispatches.length > 0) {
+      return {
+        targetDate: tomorrowScheduleDate,
+        engineerDispatches: savedDispatches,
+        engineerDirectives: savedDirectives ?? [],
+      };
+    }
+    return buildTomorrowEngineerPlan({
+      snapshotDate: scheduleSnapshotDate,
+      digest,
+      todayDispatches: engineerDispatches,
+      todayDirectives: engineerDirectives,
+    });
+  }, [
+    digest,
+    engineerDirectives,
+    engineerDispatches,
+    pmBriefing?.tomorrowEngineerDirectives,
+    pmBriefing?.tomorrowEngineerDispatches,
+    scheduleSnapshotDate,
+    tomorrowScheduleDate,
+  ]);
+
+  const activeEngineerDispatches =
+    scheduleDay === 'tomorrow'
+      ? computedTomorrowPlan.engineerDispatches
+      : engineerDispatches;
+  const activeEngineerDirectives =
+    scheduleDay === 'tomorrow'
+      ? computedTomorrowPlan.engineerDirectives
+      : engineerDirectives;
+
   const visibleDispatches = useMemo(() => {
-    if (selectedEngineer === 'ALL') return engineerDispatches;
-    return engineerDispatches.filter((d) => d.engineer === selectedEngineer);
-  }, [engineerDispatches, selectedEngineer]);
+    if (selectedEngineer === 'ALL') return activeEngineerDispatches;
+    return activeEngineerDispatches.filter((d) => d.engineer === selectedEngineer);
+  }, [activeEngineerDispatches, selectedEngineer]);
+
+  useEffect(() => {
+    if (
+      selectedEngineer !== 'ALL' &&
+      !activeEngineerDispatches.some((d) => d.engineer === selectedEngineer)
+    ) {
+      setSelectedEngineer('ALL');
+    }
+  }, [activeEngineerDispatches, selectedEngineer]);
 
   const erpEngineerNames = useMemo(() => {
     const names = new Set<string>();
@@ -1687,7 +1740,7 @@ export function ErpInsightsTab({
         </div>
       ) : (
         <>
-          {/* Sticky Horizontal ERP Sub-Navigation (Schedule / Sites / Alerts / More) */}
+          {/* Sticky Horizontal ERP Sub-Navigation (Alerts / Schedule / Sites / More) */}
           <nav
             aria-label="ERP sections"
             className="sticky top-14 z-20 -mx-4 px-4 lg:-mx-6 lg:px-6 bg-[#F4F6F8]/95 backdrop-blur-sm border-b border-slate-200"
@@ -1695,6 +1748,15 @@ export function ErpInsightsTab({
             <div role="tablist" className="grid grid-cols-4 sm:flex sm:items-center sm:gap-2 overflow-x-auto">
               {(
                 [
+                  {
+                    id: 'alerts' as const,
+                    label: 'Alerts',
+                    count: missingReportsCount + redFlags.length + metrics.lowStockCount,
+                    tone:
+                      missingReportsCount + redFlags.length + metrics.lowStockCount > 0
+                        ? 'text-[#C2410C] font-semibold'
+                        : 'text-slate-500',
+                  },
                   {
                     id: 'schedule' as const,
                     label: 'Schedule',
@@ -1709,15 +1771,6 @@ export function ErpInsightsTab({
                         ? `${missingReportsCount}/${sitePlans.length || metrics.activeProjects}`
                         : sitePlans.length || metrics.activeProjects,
                     tone: missingReportsCount > 0 ? 'text-red-700 font-semibold' : 'text-slate-500',
-                  },
-                  {
-                    id: 'alerts' as const,
-                    label: 'Alerts',
-                    count: redFlags.length + metrics.lowStockCount,
-                    tone:
-                      redFlags.length + metrics.lowStockCount > 0
-                        ? 'text-[#C2410C] font-semibold'
-                        : 'text-slate-500',
                   },
                   {
                     id: 'more' as const,
@@ -1857,7 +1910,7 @@ export function ErpInsightsTab({
             </section>
           )}
 
-          {/* PM-FIRST: Today's Engineer Dispatch Schedule (09:00–17:00, location-clustered) */}
+          {/* PM-FIRST: Today / Tomorrow Engineer Dispatch Schedule (09:00–17:00, location-clustered) */}
           {erpSubTab === 'schedule' && (
           <section className="space-y-3">
             <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
@@ -1865,49 +1918,95 @@ export function ErpInsightsTab({
                 <div className="space-y-0.5 min-w-0">
                   <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                     <Clock className="w-4 h-4 text-[#EA580C] shrink-0" aria-hidden="true" />
-                    <span>Today&apos;s Engineer Dispatch Schedule</span>
+                    <span>
+                      {scheduleDay === 'tomorrow'
+                        ? "Tomorrow's Engineer Dispatch Schedule"
+                        : "Today's Engineer Dispatch Schedule"}
+                    </span>
                   </h3>
                   <p className="text-xs text-slate-500 font-mono tabular-nums">
-                    09:00–17:00 NPT · 60–90 min visits · {engineerDispatches.length} engineer
-                    {engineerDispatches.length === 1 ? '' : 's'} · {metrics.activeProjects} active sites
+                    {scheduleDay === 'tomorrow' ? tomorrowScheduleDate : scheduleSnapshotDate} · 09:00–17:00 NPT ·{' '}
+                    {activeEngineerDispatches.length} engineer
+                    {activeEngineerDispatches.length === 1 ? '' : 's'} · {metrics.activeProjects} active sites
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!pinEngineer && erpEngineerNames[0]) setPinEngineer(erpEngineerNames[0]);
-                      if (!pinProject && erpProjectNames[0]) setPinProject(erpProjectNames[0]);
-                      setShowPinForm((v) => !v);
-                    }}
-                    className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  <div
+                    role="group"
+                    aria-label="Schedule day"
+                    className="inline-flex items-center p-1 bg-slate-100 rounded-lg"
                   >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Pin Appointment</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={finalizing || queueState.active}
-                    onClick={() => void handleRebuildScheduleOnly()}
-                    className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 ${
-                      pinsDirty
-                        ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white'
-                        : 'border border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    {finalizing ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    <span>{pinsDirty ? 'Re-route Schedule' : 'Rebuild Schedule'}</span>
-                  </button>
+                    <button
+                      type="button"
+                      aria-pressed={scheduleDay === 'today'}
+                      onClick={() => setScheduleDay('today')}
+                      className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        scheduleDay === 'today'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={scheduleDay === 'tomorrow'}
+                      onClick={() => setScheduleDay('tomorrow')}
+                      className={`min-h-[36px] px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        scheduleDay === 'tomorrow'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Tomorrow
+                    </button>
+                  </div>
+
+                  {scheduleDay === 'today' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!pinEngineer && erpEngineerNames[0]) setPinEngineer(erpEngineerNames[0]);
+                          if (!pinProject && erpProjectNames[0]) setPinProject(erpProjectNames[0]);
+                          setShowPinForm((v) => !v);
+                        }}
+                        className="min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Pin Appointment</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={finalizing || queueState.active}
+                        onClick={() => void handleRebuildScheduleOnly()}
+                        className={`min-h-[44px] sm:min-h-[36px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                          pinsDirty
+                            ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white'
+                            : 'border border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        {finalizing ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{pinsDirty ? 'Re-route Schedule' : 'Rebuild Schedule'}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
-              {/* Inline Manual Pin Form */}
-              {showPinForm && (
+              {scheduleDay === 'tomorrow' && (
+                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2 leading-relaxed">
+                  Auto-planned from ERP DSR tomorrow plans, recent concrete pours, material requirements, open blockers, and pending DSR follow-ups. Fixed pins apply to <strong>Today</strong> only.
+                </p>
+              )}
+
+              {/* Inline Manual Pin Form (Today only) */}
+              {scheduleDay === 'today' && showPinForm && (
                 <div className="border-b border-slate-100 pb-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
                   <label className="space-y-1 text-xs text-slate-600">
                     <span className="font-semibold text-slate-800">Engineer</span>
@@ -1990,8 +2089,8 @@ export function ErpInsightsTab({
                 </div>
               )}
 
-              {/* Active Fixed Appointments (Auto + Manual) */}
-              {combinedPins.length > 0 && (
+              {/* Active Fixed Appointments (Auto + Manual, Today only) */}
+              {scheduleDay === 'today' && combinedPins.length > 0 && (
                 <div className="space-y-1.5 border-b border-slate-100 pb-3">
                   <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
                     Fixed Appointments ({combinedPins.length})
@@ -2032,7 +2131,7 @@ export function ErpInsightsTab({
               )}
 
               {/* Engineer Filter Controls */}
-              {engineerDispatches.length > 1 && (
+              {activeEngineerDispatches.length > 1 && (
                 <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit max-w-full overflow-x-auto">
                   <button
                     type="button"
@@ -2043,9 +2142,9 @@ export function ErpInsightsTab({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    All ({engineerDispatches.length})
+                    All ({activeEngineerDispatches.length})
                   </button>
-                  {engineerDispatches.map((d) => (
+                  {activeEngineerDispatches.map((d) => (
                     <button
                       key={d.engineer}
                       type="button"
@@ -2062,7 +2161,7 @@ export function ErpInsightsTab({
                 </div>
               )}
 
-              {engineerDispatches.length === 0 && (
+              {activeEngineerDispatches.length === 0 && (
                 <p className="text-xs text-slate-500">
                   Tap <strong>Sync Now</strong> to generate 09:00–17:00 engineer visit routes across all active ERP sites.
                 </p>
@@ -2073,11 +2172,11 @@ export function ErpInsightsTab({
             {visibleDispatches.length > 0 && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {visibleDispatches.map((disp) => {
-                  const copyId = `dispatch-${disp.engineer}`;
+                  const copyId = `dispatch-${scheduleDay}-${disp.engineer}`;
                   const isCopied = copiedKey === copyId;
                   return (
                     <article
-                      key={disp.engineer}
+                      key={`${scheduleDay}-${disp.engineer}`}
                       className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4"
                     >
                       <div className="space-y-3">
@@ -2108,7 +2207,10 @@ export function ErpInsightsTab({
                             const slotAnalysis = siteAnalysisByNorm.get(slotNormKey);
                             const slotLatestDsr = siteHistoryByNorm.get(slotNormKey)?.[0];
                             const isReanalyzing = Boolean(reanalyzingSite[slot.project]);
-                            const slotPriority = slotAnalysis?.priorityTag ?? slot.priorityTag;
+                            const slotPriority =
+                              scheduleDay === 'tomorrow'
+                                ? slot.priorityTag
+                                : (slotAnalysis?.priorityTag ?? slot.priorityTag);
                             return (
                               <li key={slot.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
                                 <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
@@ -2173,9 +2275,11 @@ export function ErpInsightsTab({
                                 {slotLatestDsr?.workPlanTomorrow && slotLatestDsr.workPlanTomorrow.length > 0 && (
                                   <div className="space-y-1">
                                     <p className="text-[10px] font-bold uppercase tracking-wide text-[#C2410C]">
-                                      {slot.isTodayDsrMissing
-                                        ? 'Active Today (From Next-Day Plan)'
-                                        : 'Next-Day Plan Queued'}
+                                      {scheduleDay === 'tomorrow'
+                                        ? "Tomorrow's Plan (From ERP DSR)"
+                                        : slot.isTodayDsrMissing
+                                          ? 'Active Today (From Next-Day Plan)'
+                                          : 'Next-Day Plan Queued'}
                                     </p>
                                     <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-800 leading-relaxed">
                                       {slotLatestDsr.workPlanTomorrow.map((item, idx) => (
@@ -2186,7 +2290,9 @@ export function ErpInsightsTab({
                                 )}
 
                                 <p className="text-xs text-slate-800 font-medium leading-relaxed">
-                                  {slotAnalysis?.headline || slot.visitReason}
+                                  {scheduleDay === 'tomorrow'
+                                    ? slot.visitReason
+                                    : slotAnalysis?.headline || slot.visitReason}
                                 </p>
 
                                 {slotAnalysis?.shiftedInterpretation && (
@@ -2223,7 +2329,7 @@ export function ErpInsightsTab({
                                   </p>
                                 )}
 
-                                {slotAnalysis ? (
+                                {scheduleDay === 'today' && slotAnalysis ? (
                                   <ul className="space-y-1 text-xs text-slate-600 leading-relaxed pl-1">
                                     {slotAnalysis.checklist.map((item, idx) => (
                                       <li key={idx}>
@@ -2245,23 +2351,32 @@ export function ErpInsightsTab({
                                     ))}
                                   </ul>
                                 ) : (
-                                  slot.dutyChecklist.length > 0 && (
-                                    <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-600 leading-relaxed">
-                                      {slot.dutyChecklist.map((duty, idx) => (
-                                        <li key={idx}>{duty}</li>
-                                      ))}
-                                    </ul>
-                                  )
+                                  (() => {
+                                    const normReason = slot.visitReason.trim().toLowerCase();
+                                    const displayDuties =
+                                      scheduleDay === 'tomorrow'
+                                        ? slot.dutyChecklist.filter(
+                                            (d) => d.trim().toLowerCase() !== normReason
+                                          )
+                                        : slot.dutyChecklist;
+                                    return displayDuties.length > 0 ? (
+                                      <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-600 leading-relaxed">
+                                        {displayDuties.map((duty, idx) => (
+                                          <li key={idx}>{duty}</li>
+                                        ))}
+                                      </ul>
+                                    ) : null;
+                                  })()
                                 )}
 
-                                {slotAnalysis?.engineerDirective && (
+                                {scheduleDay === 'today' && slotAnalysis?.engineerDirective && (
                                   <p className="text-[11px] text-slate-700 leading-relaxed">
                                     <span className="font-semibold text-slate-900">Directive:</span>{' '}
                                     {slotAnalysis.engineerDirective}
                                   </p>
                                 )}
 
-                                {slotAnalysis && slotAnalysis.watchOuts.length > 0 && (
+                                {scheduleDay === 'today' && slotAnalysis && slotAnalysis.watchOuts.length > 0 && (
                                   <ul className="space-y-0.5 text-[11px] text-slate-600 leading-relaxed pl-1 border-l-2 border-amber-300">
                                     {slotAnalysis.watchOuts.map((w, idx) => (
                                       <li key={idx} className="pl-2">
@@ -2278,7 +2393,7 @@ export function ErpInsightsTab({
                                   </ul>
                                 )}
 
-                                {!slotAnalysis && slot.considerations.length > 0 && (
+                                {(scheduleDay === 'tomorrow' || !slotAnalysis) && slot.considerations.length > 0 && (
                                   <p className="text-[11px] text-slate-500 leading-relaxed">
                                     <span className="font-semibold text-slate-700">Consider:</span>{' '}
                                     {slot.considerations.join(' · ')}
@@ -2327,8 +2442,8 @@ export function ErpInsightsTab({
           </section>
           )}
 
-          {/* Missing Today's Reports (deterministic) */}
-          {erpSubTab === 'sites' && missingReports.length > 0 && (
+          {/* Missing Today's Reports (deterministic — shown up front on Alerts and on Sites) */}
+          {(erpSubTab === 'alerts' || erpSubTab === 'sites') && missingReports.length > 0 && (
             <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">
               <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -3040,25 +3155,29 @@ export function ErpInsightsTab({
           )}
 
           {/* Per-Engineer Directive Cards (1-col mobile, 2-col lg) */}
-          {erpSubTab === 'schedule' && engineerDirectives.length > 0 && (
+          {erpSubTab === 'schedule' && activeEngineerDirectives.length > 0 && (
             <section className="space-y-3">
               <div className="flex items-center justify-between px-1">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Engineer Directives (WhatsApp Ready)</span>
+                  <span>
+                    {scheduleDay === 'tomorrow'
+                      ? "Tomorrow's Engineer Directives (WhatsApp Ready)"
+                      : 'Engineer Directives (WhatsApp Ready)'}
+                  </span>
                 </h3>
                 <span className="text-xs font-mono tabular-nums text-slate-500">
-                  {engineerDirectives.length} engineer{engineerDirectives.length === 1 ? '' : 's'}
+                  {activeEngineerDirectives.length} engineer{activeEngineerDirectives.length === 1 ? '' : 's'}
                 </span>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {engineerDirectives.map((dir) => {
-                  const copyId = `eng-${dir.engineer}`;
+                {activeEngineerDirectives.map((dir) => {
+                  const copyId = `eng-${scheduleDay}-${dir.engineer}`;
                   const isCopied = copiedKey === copyId;
                   return (
                     <article
-                      key={dir.engineer}
+                      key={`${scheduleDay}-${dir.engineer}`}
                       className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4"
                     >
                       <div className="space-y-3">
@@ -3106,7 +3225,7 @@ export function ErpInsightsTab({
                         {dir.priorities.length > 0 && (
                           <div className="space-y-1">
                             <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                              Directives Today
+                              {scheduleDay === 'tomorrow' ? 'Directives Tomorrow' : 'Directives Today'}
                             </p>
                             <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 leading-relaxed">
                               {dir.priorities.map((p, idx) => (

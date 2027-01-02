@@ -508,7 +508,7 @@ test('all 5 free Gemini models resolve safely with model-appropriate thinking_le
     thinking_level: 'minimal',
   });
   assert.deepEqual(getGenerationConfigForModel('gemini-helium'), {
-    thinking_level: 'low',
+    thinking_level: 'minimal',
   });
   assert.deepEqual(getGenerationConfigForModel('gemini-4-hydrogen'), {
     thinking_level: 'low',

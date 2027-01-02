@@ -173,3 +173,47 @@ export function sanitizeAppSettings(
     model,
   };
 }
+
+export const WA_SUMMARY_DRAFT_DEDUPE_KEY = '__jcg_pm_wa_summary_draft__';
+
+export interface WhatsappDailySummaryDraft {
+  logDate: string;
+  daySummary: string;
+  watchOuts: string;
+  nextDayPriorities: string;
+  generalBlock: string;
+  tomorrowBlock: string;
+  generatedAt: string;
+  modelUsed?: string;
+}
+
+function asTrimmedStr(raw: unknown, maxLen: number): string {
+  return typeof raw === 'string' ? raw.trim().slice(0, maxLen) : '';
+}
+
+export function sanitizeWhatsappDailySummaryDraft(
+  raw: unknown
+): WhatsappDailySummaryDraft | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const logDate = asTrimmedStr(obj.logDate, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(logDate)) return null;
+  const daySummary = asTrimmedStr(obj.daySummary, 1000);
+  const watchOuts = asTrimmedStr(obj.watchOuts, 800);
+  const nextDayPriorities = asTrimmedStr(obj.nextDayPriorities, 1000);
+  const generalBlock = asTrimmedStr(obj.generalBlock, 2000);
+  const tomorrowBlock = asTrimmedStr(obj.tomorrowBlock, 2000);
+  if (!generalBlock && !tomorrowBlock) return null;
+  const generatedAt = asTrimmedStr(obj.generatedAt, 40) || new Date().toISOString();
+  const modelUsed = asTrimmedStr(obj.modelUsed, 80);
+  return {
+    logDate,
+    daySummary,
+    watchOuts,
+    nextDayPriorities,
+    generalBlock,
+    tomorrowBlock,
+    generatedAt,
+    ...(modelUsed ? { modelUsed } : {}),
+  };
+}

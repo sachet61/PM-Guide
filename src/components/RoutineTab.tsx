@@ -15,6 +15,7 @@ import {
   formatWhatsAppReport,
 } from '../lib/domain-utils';
 import { ROUTINE_BLOCKS, TOTAL_ROUTINE_ITEMS } from '../lib/jcg-standards';
+import type { ErpCompactDigest } from '../lib/jadan-erp';
 import type {
   Blocker,
   DailyRoutineCheck,
@@ -35,6 +36,7 @@ interface RoutineTabProps {
   siteLogs: PmSiteLog[];
   blockers: Blocker[];
   curingTimers: SiteCuringTimer[];
+  erpDigest?: ErpCompactDigest | null;
   onToggleRoutine: (blockName: string, itemKey: string, completed: boolean) => Promise<void>;
   onSaveSummary: (
     logDate: string,
@@ -45,6 +47,7 @@ interface RoutineTabProps {
     }
   ) => Promise<void>;
   onOpenBlockers: () => void;
+  onOpenErp?: () => void;
   onOpenSiteTimers: (siteId: string) => void;
 }
 
@@ -57,9 +60,11 @@ export function RoutineTab({
   siteLogs,
   blockers,
   curingTimers,
+  erpDigest,
   onToggleRoutine,
   onSaveSummary,
   onOpenBlockers,
+  onOpenErp,
   onOpenSiteTimers,
 }: RoutineTabProps) {
   const [openBlocks, setOpenBlocks] = useState<Record<string, boolean>>({
@@ -147,9 +152,19 @@ export function RoutineTab({
   const progressPct = Math.round((doneCount / TOTAL_ROUTINE_ITEMS) * 100);
 
   const openBlockers = useMemo(
-    () => blockers.filter((b) => b.status === 'Open' || b.status === 'In Progress'),
+    () =>
+      blockers.filter(
+        (b) => !b.archived_at && (b.status === 'Open' || b.status === 'In Progress')
+      ),
     [blockers]
   );
+
+  const overdueBlockers = useMemo(
+    () => openBlockers.filter((b) => Boolean(b.due_date && b.due_date < logDate)),
+    [openBlockers, logDate]
+  );
+
+  const missingDsrCount = erpDigest?.metrics?.missingReportsCount ?? 0;
 
   const siteMap = useMemo(() => new Map(sites.map((s) => [s.id, s])), [sites]);
 
@@ -263,7 +278,7 @@ export function RoutineTab({
         className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <AlertTriangle className="w-4 h-4 text-[#C2410C] shrink-0" aria-hidden="true" />
             <h2 className="text-sm font-bold text-slate-900">Active Alerts</h2>
             <span className="text-xs text-slate-500" aria-hidden="true">
@@ -276,14 +291,63 @@ export function RoutineTab({
             >
               {openBlockers.length} Open {openBlockers.length === 1 ? 'Blocker' : 'Blockers'}
             </button>
+            {overdueBlockers.length > 0 && (
+              <>
+                <span className="text-xs text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenBlockers}
+                  className="text-sm font-semibold text-red-700 hover:underline tabular-nums cursor-pointer"
+                >
+                  {overdueBlockers.length} Overdue
+                </button>
+              </>
+            )}
+            {onOpenErp && missingDsrCount > 0 && (
+              <>
+                <span className="text-xs text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenErp}
+                  className="text-sm font-semibold text-slate-800 hover:text-[#C2410C] hover:underline tabular-nums cursor-pointer"
+                >
+                  {missingDsrCount} Missing ERP {missingDsrCount === 1 ? 'DSR' : 'DSRs'}
+                </button>
+              </>
+            )}
           </div>
           <span className="text-xs text-slate-600 tabular-nums">
             {activeAlerts.length} curing {activeAlerts.length === 1 ? 'reminder' : 'reminders'} due
           </span>
         </div>
 
-        {activeAlerts.length > 0 ? (
+        {(activeAlerts.length > 0 || overdueBlockers.length > 0) ? (
           <ul className="mt-3 divide-y divide-slate-100 border-t border-slate-100">
+            {overdueBlockers.slice(0, 3).map((blk) => (
+              <li key={blk.id} className="py-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0 flex items-start gap-2.5 text-sm">
+                  <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <p className="text-slate-800">
+                    <span className="font-semibold">{siteMap.get(blk.site_id)?.name ?? 'Site'}</span> —{' '}
+                    {blk.title}{' '}
+                    <span className="text-xs font-semibold text-red-700 tabular-nums">
+                      (overdue since {formatDateShort(blk.due_date!)})
+                    </span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenBlockers}
+                  className="text-xs font-semibold text-slate-900 hover:text-[#C2410C] whitespace-nowrap shrink-0 min-h-[36px] px-2 cursor-pointer"
+                >
+                  View →
+                </button>
+              </li>
+            ))}
             {activeAlerts.map(({ timer, site, status }) => (
               <li key={timer.id} className="py-2.5 flex items-center justify-between gap-3">
                 <div className="min-w-0 flex items-start gap-2.5 text-sm">
@@ -305,7 +369,7 @@ export function RoutineTab({
           </ul>
         ) : (
           <p className="mt-2 text-xs text-slate-500">
-            No curing or de-shuttering timers due today. Add cast dates in SOP &amp; Timers to get automatic alerts here.
+            No curing reminders or overdue blockers due today. Add cast dates in SOP &amp; Timers to get automatic alerts here.
           </p>
         )}
       </section>

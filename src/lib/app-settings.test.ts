@@ -173,3 +173,26 @@ test('matchWhatsappContact recognizes sachet as Me (PM) and assigns roles accura
   );
   assert.equal(personalChat, null);
 });
+
+test('sanitizeWhatsappDailySummaryDraft validates date, non-empty content, and trims bounds', async () => {
+  const { sanitizeWhatsappDailySummaryDraft } = await import('./app-settings.ts');
+  assert.equal(sanitizeWhatsappDailySummaryDraft(null), null);
+  assert.equal(sanitizeWhatsappDailySummaryDraft({ logDate: 'bad-date', generalBlock: 'Hi' }), null);
+  assert.equal(sanitizeWhatsappDailySummaryDraft({ logDate: '2027-01-02', generalBlock: '  ', tomorrowBlock: '' }), null);
+
+  const valid = sanitizeWhatsappDailySummaryDraft({
+    logDate: '2027-01-02',
+    daySummary: '  Pour completed at Kapan.  ',
+    watchOuts: 'Check curing water tank.',
+    nextDayPriorities: 'Inspect slab props.',
+    generalBlock: 'Today Recap:\nPour completed at Kapan.',
+    tomorrowBlock: 'Next-Day Priorities:\nInspect slab props.',
+    generatedAt: '2027-01-02T03:00:00Z',
+    modelUsed: 'gemini-3.5-flash-lite',
+  });
+  assert.ok(valid);
+  assert.equal(valid.logDate, '2027-01-02');
+  assert.equal(valid.daySummary, 'Pour completed at Kapan.');
+  assert.equal(valid.modelUsed, 'gemini-3.5-flash-lite');
+});
+

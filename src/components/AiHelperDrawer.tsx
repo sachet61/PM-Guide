@@ -49,6 +49,14 @@ interface AiHelperDrawerProps {
     actions: AiChatAction[],
     options?: { targetDate?: string }
   ) => Promise<void>;
+  onSaveSummary?: (
+    targetDate: string,
+    payload: {
+      general_log: string;
+      ceo_simon_sync_notes: string;
+      tomorrow_priorities: string;
+    }
+  ) => Promise<void>;
 }
 
 const QUICK_PROMPTS = [
@@ -84,6 +92,7 @@ export function AiHelperDrawer({
   useSupabase,
   workspace,
   onApplyActions,
+  onSaveSummary,
 }: AiHelperDrawerProps) {
   const isOnline = useOnlineStatus();
   const [open, setOpen] = useState(false);
@@ -440,6 +449,7 @@ export function AiHelperDrawer({
                   useSupabase={useSupabase}
                   workspace={workspace}
                   onApplyActions={onApplyActions}
+                  onSaveSummary={onSaveSummary}
                   onPendingCountChange={setInboxCount}
                 />
               </div>

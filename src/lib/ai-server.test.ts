@@ -46,7 +46,7 @@ test('15-site workspace snapshot stays compact well under size limit', () => {
   assert.ok(bytes < 10_000, `Expected compact snapshot < 10KB, got ${bytes}`);
   assert.ok(bytes < AI_MAX_SNAPSHOT_BYTES);
   assert.equal(snapshot.sites.length, 15);
-  assert.equal(snapshot.dailySummary.generalLog.length, 350);
+  assert.equal(snapshot.dailySummary.generalLog.length, 500);
 });
 
 test('normalizeAndValidateSnapshot rejects oversized payloads with tooLarge flag', () => {

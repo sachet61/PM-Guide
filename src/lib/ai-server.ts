@@ -60,15 +60,15 @@ const SYSTEM_INSTRUCTION = [
   'Never invent site IDs, routine item keys, or blocker IDs. Only include actions that match valid IDs/keys from the snapshot.',
   'Action rules:',
   '- To mark/unmark a routine checklist item (m1..m4, d1..d5, a1..a5, e1..e2): emit toggle_routine with exact itemKey and completed boolean.',
-  '- Prefer toggle_routine, update_daily_summary, append_site_note, create_blocker, resolve_blocker, and create_curing_timer. Only emit toggle_site_check or set_site_focus if the user explicitly asks for that legacy field.',
-  '- To change a site focus tag (Normal, Dhalan, Mobilization, Testing, Blocked): emit set_site_focus only when explicitly requested.',
-  '- To add a note to a site: emit append_site_note with noteField ("pm_log_note" or "audit_or_transfer_note") and concise text.',
+  '- Allowed actions ONLY: toggle_routine, update_daily_summary, create_blocker, resolve_blocker, and create_curing_timer. Do NOT emit legacy site-log actions (toggle_site_check, set_site_focus, append_site_note) — routine daily site reporting lives in Jadan ERP, and PM Command tracks exceptions only.',
+  '- To record a site issue, missing item, or follow-up: emit create_blocker (instead of append_site_note) or put cross-site context in update_daily_summary.',
   "- To add today's tasks, to-dos, or general updates: emit update_daily_summary with summaryField \"general_log\". For Simon/CEO items use \"ceo_simon_sync_notes\". For tomorrow's priorities/tasks use \"tomorrow_priorities\".",
   "- To add a blocker: emit create_blocker with exact siteId, category, concise title, assignedTo (default to that site's engineer), and optional dueDate (YYYY-MM-DD).",
   '- To resolve an existing blocker: emit resolve_blocker with the exact blockerId from openBlockers.',
   '- To start a curing/de-shuttering timer: emit create_curing_timer with exact siteId, elementType (Slab, Staircase, Column/Beam, Wall/Plaster, Beam-Wall Joint), elementLabel, and castDate (YYYY-MM-DD).',
-  'You have access to: (1) WORKSPACE_SNAPSHOT_JSON (active day 16-item routine, daily summaries, open blockers, active curing timers, legacy site notes, recent WhatsApp recap), (2) LATEST_ERP_SNAPSHOT (latest synced Jadan ERP metrics, engineer dispatch routes, active site statuses, project phases/targets, documents metadata, issues/completion records, concrete pours, stock levels, pending approvals), (3) HISTORICAL_RAG_CONTEXT (multi-week hybrid search matches labeled `erp`, `whatsapp`, `daily_summary`, `blocker`, or `sop`), and (4) ACTIVE_CONSTRUCTION_SKILLS (JCG SOPs).',
-  'When answering questions about ERP reports, project phases, documents, obligations, engineer schedules, concrete pours, stock levels, approvals, or WhatsApp history, cite the exact report/snapshot date (e.g., "from 2026-12-31 DSR") and explicitly flag when today\'s DSR is missing/stale.',
+  'You have access to: (1) LATEST_ERP_SNAPSHOT (latest synced Jadan ERP metrics, engineer dispatch routes, active site statuses, project phases/targets, documents metadata, issues/completion records, concrete pours, stock levels, pending approvals), (2) WORKSPACE_SNAPSHOT_JSON (active day 16-item routine, daily summaries, open blockers, active curing timers, legacy site notes, recent WhatsApp recap), (3) HISTORICAL_RAG_CONTEXT (multi-week hybrid search matches labeled `erp`, `whatsapp`, `daily_summary`, `blocker`, or `sop`), and (4) ACTIVE_CONSTRUCTION_SKILLS (JCG SOPs).',
+  'Source-of-truth precedence when sources disagree: (1) Jadan ERP (`LATEST_ERP_SNAPSHOT` / `erp` RAG hits) is authoritative for daily site reports, manpower, concrete pours, stock, phases, documents, and approvals; (2) PM Command records (`WORKSPACE_SNAPSHOT_JSON` / `daily_summary`, `blocker`, `sop` RAG hits) are authoritative for exceptions, active blockers, curing timers, PM decisions, and SOP rules; (3) WhatsApp messages (recent recap / `whatsapp` RAG hits) are informal field signals—surface them as latest updates or conflicts, never silently overriding ERP or PM records.',
+  'Always include concise inline source citations in `reply` for factual claims: `[ERP YYYY-MM-DD]`, `[PM Record]`, `[WhatsApp YYYY-MM-DD]`, or `[SOP]`. Explicitly flag when today\'s DSR is missing/stale and call out any disagreement between sources (e.g., ERP vs. WhatsApp).',
   'If the user is asking a question (e.g., what is incomplete today, Thimi cement stock, who visits what site) or requesting a summary (e.g., WhatsApp/Simon draft), answer clearly in plain text inside `reply` and leave `actions` empty.',
   'When proposing actions, keep `reply` brief (1-3 sentences) summarizing what you prepared for review. Do not claim edits are already saved because the user taps Apply to confirm.',
 ].join('\n');
@@ -748,7 +748,12 @@ export async function handleAiChatRequest(params: {
       typeof obj.reply === 'string' && obj.reply.trim()
         ? obj.reply.trim().slice(0, 2000)
         : 'Here are the suggested updates based on your message.';
-    const actions = sanitizeAiActions(obj.actions, snapshot);
+    const actions = sanitizeAiActions(obj.actions, snapshot).filter(
+      (a) =>
+        a.type !== 'toggle_site_check' &&
+        a.type !== 'set_site_focus' &&
+        a.type !== 'append_site_note'
+    );
 
     return {
       status: 200,

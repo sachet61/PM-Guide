@@ -3,7 +3,6 @@ import { createClient } from '@supabase/supabase-js';
 import {
   isDuplicateBlockerAction,
   isDuplicateCuringTimerAction,
-  isNoteAlreadyInLogs,
   type AiChatAction,
   type AiWorkspaceSnapshot,
 } from './ai-actions.ts';
@@ -16,7 +15,11 @@ import {
   verifyAiCaller,
   type AiHandlerResult,
 } from './ai-server.ts';
-import { SETTINGS_DEDUPE_KEY } from './app-settings.ts';
+import {
+  SETTINGS_DEDUPE_KEY,
+  WA_SUMMARY_DRAFT_DEDUPE_KEY,
+  type WhatsappDailySummaryDraft,
+} from './app-settings.ts';
 import {
   GeminiKeyPoolExhaustedError,
   MIN_RETRY_BUDGET_MS,
@@ -63,7 +66,6 @@ import {
   isSelfWhatsappSender,
   matchWhatsappContact,
   stripSelfWhatsappPrefix,
-  upsertManagedContextBlock,
 } from './whatsapp-context.ts';
 
 const WA_INGEST_RATE_LIMIT_MAX = 30;
@@ -79,7 +81,7 @@ const WA_BATCH_SYSTEM_INSTRUCTION = [
   'DATE ANCHORING CRITICAL RULE: Always anchor `castDate`, `dueDate`, and event dates to that specific message\'s `msgDate` unless the message text explicitly names a different calendar date (e.g. "tomorrow", "29 Dec"). NEVER assign yesterday\'s pour, delivery, or completed work to `ACTIVE_DATE`.',
   'For `PM_SELF` / `Me (PM)` messages: treat them as actions/decisions the PM ALREADY took — do NOT create duplicate to-dos for things already completed/approved; instead record what the PM did in `daySummary`, suggest marking related blockers/checks done if clear, and track any promise or pending reply in `watchOuts` and `nextDayPriorities`. Leave `draftReply` empty for `PM_SELF` messages.',
   'Use the FULL stored message history and prior day summary to resolve shorthand references (like "same site", "still waiting", "done now", "approved").',
-  'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, and blockerId values from the snapshot. Do NOT emit `toggle_site_check` actions — daily site-wise checklists were replaced by ERP Insights; prefer `toggle_routine`, `update_daily_summary`, `append_site_note`, `create_blocker`, `resolve_blocker`, and `create_curing_timer`.',
+  'Identify the most likely site from the snapshot (or "" if unclear). Use exact siteId, siteName, itemKey, and blockerId values from the snapshot. Do NOT emit legacy site-log actions (`toggle_site_check`, `set_site_focus`, or `append_site_note`) — daily site reporting lives in Jadan ERP, and PM Command tracks exceptions only; prefer `toggle_routine`, `update_daily_summary`, `create_blocker`, `resolve_blocker`, and `create_curing_timer`.',
   'Mark priority "High" for concrete pours/dhalan issues, safety risks, stop-work problems, urgent material shortages, or `CEO / Director` / `Client` escalations; "Low" for routine greetings/confirmations; "Normal" otherwise.',
   'Put concrete risks, delays, or follow-ups to verify inside `watchOut` (or "" if none). Keep each item `summary` concise (under 100 chars) and omit `draftReply` for Low/routine messages.',
   'STRICT NO-DUPLICATION RULE: Check `ALREADY_APPLIED_ACTIONS`, `YESTERDAY_SITE_LOGS`, `STORED_CONTEXT_MESSAGES` (`status: "Applied"`), `OPEN_BLOCKERS`, and `ACTIVE_TIMERS` — do NOT emit duplicate curing timers (same site & element within ±3 days), duplicate blockers, duplicate site notes, or checks already logged yesterday or already `Applied`.',
@@ -252,6 +254,7 @@ export async function handleWhatsappIngestRequest(params: {
     .from('whatsapp_inbox')
     .select('sender, group_name, message_text, received_at')
     .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+    .neq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY)
     .gte('received_at', thirtySixHoursAgoISO)
     .in('status', ['Pending', 'Processed', 'Applied'])
     .order('received_at', { ascending: false })
@@ -556,6 +559,7 @@ export async function handleWhatsappProcessRequest(params: {
           .from('whatsapp_inbox')
           .select('id, sender, group_name, message_text, received_at, status, ai_site_name, ai_summary, ai_actions_json')
           .neq('dedupe_key', SETTINGS_DEDUPE_KEY)
+          .neq('dedupe_key', WA_SUMMARY_DRAFT_DEDUPE_KEY)
           .gte('received_at', historySinceISO)
           .in('status', ['Processed', 'Applied', 'Pending'])
           .order('received_at', { ascending: false })
@@ -968,11 +972,11 @@ export async function handleWhatsappProcessRequest(params: {
           continue;
         }
 
-        if (act.type === 'append_site_note' && act.siteId && act.text) {
-          if (isNoteAlreadyInLogs(act.siteId, act.text, recentSiteLogs)) {
-            continue;
-          }
-          filteredActions.push(act);
+        if (
+          act.type === 'toggle_site_check' ||
+          act.type === 'set_site_focus' ||
+          act.type === 'append_site_note'
+        ) {
           continue;
         }
 
@@ -1016,43 +1020,49 @@ export async function handleWhatsappProcessRequest(params: {
       })
     );
 
-    // Non-destructively save the rolling daily context summary & next-day priorities
-    // inside pm_daily_summaries so hand-typed PM notes are always preserved.
+    // Draft-only daily context: never auto-write pm_daily_summaries.
+    // Save a reviewable draft in whatsapp_inbox so the PM explicitly taps Accept or Dismiss.
+    let dailyContextDraft: WhatsappDailySummaryDraft | null = null;
+    let dailyContextDraftSaved = false;
     if (dailyContext && appSettings.autoDailySummaryEnabled) {
       const generalBlockParts = [
         dailyContext.daySummary ? `Today Recap:\n${dailyContext.daySummary}` : '',
         dailyContext.watchOuts ? `Watch Outs:\n${dailyContext.watchOuts}` : '',
       ].filter(Boolean);
-      const nextGeneralLog = generalBlockParts.length
-        ? upsertManagedContextBlock(
-            todaySummaryRow?.general_log,
-            generalBlockParts.join('\n\n')
-          )
-        : (todaySummaryRow?.general_log ?? '');
-
       const tomorrowBlockParts = [
         dailyContext.nextDayPriorities
           ? `Next-Day Priorities (from WhatsApp context):\n${dailyContext.nextDayPriorities}`
           : '',
         dailyContext.watchOuts ? `Risks to Watch:\n${dailyContext.watchOuts}` : '',
       ].filter(Boolean);
-      const nextTomorrowPriorities = tomorrowBlockParts.length
-        ? upsertManagedContextBlock(
-            todaySummaryRow?.tomorrow_priorities,
-            tomorrowBlockParts.join('\n\n')
-          )
-        : (todaySummaryRow?.tomorrow_priorities ?? '');
+      const generalBlock = generalBlockParts.join('\n\n');
+      const tomorrowBlock = tomorrowBlockParts.join('\n\n');
 
-      await sb.from('pm_daily_summaries').upsert(
-        {
-          log_date: todayISO,
-          general_log: nextGeneralLog,
-          ceo_simon_sync_notes: todaySummaryRow?.ceo_simon_sync_notes ?? '',
-          tomorrow_priorities: nextTomorrowPriorities,
-          updated_at: nowISO,
-        },
-        { onConflict: 'log_date' }
-      );
+      if (generalBlock || tomorrowBlock) {
+        dailyContextDraft = {
+          logDate: todayISO,
+          daySummary: dailyContext.daySummary,
+          watchOuts: dailyContext.watchOuts,
+          nextDayPriorities: dailyContext.nextDayPriorities,
+          generalBlock,
+          tomorrowBlock,
+          generatedAt: nowISO,
+          modelUsed,
+        };
+        const { error: draftErr } = await sb.from('whatsapp_inbox').upsert(
+          {
+            dedupe_key: WA_SUMMARY_DRAFT_DEDUPE_KEY,
+            sender: 'system',
+            group_name: 'summary_draft',
+            message_text: `WhatsApp Daily Brief Draft (${todayISO})`,
+            status: 'Dismissed',
+            ai_actions_json: dailyContextDraft,
+            processed_at: nowISO,
+          },
+          { onConflict: 'dedupe_key' }
+        );
+        dailyContextDraftSaved = !draftErr;
+      }
     }
 
     // Index processed messages (+ updated daily summary) into Phase 3 RAG table (non-fatal)
@@ -1125,7 +1135,9 @@ export async function handleWhatsappProcessRequest(params: {
         ragSchemaReady,
         remainingPending,
         contextMessagesRead: contextHistoryPayload.length,
-        dailyContextUpdated: Boolean(dailyContext),
+        dailyContextUpdated: false,
+        dailyContextDraftSaved,
+        dailyContextDraft,
         dailyContext,
         model: modelUsed,
         modelUsed,

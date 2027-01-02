@@ -23,17 +23,19 @@ import { RoutineTab } from './components/RoutineTab';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { SopTimersTab } from './components/SopTimersTab';
 import {
+  archiveBlocker,
+  archiveResolvedBlockers,
   createSeedWorkspace,
   deleteBlocker,
   deleteCompletedCuringTimers,
   deleteCuringTimer,
   deleteDailySummary,
   deleteHoldPoint,
-  deleteResolvedBlockers,
   deleteSiteLog,
   fetchWorkspace,
   insertBlocker,
   insertCuringTimer,
+  restoreArchivedBlocker,
   saveLocalWorkspace,
   updateBlockerStatus,
   updateCuringTimerCompleted,
@@ -551,11 +553,35 @@ export default function App() {
     else commitLocal(updater);
   };
 
-  const handleClearResolvedBlockers = async () => {
-    await deleteResolvedBlockers(useSupabase);
+  const handleArchiveBlocker = async (id: string) => {
+    const archived_at = await archiveBlocker(useSupabase, id);
     const updater = (prev: WorkspaceData) => ({
       ...prev,
-      blockers: prev.blockers.filter((b) => b.status !== 'Resolved'),
+      blockers: prev.blockers.map((b) => (b.id === id ? { ...b, archived_at } : b)),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleArchiveResolvedBlockers = async () => {
+    const archived_at = await archiveResolvedBlockers(useSupabase);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      blockers: prev.blockers.map((b) =>
+        b.status === 'Resolved' && !b.archived_at ? { ...b, archived_at } : b
+      ),
+    });
+    if (useSupabase) setWorkspace(updater);
+    else commitLocal(updater);
+  };
+
+  const handleRestoreBlocker = async (id: string) => {
+    await restoreArchivedBlocker(useSupabase, id);
+    const updater = (prev: WorkspaceData) => ({
+      ...prev,
+      blockers: prev.blockers.map((b) =>
+        b.id === id ? { ...b, archived_at: null } : b
+      ),
     });
     if (useSupabase) setWorkspace(updater);
     else commitLocal(updater);
@@ -1069,9 +1095,11 @@ export default function App() {
                   siteLogs={workspace.siteLogs}
                   blockers={workspace.blockers}
                   curingTimers={workspace.curingTimers}
+                  erpDigest={erpDigest}
                   onToggleRoutine={handleToggleRoutine}
                   onSaveSummary={handleSaveSummary}
                   onOpenBlockers={() => setActiveTab('blockers')}
+                  onOpenErp={() => setActiveTab('erp')}
                   onOpenSiteTimers={(siteId) => {
                     setSelectedSiteId(siteId);
                     setSopSubView('timers');
@@ -1105,6 +1133,7 @@ export default function App() {
 
               {activeTab === 'blockers' && (
                 <BlockersTab
+                  logDate={logDate}
                   sites={workspace.sites}
                   blockers={workspace.blockers}
                   onOpenNewBlocker={() => {
@@ -1113,7 +1142,9 @@ export default function App() {
                   }}
                   onUpdateStatus={handleUpdateBlockerStatus}
                   onDeleteBlocker={handleDeleteBlocker}
-                  onClearResolved={handleClearResolvedBlockers}
+                  onArchiveBlocker={handleArchiveBlocker}
+                  onArchiveResolved={handleArchiveResolvedBlockers}
+                  onRestoreBlocker={handleRestoreBlocker}
                 />
               )}
 
@@ -1206,11 +1237,12 @@ export default function App() {
           useSupabase={useSupabase}
           workspace={workspace}
           onApplyActions={handleApplyAiActions}
+          onSaveSummary={handleSaveSummary}
         />
       )}
 
       {/* Offline Connectivity Banner */}
-      <OfflineBanner />
+      <OfflineBanner useSupabase={useSupabase} />
     </div>
   );
 }

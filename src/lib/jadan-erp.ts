@@ -408,6 +408,8 @@ export interface ErpPmBriefing {
   engineerDispatches?: ErpEngineerDispatch[];
   pinnedAppointments?: ErpAppointmentPin[];
   engineerDirectives: ErpEngineerDirective[];
+  tomorrowEngineerDispatches?: ErpEngineerDispatch[];
+  tomorrowEngineerDirectives?: ErpEngineerDirective[];
   simonBrief: ErpSimonBrief;
   procurementList: ErpProcurementList;
   crossCheckFindings: ErpCrossCheckFinding[];
