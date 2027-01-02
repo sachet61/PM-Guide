@@ -64,6 +64,7 @@ import type {
   ErpSiteSuggestedAction,
 } from '../lib/jadan-erp';
 import { ERP_PARSER_VERSION } from '../lib/jadan-erp';
+import { getErpDocumentsForSite, matchErpProjectForSite } from '../lib/erp-rag';
 import type { ErpActionItem, ErpActionPriority, ErpSnapshotRow } from '../lib/erp-server';
 
 interface ErpInsightsTabProps {
@@ -74,6 +75,7 @@ interface ErpInsightsTabProps {
     actions: AiChatAction[],
     options?: { targetDate?: string }
   ) => Promise<void> | void;
+  onSnapshotDigest?: (digest: ErpCompactDigest | null) => void;
 }
 
 const CLIENT_SYNC_TIMEOUT_MS = 58_000;
@@ -559,6 +561,7 @@ export function ErpInsightsTab({
   sites = [],
   logDate,
   onApplyActions,
+  onSnapshotDigest,
 }: ErpInsightsTabProps) {
   const [erpSubTab, setErpSubTab] = useState<ErpSubTab>(() => readErpSubTabFromStorage());
   const [loading, setLoading] = useState(true);
@@ -1253,6 +1256,14 @@ export function ErpInsightsTab({
   );
 
   const digest: ErpCompactDigest | null = activeSnapshot?.raw_digest ?? null;
+  const erpDocuments = digest?.documents ?? [];
+  const erpIssueRecords = digest?.issueCompletionRecords ?? [];
+
+  useEffect(() => {
+    if (onSnapshotDigest) {
+      onSnapshotDigest(digest);
+    }
+  }, [digest, onSnapshotDigest]);
   const metrics = activeSnapshot?.metrics ?? {
     activeProjects: 0,
     todayReportsCount: 0,
@@ -1750,8 +1761,8 @@ export function ErpInsightsTab({
               className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-950"
             >
               <p className="leading-relaxed">
-                <span className="font-semibold">Updated DSR analyzer available.</span>{' '}
-                This saved snapshot was parsed before next-day plan prose extraction, 220-char row limits, and staircase pour rules. Re-sync to refresh today&apos;s directives.
+                <span className="font-semibold">Updated ERP sync available.</span>{' '}
+                This saved snapshot was parsed before ERP project phases, workspace documents, schedule/obligations metadata, and issues/completion records. Re-sync to refresh.
               </p>
               <button
                 type="button"
@@ -2594,6 +2605,12 @@ export function ErpInsightsTab({
                   const offerTimer =
                     shouldOfferTimerForPlan(plan) || Boolean(siteAnalysis?.concreteDetected.detected);
 
+                  const matchedErpProj = matchErpProjectForSite(
+                    plan.project,
+                    digest?.activeProjects
+                  );
+                  const matchedErpDocs = getErpDocumentsForSite(plan.project, digest);
+
                   return (
                     <li key={plan.id} className="py-4 first:pt-0 last:pb-0 space-y-2.5">
                       <div className="space-y-1">
@@ -2659,6 +2676,35 @@ export function ErpInsightsTab({
                         <p className="text-sm font-semibold text-slate-900 leading-snug">
                           {siteAnalysis?.headline || plan.stageSummary}
                         </p>
+                        {matchedErpProj &&
+                          (matchedErpProj.projectType ||
+                            matchedErpProj.constructionMonths ||
+                            matchedErpProj.targetDate ||
+                            (matchedErpProj.phases?.length ?? 0) > 0 ||
+                            matchedErpDocs.length > 0) && (
+                            <p className="text-[11px] text-slate-600 tabular-nums leading-relaxed">
+                              {[
+                                matchedErpProj.projectType,
+                                matchedErpProj.constructionMonths
+                                  ? `${matchedErpProj.constructionMonths} mo`
+                                  : '',
+                                matchedErpProj.targetDate
+                                  ? `Target ${matchedErpProj.targetDate}`
+                                  : '',
+                                matchedErpProj.phases?.length
+                                  ? `${matchedErpProj.phases.length} ERP phases`
+                                  : '',
+                                matchedErpDocs.length > 0
+                                  ? `${matchedErpDocs.length} doc${matchedErpDocs.length === 1 ? '' : 's'}`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                              {matchedErpProj.includedObligations?.length
+                                ? ` · Obligations: ${matchedErpProj.includedObligations.slice(0, 4).join(', ')}`
+                                : ''}
+                            </p>
+                          )}
                         {siteAnalysis?.shiftedInterpretation && (
                           <p className="text-xs text-slate-700 leading-relaxed">
                             {siteAnalysis.shiftedInterpretation}
@@ -3785,6 +3831,77 @@ export function ErpInsightsTab({
                       </div>
                       {n.body && <p className="text-slate-600">{n.body}</p>}
                       {n.project && <p className="text-[11px] text-slate-400">{n.project}</p>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </ExpandableSection>
+
+            <ExpandableSection
+              title="ERP Project Documents (Metadata)"
+              count={erpDocuments.length}
+              icon={<FileText className="w-4 h-4" aria-hidden="true" />}
+            >
+              {erpDocuments.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No document metadata synced yet. Tap Sync Now to load workspace documents.
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-xl px-3.5 text-xs">
+                  {erpDocuments.slice(0, 50).map((doc) => (
+                    <li
+                      key={doc.id || `${doc.project}-${doc.name}-${doc.version}`}
+                      className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{doc.name}</p>
+                        <p className="text-slate-500">
+                          {[doc.project, doc.category, doc.kind, doc.version, doc.status]
+                            .filter(Boolean)
+                            .join(' · ') || 'Document'}
+                          {doc.note ? ` — ${doc.note}` : ''}
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
+                        {doc.uploadedAt ? doc.uploadedAt.slice(0, 10) : ''}
+                        {doc.createdByName ? ` · ${doc.createdByName}` : ''}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </ExpandableSection>
+
+            <ExpandableSection
+              title="Issues & Completion Records"
+              count={erpIssueRecords.length}
+              icon={<ClipboardCheck className="w-4 h-4" aria-hidden="true" />}
+            >
+              {erpIssueRecords.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No separate issue or completion records matched in ERP state.
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-xl px-3.5 text-xs">
+                  {erpIssueRecords.map((rec) => (
+                    <li
+                      key={rec.id || `${rec.reference}-${rec.date}`}
+                      className="py-2.5 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900">
+                          {rec.reference ? `${rec.reference} · ` : ''}
+                          {rec.kind}
+                          {rec.project ? ` — ${rec.project}` : ''}
+                        </p>
+                        {rec.summary && <p className="text-slate-600">{rec.summary}</p>}
+                        <p className="text-[11px] text-slate-400 tabular-nums">
+                          {[rec.date, rec.reportedBy].filter(Boolean).join(' · ')}
+                        </p>
+                      </div>
+                      <span className="font-mono text-[11px] text-[#C2410C] shrink-0">
+                        {rec.status}
+                      </span>
                     </li>
                   ))}
                 </ul>

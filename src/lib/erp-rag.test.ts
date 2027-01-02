@@ -349,3 +349,103 @@ test('AI workspace snapshot preserves site notes and expanded WhatsApp context',
   assert.equal(normalized.snapshot?.sites[0].auditNote, 'Transfer 10 bags from Sallaghari if short.');
   assert.ok((normalized.snapshot?.recentWhatsappContext?.length ?? 0) > 1000);
 });
+
+test('matchErpProjectForSite, getErpDocumentsForSite, and non-destructive matchErpPhasesToMilestones work accurately', async () => {
+  const {
+    getErpDocumentsForSite,
+    matchErpPhasesToMilestones,
+    matchErpProjectForSite,
+  } = await import('./erp-rag.ts');
+
+  const digest = makeSampleDigest();
+  digest.activeProjects[0].projectType = 'Residential RCC';
+  digest.activeProjects[0].includedObligations = ['Structural', 'Plumbing'];
+  digest.activeProjects[0].phases = [
+    { name: 'DPC / Plinth', status: 'Completed', progress: 100, completedDate: '2026-12-10' },
+    { name: 'First Floor Slab', status: 'In Progress', progress: 50 },
+    { name: 'Brickwork / Masonry', status: 'In Progress', progress: 20 },
+    { name: 'Waterproofing', status: 'Pending', progress: 0 },
+  ];
+  digest.documents = [
+    {
+      id: 'd1',
+      project: 'Thimi Residence',
+      name: 'Column Schedule R2',
+      category: 'Drawing',
+      kind: 'PDF',
+      status: 'Approved',
+      version: 'R2',
+      note: '',
+      uploadedAt: '2026-12-28',
+      createdByName: 'Eng',
+    },
+    {
+      id: 'd2',
+      project: 'Other Site',
+      name: 'Unrelated Plan',
+      category: 'Drawing',
+      kind: 'PDF',
+      status: 'Draft',
+      version: 'R1',
+      note: '',
+      uploadedAt: '2026-12-28',
+      createdByName: 'Eng',
+    },
+  ];
+  digest.issueCompletionRecords = [
+    {
+      id: 'ic1',
+      reference: 'SNG-7',
+      kind: 'snag_issue',
+      project: 'Thimi Residence',
+      status: 'Open',
+      date: '2026-12-31',
+      summary: 'Crack near window sill',
+      reportedBy: 'Rojal',
+    },
+  ];
+
+  const matched = matchErpProjectForSite('Thimi', digest.activeProjects);
+  assert.ok(matched);
+  assert.equal(matched.name, 'Thimi Residence');
+
+  const siteDocs = getErpDocumentsForSite('Thimi', digest);
+  assert.equal(siteDocs.length, 1);
+  assert.equal(siteDocs[0].name, 'Column Schedule R2');
+
+  const suggestions = matchErpPhasesToMilestones({
+    phases: digest.activeProjects[0].phases,
+    currentMilestones: [
+      { milestone_order: 2, milestone_name: 'DPC / Plinth', status: 'Done', completed_date: '2026-12-01' },
+      { milestone_order: 3, milestone_name: 'First Slab', status: 'Pending', completed_date: null },
+      { milestone_order: 8, milestone_name: 'Brickwork / Jodai', status: 'In Progress', completed_date: null },
+      { milestone_order: 10, milestone_name: 'Waterproofing', status: 'Done', completed_date: '2026-12-05' },
+    ],
+    fallbackDate: '2027-01-02',
+  });
+  // Only First Slab (Pending -> In Progress) is proposed; Done & same-status In Progress & Pending phase are skipped
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].milestoneOrder, 3);
+  assert.equal(suggestions[0].nextStatus, 'In Progress');
+  assert.equal(suggestions[0].completedDate, null);
+
+  // Also check RAG chunk and direct AI briefing include v4 fields
+  const chunks = buildAllErpSnapshotRagChunks(digest, '2027-01-01', [
+    { id: '11111111-1111-4111-8111-111111111111', name: 'Thimi Residence' },
+  ]);
+  const siteChunk = chunks.find((c) => c.sourceId === 'erp-site:2027-01-01:thimi-residence');
+  assert.ok(siteChunk);
+  assert.match(siteChunk.content, /Scope: Residential RCC/);
+  assert.match(siteChunk.content, /Phases:/);
+  assert.match(siteChunk.content, /Obligations: Structural, Plumbing/);
+
+  const briefing = formatDirectErpBriefingForAi(
+    { snapshot_date: '2027-01-01', created_at: '2027-01-01T02:00:00Z', raw_digest: digest },
+    2600
+  );
+  assert.match(briefing, /DOCUMENTS \(\d+\):/);
+  assert.match(briefing, /Column Schedule R2/);
+  assert.match(briefing, /ISSUES_COMPLETION \(\d+\):/);
+  assert.match(briefing, /SNG-7/);
+});
+

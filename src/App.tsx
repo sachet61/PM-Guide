@@ -2,7 +2,6 @@ import {
   AlertOctagon,
   BarChart3,
   BookOpen,
-  Building2,
   ClipboardCheck,
   History,
   ListChecks,
@@ -22,7 +21,6 @@ import { OfflineBanner } from './components/OfflineBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RoutineTab } from './components/RoutineTab';
 import { SettingsDrawer } from './components/SettingsDrawer';
-import { SitesTab } from './components/SitesTab';
 import { SopTimersTab } from './components/SopTimersTab';
 import {
   createSeedWorkspace,
@@ -58,6 +56,7 @@ import {
 } from './lib/domain-utils';
 import { CURING_RULES, type SiteToggleKey } from './lib/jcg-standards';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
+import type { ErpCompactDigest } from './lib/jadan-erp';
 import type {
   AppTab,
   BlockerCategory,
@@ -71,7 +70,6 @@ import type {
 
 const NAV_ITEMS: { id: AppTab; label: string; shortLabel: string; icon: typeof ListChecks }[] = [
   { id: 'routine', label: 'Routine & Daily Log', shortLabel: 'Routine', icon: ListChecks },
-  { id: 'sites', label: 'Sites (15)', shortLabel: 'Sites', icon: Building2 },
   { id: 'sop', label: 'SOP & Timers', shortLabel: 'SOP', icon: ClipboardCheck },
   { id: 'blockers', label: 'Blockers', shortLabel: 'Blockers', icon: AlertOctagon },
   { id: 'erp', label: 'ERP Insights', shortLabel: 'ERP', icon: BarChart3 },
@@ -105,6 +103,38 @@ export default function App() {
   const [blockerDefaultSiteId, setBlockerDefaultSiteId] = useState<string | undefined>(
     undefined
   );
+  const [erpDigest, setErpDigest] = useState<ErpCompactDigest | null>(null);
+
+  // Load latest ERP snapshot read-only so SOP & Timers can display synced phases, scope & docs
+  useEffect(() => {
+    if (!useSupabase || !supabase) {
+      setErpDigest(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { data: sessData } = await supabase.auth.getSession();
+        const token = sessData?.session?.access_token;
+        if (!token || cancelled) return;
+        const resp = await fetch('/api/erp/latest', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!resp.ok || cancelled) return;
+        const json = (await resp.json()) as {
+          snapshot?: { raw_digest?: ErpCompactDigest } | null;
+        };
+        if (!cancelled && json?.snapshot?.raw_digest) {
+          setErpDigest(json.snapshot.raw_digest);
+        }
+      } catch {
+        // Non-blocking: SOP & Timers still work normally offline or before first ERP sync
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [useSupabase]);
 
   // Scroll back to the top when switching tabs so sticky headers never clip content
   useEffect(() => {
@@ -1050,27 +1080,6 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'sites' && (
-                <SitesTab
-                  logDate={logDate}
-                  sites={workspace.sites}
-                  siteLogs={workspace.siteLogs}
-                  blockers={workspace.blockers}
-                  routineChecks={workspace.routineChecks}
-                  onSaveSiteLog={handleSaveSiteLog}
-                  onToggleSiteRoutineItem={handleToggleSiteRoutineItem}
-                  onAddBlockerForSite={(siteId) => {
-                    setBlockerDefaultSiteId(siteId);
-                    setBlockerModalOpen(true);
-                  }}
-                  onOpenSopForSite={(siteId) => {
-                    setSelectedSiteId(siteId);
-                    setSopSubView('hold-points');
-                    setActiveTab('sop');
-                  }}
-                />
-              )}
-
               {activeTab === 'sop' && (
                 <SopTimersTab
                   sites={workspace.sites}
@@ -1081,6 +1090,8 @@ export default function App() {
                   holdPoints={workspace.holdPoints}
                   curingTimers={workspace.curingTimers}
                   milestones={workspace.milestones}
+                  erpDigest={erpDigest}
+                  onOpenErp={() => setActiveTab('erp')}
                   onSaveHoldPoint={handleSaveHoldPoint}
                   onAddCuringTimer={handleAddCuringTimer}
                   onToggleCuringTimerCompleted={handleToggleCuringTimerCompleted}
@@ -1112,6 +1123,7 @@ export default function App() {
                   sites={workspace.sites}
                   logDate={logDate}
                   onApplyActions={handleApplyAiActions}
+                  onSnapshotDigest={setErpDigest}
                 />
               )}
 
@@ -1136,7 +1148,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
       >
-        <div className="grid grid-cols-6 h-16">
+        <div className="grid grid-cols-5 h-16">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

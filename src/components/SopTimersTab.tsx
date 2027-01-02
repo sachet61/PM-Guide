@@ -1,14 +1,24 @@
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
   Clock,
+  FileText,
   Flag,
   Plus,
+  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { computeCuringStatus, formatDateShort, getTodayISO } from '../lib/domain-utils';
+import {
+  getErpDocumentsForSite,
+  matchErpPhasesToMilestones,
+  matchErpProjectForSite,
+} from '../lib/erp-rag';
+import type { ErpCompactDigest } from '../lib/jadan-erp';
 import {
   CURING_RULES,
   HOLD_POINTS,
@@ -38,6 +48,8 @@ interface SopTimersTabProps {
   holdPoints: SiteHoldPoint[];
   curingTimers: SiteCuringTimer[];
   milestones: SiteMilestone[];
+  erpDigest?: ErpCompactDigest | null;
+  onOpenErp?: () => void;
   onSaveHoldPoint: (
     record: Omit<SiteHoldPoint, 'id' | 'updated_at'>
   ) => Promise<void>;
@@ -275,6 +287,8 @@ export function SopTimersTab({
   holdPoints,
   curingTimers,
   milestones,
+  erpDigest,
+  onOpenErp,
   onSaveHoldPoint,
   onAddCuringTimer,
   onToggleCuringTimerCompleted,
@@ -286,6 +300,9 @@ export function SopTimersTab({
   const subView = activeSubView ?? internalSubView;
   const setSubView = onSubViewChange ?? setInternalSubView;
   const [activeHpCode, setActiveHpCode] = useState<string>('HP-01');
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [syncingPhases, setSyncingPhases] = useState(false);
+  const [phaseSyncMessage, setPhaseSyncMessage] = useState<string | null>(null);
 
   // Curing form state
   const [elementType, setElementType] = useState<CuringElementType>('Slab');
@@ -298,6 +315,24 @@ export function SopTimersTab({
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) ?? sites[0];
   const todayISO = getTodayISO();
+
+  const matchedErpProject = useMemo(
+    () =>
+      selectedSite
+        ? matchErpProjectForSite(selectedSite.name, erpDigest?.activeProjects)
+        : null,
+    [selectedSite, erpDigest?.activeProjects]
+  );
+
+  const siteErpDocs = useMemo(
+    () =>
+      selectedSite ? getErpDocumentsForSite(selectedSite.name, erpDigest) : [],
+    [selectedSite, erpDigest]
+  );
+
+  useEffect(() => {
+    setPhaseSyncMessage(null);
+  }, [selectedSite?.id]);
 
   const siteHoldPoints = useMemo(
     () => holdPoints.filter((h) => h.site_id === selectedSite?.id),
@@ -333,6 +368,44 @@ export function SopTimersTab({
 
   const activeHpDef = HOLD_POINTS.find((h) => h.code === activeHpCode) ?? HOLD_POINTS[0];
   const doneMilestones = siteMilestones.filter((m) => m.status === 'Done').length;
+
+  const phaseSyncSuggestions = useMemo(
+    () =>
+      matchErpPhasesToMilestones({
+        phases: matchedErpProject?.phases,
+        currentMilestones: siteMilestones,
+        fallbackDate: todayISO,
+      }),
+    [matchedErpProject?.phases, siteMilestones, todayISO]
+  );
+
+  const handleSyncPhasesToMilestones = async () => {
+    if (!selectedSite || phaseSyncSuggestions.length === 0) return;
+    setSyncingPhases(true);
+    setPhaseSyncMessage(null);
+    try {
+      for (const s of phaseSyncSuggestions) {
+        const existing = siteMilestones.find((m) => m.milestone_order === s.milestoneOrder);
+        await onSaveMilestone({
+          site_id: selectedSite.id,
+          milestone_order: s.milestoneOrder,
+          milestone_name: s.milestoneName,
+          target_date: existing?.target_date ?? null,
+          completed_date: s.completedDate,
+          status: s.nextStatus,
+        });
+      }
+      setPhaseSyncMessage(
+        `Synced ${phaseSyncSuggestions.length} matching ERP phase${phaseSyncSuggestions.length === 1 ? '' : 's'} into milestones.`
+      );
+    } catch (err) {
+      setPhaseSyncMessage(
+        err instanceof Error ? `Sync failed: ${err.message}` : 'Unable to sync ERP phases.'
+      );
+    } finally {
+      setSyncingPhases(false);
+    }
+  };
 
   const handleTimerSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -426,6 +499,101 @@ export function SopTimersTab({
             );
           })}
         </div>
+
+        {/* Synced ERP Site Scope, Schedule & Documents Strip */}
+        {matchedErpProject && (
+          <div className="pt-3 border-t border-slate-100 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600">
+                <span className="font-semibold text-slate-900">ERP Scope</span>
+                {matchedErpProject.projectType && (
+                  <span>{matchedErpProject.projectType}</span>
+                )}
+                {matchedErpProject.constructionMonths !== undefined && (
+                  <span className="tabular-nums">{matchedErpProject.constructionMonths} mo</span>
+                )}
+                {matchedErpProject.startDate && (
+                  <span className="tabular-nums">
+                    Start: {formatDateShort(matchedErpProject.startDate)}
+                  </span>
+                )}
+                {matchedErpProject.targetDate && (
+                  <span className="tabular-nums font-medium text-slate-800">
+                    Target: {formatDateShort(matchedErpProject.targetDate)}
+                  </span>
+                )}
+                {matchedErpProject.phases && matchedErpProject.phases.length > 0 && (
+                  <span className="tabular-nums text-[#C2410C] font-semibold">
+                    {matchedErpProject.phases.length} ERP phases
+                  </span>
+                )}
+              </div>
+
+              {onOpenErp && (
+                <button
+                  type="button"
+                  onClick={onOpenErp}
+                  className="text-xs font-semibold text-[#C2410C] hover:underline cursor-pointer"
+                >
+                  Open ERP
+                </button>
+              )}
+            </div>
+
+            {matchedErpProject.includedObligations &&
+              matchedErpProject.includedObligations.length > 0 && (
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  <span className="font-semibold text-slate-700">Obligations:</span>{' '}
+                  {matchedErpProject.includedObligations.join(' · ')}
+                </p>
+              )}
+
+            {siteErpDocs.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={docsOpen}
+                  onClick={() => setDocsOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[#C2410C]" aria-hidden="true" />
+                  <span>
+                    ERP Site Documents &amp; Drawings ({siteErpDocs.length})
+                  </span>
+                  {docsOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+                {docsOpen && (
+                  <ul className="mt-2 divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50/60 overflow-hidden">
+                    {siteErpDocs.map((doc) => (
+                      <li
+                        key={doc.id || `${doc.name}-${doc.version}`}
+                        className="px-3 py-2 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">{doc.name}</p>
+                          <p className="text-slate-500">
+                            {[doc.category, doc.kind, doc.version, doc.status]
+                              .filter(Boolean)
+                              .join(' · ') || 'Reference document'}
+                            {doc.note ? ` — ${doc.note}` : ''}
+                          </p>
+                        </div>
+                        <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                          {doc.uploadedAt ? formatDateShort(doc.uploadedAt.slice(0, 10)) : ''}
+                          {doc.createdByName ? ` · ${doc.createdByName}` : ''}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Sub-view 1: Hold Points (HP-01 to HP-12) */}
@@ -747,9 +915,90 @@ export function SopTimersTab({
         </div>
       )}
 
-      {/* Sub-view 3: 22 Major Milestones */}
+      {/* Sub-view 3: Synced ERP Phases + 22 Major Milestones */}
       {subView === 'milestones' && (
-        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+        <div className="space-y-4">
+          {matchedErpProject?.phases && matchedErpProject.phases.length > 0 && (
+            <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    ERP Project Phases — {matchedErpProject.name}
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Synced read-only from Jadan ERP ({erpDigest?.snapshotDate ?? 'latest snapshot'})
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={syncingPhases || phaseSyncSuggestions.length === 0}
+                    onClick={() => void handleSyncPhasesToMilestones()}
+                    className="min-h-[40px] px-3.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${syncingPhases ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {phaseSyncSuggestions.length > 0
+                        ? `Sync ${phaseSyncSuggestions.length} to Milestones`
+                        : 'Up to Date'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {phaseSyncMessage && (
+                <div
+                  role="status"
+                  className="px-4 sm:px-5 py-2.5 bg-emerald-50 border-b border-emerald-100 text-xs font-medium text-emerald-900"
+                >
+                  {phaseSyncMessage}
+                </div>
+              )}
+
+              <ul className="divide-y divide-slate-100">
+                {matchedErpProject.phases.map((phase, idx) => (
+                  <li
+                    key={`${phase.name}-${idx}`}
+                    className="px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900">{phase.name}</p>
+                      {(phase.startDate || phase.targetDate || phase.completedDate) && (
+                        <p className="text-slate-500 tabular-nums">
+                          {phase.startDate ? `Start ${formatDateShort(phase.startDate)}` : ''}
+                          {phase.targetDate ? ` · Target ${formatDateShort(phase.targetDate)}` : ''}
+                          {phase.completedDate ? ` · Done ${formatDateShort(phase.completedDate)}` : ''}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      {phase.progress !== undefined && (
+                        <span className="font-mono text-slate-600 font-semibold">
+                          {phase.progress}%
+                        </span>
+                      )}
+                      <span
+                        className={`px-2 py-0.5 rounded font-semibold ${
+                          /complete|done|finished|approved/i.test(phase.status)
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : /progress|active|ongoing|started/i.test(phase.status)
+                              ? 'bg-amber-50 text-amber-900 border border-amber-200'
+                              : 'bg-slate-100 text-slate-700 border border-slate-200'
+                        }`}
+                      >
+                        {phase.status}
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
           <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900">
@@ -843,6 +1092,7 @@ export function SopTimersTab({
             ))}
           </ul>
         </section>
+        </div>
       )}
     </div>
   );

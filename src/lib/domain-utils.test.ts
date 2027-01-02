@@ -274,3 +274,64 @@ test('computeSiteCheckProgress tracks done, total, and allDone accurately', () =
   assert.deepEqual(complete, { done: 4, total: 4, allDone: true });
 });
 
+test('formatWhatsAppReport omits empty legacy Site Updates and omits 0/6 checks label for note-only logs', () => {
+  const sites: Site[] = [
+    {
+      id: 's1',
+      name: 'Kapan',
+      engineer_name: 'Prabin R.',
+      is_active: true,
+      created_at: '',
+    },
+  ];
+
+  const noLogsReport = formatWhatsAppReport({
+    logDate: '2027-01-02',
+    routineChecks: [],
+    summary: {
+      id: 'sum1',
+      log_date: '2027-01-02',
+      general_log: 'Reviewed ERP briefings.',
+      ceo_simon_sync_notes: '',
+      tomorrow_priorities: '',
+      updated_at: '',
+    },
+    sites,
+    siteLogs: [],
+    openBlockerCount: 0,
+  });
+  assert.doesNotMatch(noLogsReport, /\*Site Updates\*/);
+  assert.doesNotMatch(noLogsReport, /No site logs recorded yet/);
+  assert.match(noLogsReport, /Reviewed ERP briefings\./);
+
+  const noteOnlyReport = formatWhatsAppReport({
+    logDate: '2027-01-02',
+    routineChecks: [],
+    summary: undefined,
+    sites,
+    siteLogs: [
+      {
+        id: 'l-note',
+        log_date: '2027-01-02',
+        site_id: 's1',
+        focus_tag: 'Normal',
+        morning_ok: false,
+        tech_drawing_ok: false,
+        client_updated: false,
+        erp_dsr_ok: false,
+        bill_stock_ok: false,
+        tomorrow_ordered: false,
+        pm_log_note: 'Confirmed column curing water tank.',
+        audit_or_transfer_note: '',
+        updated_at: '',
+      },
+    ],
+    openBlockerCount: 0,
+  });
+  assert.match(noteOnlyReport, /\*Site Updates\*/);
+  assert.match(noteOnlyReport, /Kapan/);
+  assert.match(noteOnlyReport, /Confirmed column curing water tank\./);
+  assert.doesNotMatch(noteOnlyReport, /0\/6 checks/);
+});
+
+

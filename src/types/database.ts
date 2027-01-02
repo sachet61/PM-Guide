@@ -24,7 +24,7 @@ export type CuringElementType =
 
 export type MilestoneStatus = 'Pending' | 'In Progress' | 'Done';
 
-export type AppTab = 'routine' | 'sites' | 'sop' | 'blockers' | 'erp' | 'history';
+export type AppTab = 'routine' | 'sop' | 'blockers' | 'erp' | 'history';
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 

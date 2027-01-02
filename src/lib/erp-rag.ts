@@ -99,6 +99,148 @@ function normalizeSiteKey(name: string): string {
     .trim();
 }
 
+export function matchErpProjectForSite(
+  siteName: string,
+  projects?: ErpDigestProject[] | null
+): ErpDigestProject | null {
+  if (!siteName || !projects || projects.length === 0) return null;
+  const targetNorm = normalizeSiteKey(siteName);
+  if (!targetNorm) return null;
+  for (const p of projects) {
+    const pNorm = normalizeSiteKey(p.name);
+    if (!pNorm) continue;
+    if (pNorm === targetNorm || pNorm.includes(targetNorm) || targetNorm.includes(pNorm)) {
+      return p;
+    }
+  }
+  return null;
+}
+
+export function getErpDocumentsForSite(
+  siteName: string,
+  digest?: ErpCompactDigest | null
+): NonNullable<ErpCompactDigest['documents']> {
+  const docs = digest?.documents ?? [];
+  if (!siteName || docs.length === 0) return [];
+  const targetNorm = normalizeSiteKey(siteName);
+  if (!targetNorm) return [];
+  return docs.filter((d) => {
+    const pNorm = normalizeSiteKey(d.project || '');
+    return Boolean(pNorm && (pNorm === targetNorm || pNorm.includes(targetNorm) || targetNorm.includes(pNorm)));
+  });
+}
+
+export interface MilestoneSyncSuggestion {
+  milestoneOrder: number;
+  milestoneName: string;
+  phaseName: string;
+  phaseStatus: string;
+  nextStatus: 'In Progress' | 'Done';
+  completedDate: string | null;
+}
+
+function classifyErpPhaseStatus(status: string, progress?: number): 'Pending' | 'In Progress' | 'Done' {
+  const s = status.trim().toLowerCase();
+  if (/^(done|complete|completed|finished|approved|closed)$/.test(s) || (typeof progress === 'number' && progress >= 100)) {
+    return 'Done';
+  }
+  if (/progress|active|ongoing|started|working|inspect/.test(s) || (typeof progress === 'number' && progress > 0)) {
+    return 'In Progress';
+  }
+  return 'Pending';
+}
+
+const MILESTONE_KEYWORD_RULES: Array<{ order: number; re: RegExp }> = [
+  { order: 1, re: /\b(camp|mobiliz|site\s*setup)\b/i },
+  { order: 2, re: /\b(dpc|plinth)\b/i },
+  { order: 3, re: /\b(first|1st|ground)\s*(floor\s*)?slab\b/i },
+  { order: 4, re: /\b(second|2nd)\s*(floor\s*)?slab\b/i },
+  { order: 5, re: /\b(third|3rd)\s*(floor\s*)?slab\b/i },
+  { order: 6, re: /\b(fourth|4th)\s*(floor\s*)?slab\b/i },
+  { order: 7, re: /\b(roof|top|terrace)\s*slab\b/i },
+  { order: 8, re: /\b(brick|masonry|jodai|wall\s*work)\b/i },
+  { order: 9, re: /\b(plaster|kora\s*masino|compound\s*wall)\b/i },
+  { order: 10, re: /\bwaterproof/i },
+  { order: 11, re: /\b(tile|tiles|granite|marble)\b/i },
+  { order: 12, re: /\b(metal|steel\s*work|railing|truss|grill)\b/i },
+  { order: 13, re: /\bdoors?\b/i },
+  { order: 14, re: /\bwindows?\b/i },
+  { order: 15, re: /\b(plumbing|sanitary|cpvc|hdpe)\b/i },
+  { order: 16, re: /\b(electric|wiring|switch)\b/i },
+  { order: 17, re: /\b(furniture|wardrobe|kitchen\s*cabinet|woodwork)\b/i },
+  { order: 18, re: /\b(false\s*ceiling|gypsum|ceiling)\b/i },
+  { order: 19, re: /\b(paint|putty|emulsion)\b/i },
+  { order: 20, re: /\b(solar|parquet|spc|toughened|final\s*fitting)\b/i },
+  { order: 21, re: /\b(clean|cleaning)\b/i },
+  { order: 22, re: /\b(handover|completion)\b/i },
+];
+
+/**
+ * Non-destructively matches ERP project phases against the 22 JCG milestones.
+ * Only proposes forward status upgrades (Pending -> In Progress/Done, In Progress -> Done)
+ * and never downgrades or overwrites an already-Done milestone.
+ */
+export function matchErpPhasesToMilestones(params: {
+  phases?: ErpDigestProject['phases'];
+  currentMilestones: Array<{
+    milestone_order: number;
+    milestone_name: string;
+    status: 'Pending' | 'In Progress' | 'Done';
+    completed_date: string | null;
+  }>;
+  fallbackDate: string;
+}): MilestoneSyncSuggestion[] {
+  const { phases = [], currentMilestones, fallbackDate } = params;
+  if (phases.length === 0) return [];
+  const msByOrder = new Map(currentMilestones.map((m) => [m.milestone_order, m]));
+  const suggestions: MilestoneSyncSuggestion[] = [];
+  const usedOrders = new Set<number>();
+
+  for (const phase of phases) {
+    const targetStatus = classifyErpPhaseStatus(phase.status, phase.progress);
+    if (targetStatus === 'Pending') continue;
+
+    let matchedOrder: number | null = null;
+    const normPhase = phase.name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    for (const m of currentMilestones) {
+      const normMs = m.milestone_name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (normPhase === normMs || (normPhase.length >= 4 && normMs.includes(normPhase))) {
+        matchedOrder = m.milestone_order;
+        break;
+      }
+    }
+    if (matchedOrder === null) {
+      for (const rule of MILESTONE_KEYWORD_RULES) {
+        if (rule.re.test(phase.name)) {
+          matchedOrder = rule.order;
+          break;
+        }
+      }
+    }
+    if (matchedOrder === null || usedOrders.has(matchedOrder)) continue;
+    const current = msByOrder.get(matchedOrder);
+    if (!current) continue;
+    // Non-destructive: never downgrade or touch already-Done milestones
+    if (current.status === 'Done') continue;
+    if (current.status === 'In Progress' && targetStatus === 'In Progress') continue;
+
+    usedOrders.add(matchedOrder);
+    suggestions.push({
+      milestoneOrder: current.milestone_order,
+      milestoneName: current.milestone_name,
+      phaseName: phase.name,
+      phaseStatus: phase.status,
+      nextStatus: targetStatus,
+      completedDate:
+        targetStatus === 'Done'
+          ? phase.completedDate || current.completed_date || fallbackDate
+          : null,
+    });
+  }
+
+  return suggestions;
+}
+
 function getSiteAnalysesMap(digest: ErpCompactDigest): Record<string, ErpSiteAnalysis> {
   return digest.siteAnalyses ?? {};
 }
@@ -214,6 +356,27 @@ export function buildErpSiteRagChunk(params: {
   const lines: string[] = [
     `[ERP ${safeDate}] [${project.name}] Eng: ${analysis?.engineer || project.engineer || 'Unassigned'}${project.location ? ` · Loc: ${project.location}` : ''}`,
   ];
+
+  if (project.projectType || project.constructionMonths || project.targetDate) {
+    const metaParts: string[] = [];
+    if (project.projectType) metaParts.push(project.projectType);
+    if (project.constructionMonths) metaParts.push(`${project.constructionMonths}m`);
+    if (project.startDate) metaParts.push(`start ${project.startDate}`);
+    if (project.targetDate) metaParts.push(`target ${project.targetDate}`);
+    lines.push(`Scope: ${metaParts.join(', ')}`);
+  }
+
+  if (project.phases?.length) {
+    const phaseSummary = project.phases
+      .slice(0, 10)
+      .map((ph) => `${ph.name}: ${ph.status}${ph.progress !== undefined ? ` (${ph.progress}%)` : ''}`)
+      .join('; ');
+    lines.push(`Phases: ${cleanErpTextForContext(phaseSummary)}`);
+  }
+
+  if (project.includedObligations?.length) {
+    lines.push(`Obligations: ${cleanErpTextForContext(project.includedObligations.slice(0, 8).join(', '))}`);
+  }
 
   if (analysis) {
     const freshness = analysis.isTodayDsrMissing
@@ -449,6 +612,15 @@ export function formatDirectErpBriefingForAi(
       );
     const history = resolveProjectHistory(digest, proj.name);
     const latest = history[0];
+    const phasePart = proj.phases?.length
+      ? ` | Phases: ${proj.phases
+          .filter((ph) => !/completed|done/i.test(ph.status))
+          .slice(0, 3)
+          .map((ph) => `${ph.name} (${ph.status}${ph.progress !== undefined ? ` ${ph.progress}%` : ''})`)
+          .join(', ') || `${proj.phases.length} done`}`
+      : '';
+    const scopePart = proj.targetDate ? ` | Target ${proj.targetDate}` : '';
+
     if (a) {
       const freshness = a.isTodayDsrMissing
         ? a.latestReportDate
@@ -467,7 +639,7 @@ export function formatDirectErpBriefingForAi(
           ? ` | NextDay→Today: ${trimAtWordBoundary(latest.workPlanTomorrow.map(cleanErpTextForContext).join('; '), 110)}`
           : '';
       siteLines.push(
-        `- ${proj.name} (${a.engineer || proj.engineer || 'Unassigned'}, ${freshness}, ${a.priorityTag}): ${trimAtWordBoundary(cleanErpTextForContext(a.headline), 100)}${nextDay}${concrete}${stock}`
+        `- ${proj.name} (${a.engineer || proj.engineer || 'Unassigned'}, ${freshness}, ${a.priorityTag}): ${trimAtWordBoundary(cleanErpTextForContext(a.headline), 100)}${nextDay}${concrete}${stock}${phasePart}${scopePart}`
       );
     } else if (latest) {
       const work = latest.workCompleted?.length
@@ -478,14 +650,30 @@ export function formatDirectErpBriefingForAi(
           ? ` | NextDay→Today: ${trimAtWordBoundary(latest.workPlanTomorrow.map(cleanErpTextForContext).join('; '), 110)}`
           : '';
       siteLines.push(
-        `- ${proj.name} (${proj.engineer || 'Unassigned'}, last ${latest.date}${latest.date !== snapDate ? ', today missing' : ''}): ${work}${nextDay}`
+        `- ${proj.name} (${proj.engineer || 'Unassigned'}, last ${latest.date}${latest.date !== snapDate ? ', today missing' : ''}): ${work}${nextDay}${phasePart}${scopePart}`
       );
     } else {
-      siteLines.push(`- ${proj.name} (${proj.engineer || 'Unassigned'}, no DSR found)`);
+      siteLines.push(`- ${proj.name} (${proj.engineer || 'Unassigned'}, no DSR found)${phasePart}${scopePart}`);
     }
   }
   if (siteLines.length > 0) {
     sections.push(`ACTIVE_SITES (${siteLines.length}):\n${siteLines.join('\n')}`);
+  }
+
+  if (digest.documents?.length) {
+    const docSamples = digest.documents
+      .slice(0, 8)
+      .map((d) => `${d.name}${d.project ? ` (${d.project})` : ''}${d.category ? ` [${d.category}]` : ''}`)
+      .join('; ');
+    sections.push(`DOCUMENTS (${digest.documents.length}): ${trimAtWordBoundary(cleanErpTextForContext(docSamples), 420)}`);
+  }
+
+  if (digest.issueCompletionRecords?.length) {
+    const issueSamples = digest.issueCompletionRecords
+      .slice(0, 6)
+      .map((r) => `${r.kind} ${r.reference || r.id} (${r.project || 'Site'}): ${trimAtWordBoundary(cleanErpTextForContext(r.summary), 70)}`)
+      .join('; ');
+    sections.push(`ISSUES_COMPLETION (${digest.issueCompletionRecords.length}): ${trimAtWordBoundary(issueSamples, 420)}`);
   }
 
   if (digest.lowStockMaterials?.length) {

@@ -1,0 +1,525 @@
+{
+  "sourceUrl": "https://software.jadanconstructiongroup.com",
+  "crawledAt": "2026-12-31T03:18:50.726Z",
+  "postLoginUrl": "https://software.jadanconstructiongroup.com/#materials",
+  "navItems": [
+    "Dashboard",
+    "Projects",
+    "Daily Site Reports",
+    "Materials & Inventory",
+    "Clients",
+    "Issues & Completion",
+    "Verification",
+    "Attendance",
+    "Reports",
+    "BS",
+    "AD",
+    "My Account",
+    "Home",
+    "Materials",
+    "More"
+  ],
+  "views": [
+    {
+      "label": "Dashboard",
+      "path": "/",
+      "headings": [
+        "Overview",
+        "Active Projects",
+        "Needs Attention",
+        "Active Projects",
+        "Today on site 0",
+        "My attendance",
+        "Recent Site Updates"
+      ],
+      "tables": [
+        [
+          "Project / Site (Location)",
+          "Manager",
+          "Progress",
+          "Status"
+        ]
+      ]
+    },
+    {
+      "label": "Projects",
+      "path": "/",
+      "headings": [
+        "Projects",
+        "Active Projects",
+        "Active Projects 14"
+      ],
+      "tables": []
+    },
+    {
+      "label": "Daily Site Reports",
+      "path": "/",
+      "headings": [
+        "Daily Site Reports"
+      ],
+      "tables": [
+        [
+          "Time",
+          "Date",
+          "Project",
+          "Issued by",
+          "Status",
+          "Review"
+        ]
+      ]
+    },
+    {
+      "label": "Materials & Inventory",
+      "path": "/",
+      "headings": [
+        "Materials & Inventory",
+        "Stock at all sites"
+      ],
+      "tables": []
+    },
+    {
+      "label": "Clients",
+      "path": "/",
+      "headings": [
+        "Clients"
+      ],
+      "tables": []
+    },
+    {
+      "label": "Issues & Completion",
+      "path": "/",
+      "headings": [
+        "Issues & Completion"
+      ],
+      "tables": []
+    },
+    {
+      "label": "Verification",
+      "path": "/",
+      "headings": [
+        "Verification"
+      ],
+      "tables": [
+        [
+          "Engineer",
+          "Site",
+          "Week",
+          "Sent on",
+          "Status"
+        ]
+      ]
+    },
+    {
+      "label": "Attendance",
+      "path": "/",
+      "headings": [
+        "Attendance",
+        "My attendance",
+        "Leave requests"
+      ],
+      "tables": [
+        [
+          "Staff member",
+          "Present",
+          "W\n1",
+          "T\n2",
+          "F\n3",
+          "S\n4",
+          "S\n5",
+          "M\n6",
+          "T\n7",
+          "W\n8",
+          "T\n9",
+          "F\n10",
+          "S\n11",
+          "S\n12",
+          "M\n13",
+          "T\n14",
+          "W\n15",
+          "T\n16",
+          "F\n17",
+          "S\n18",
+          "S\n19",
+          "M\n20",
+          "T\n21",
+          "W\n22",
+          "T\n23",
+          "F\n24",
+          "S\n25",
+          "S\n26",
+          "M\n27",
+          "T\n28",
+          "W\n29",
+          "T\n30",
+          "Basu Karmacharya"
+        ]
+      ]
+    },
+    {
+      "label": "Reports",
+      "path": "/",
+      "headings": [
+        "Daily Site Reports"
+      ],
+      "tables": [
+        [
+          "Time",
+          "Date",
+          "Project",
+          "Issued by",
+          "Status",
+          "Review"
+        ]
+      ]
+    },
+    {
+      "label": "My Account",
+      "path": "/",
+      "headings": [
+        "My Account",
+        "Sachet Basukala",
+        "Change password",
+        "Notifications on this device"
+      ],
+      "tables": []
+    },
+    {
+      "label": "Materials",
+      "path": "/",
+      "headings": [
+        "Materials & Inventory",
+        "Stock at all sites"
+      ],
+      "tables": []
+    }
+  ],
+  "apis": [
+    {
+      "method": "GET",
+      "path": "/api/state",
+      "status": 200,
+      "schema": {
+        "me": {
+          "id": "string",
+          "name": "string",
+          "email": "string",
+          "role": "string",
+          "active": "boolean",
+          "projects": {
+            "type": "array",
+            "count": 13,
+            "sampleKeys": [
+              "string"
+            ]
+          },
+          "demo": "boolean",
+          "avatar": "null"
+        },
+        "workspace": {
+          "version": "number",
+          "projects": {
+            "type": "array",
+            "count": 14,
+            "sampleKeys": [
+              "location",
+              "description",
+              "client",
+              "manager",
+              "engineer",
+              "phases",
+              "managerId",
+              "engineerId",
+              "signedDate",
+              "constructionMonths",
+              "projectType",
+              "includedObligations",
+              "status",
+              "createdBy",
+              "code",
+              "name",
+              "draft",
+              "startDate",
+              "targetDate",
+              "coverFileId"
+            ]
+          },
+          "reports": {
+            "type": "array",
+            "count": 111,
+            "sampleKeys": [
+              "weather",
+              "weatherNote",
+              "workItems",
+              "receivedRows",
+              "consumedRows",
+              "materialRows",
+              "requirementRows",
+              "problems",
+              "decisions",
+              "manpowerNote",
+              "work",
+              "photoIds",
+              "acceptNotes",
+              "reviewNote",
+              "approvalReason",
+              "approvedAtPrecise",
+              "projectId",
+              "status",
+              "createdBy",
+              "approvedBy"
+            ]
+          },
+          "documents": {
+            "type": "array",
+            "count": 91,
+            "sampleKeys": [
+              "category",
+              "size",
+              "mime",
+              "uploadedAt",
+              "note",
+              "projectId",
+              "status",
+              "createdBy",
+              "name",
+              "id",
+              "kind",
+              "version",
+              "createdAt",
+              "updatedAt",
+              "createdByName"
+            ]
+          }
+        },
+        "records": {
+          "type": "array",
+          "count": 975,
+          "sampleKeys": [
+            "date",
+            "requiredDate",
+            "requestIds",
+            "reference",
+            "lines",
+            "requestedBy",
+            "acknowledgedBy",
+            "submittedAt",
+            "awaitingPm",
+            "approvalReason",
+            "approvedAtPrecise",
+            "approvedByName",
+            "deleted",
+            "cancelReason",
+            "cancelledAt",
+            "cancelledBy",
+            "deletedBy",
+            "projectId",
+            "status",
+            "createdBy"
+          ]
+        },
+        "users": {
+          "type": "array",
+          "count": 14,
+          "sampleKeys": [
+            "id",
+            "name",
+            "email",
+            "role",
+            "active",
+            "projects",
+            "demo",
+            "avatar"
+          ]
+        },
+        "audit": "array(0)"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/status",
+      "status": 200,
+      "schema": {
+        "setupRequired": "boolean",
+        "demo": "boolean",
+        "userId": "null"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/login",
+      "status": 200,
+      "schema": {
+        "user": {
+          "id": "string",
+          "name": "string",
+          "email": "string",
+          "role": "string",
+          "active": "boolean",
+          "projects": {
+            "type": "array",
+            "count": 13,
+            "sampleKeys": [
+              "string"
+            ]
+          },
+          "demo": "boolean",
+          "avatar": "null"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/push/config",
+      "status": 200,
+      "schema": {
+        "configured": "boolean",
+        "publicKey": "string"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/notifications",
+      "status": 200,
+      "schema": {
+        "type": "array",
+        "count": 100,
+        "sampleKeys": [
+          "id",
+          "type",
+          "title",
+          "body",
+          "link",
+          "recordId",
+          "projectId",
+          "priority",
+          "deliveryStatus",
+          "readAt",
+          "acknowledgedAt",
+          "createdAt"
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/manager-attendance",
+      "status": 200,
+      "schema": {
+        "today": "string",
+        "rows": {
+          "type": "array",
+          "count": 1,
+          "sampleKeys": [
+            "id",
+            "date",
+            "status",
+            "userId",
+            "name",
+            "confirmedBy"
+          ]
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/stock-all",
+      "status": 200,
+      "schema": {
+        "asOf": "string",
+        "sites": {
+          "type": "array",
+          "count": 14,
+          "sampleKeys": [
+            "id",
+            "name",
+            "location"
+          ]
+        },
+        "materials": {
+          "type": "array",
+          "count": 16,
+          "sampleKeys": [
+            "key",
+            "name",
+            "unit",
+            "category",
+            "materialIds",
+            "sites",
+            "minimum",
+            "total",
+            "siteCount"
+          ]
+        },
+        "transfersWaiting": "number"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weekly-reports",
+      "status": 200,
+      "schema": {
+        "type": "array",
+        "count": 18,
+        "sampleKeys": [
+          "id",
+          "projectId",
+          "project",
+          "engineer",
+          "start",
+          "end",
+          "status",
+          "sentBack",
+          "sentAt"
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/verification",
+      "status": 200,
+      "schema": {
+        "type": "array",
+        "count": 4,
+        "sampleKeys": [
+          "summary",
+          "fileIds",
+          "date",
+          "recipients",
+          "projectId",
+          "status",
+          "createdBy",
+          "name",
+          "id",
+          "kind",
+          "version",
+          "createdAt",
+          "updatedAt",
+          "createdByName"
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/leave",
+      "status": 200,
+      "schema": {
+        "rows": {
+          "type": "array",
+          "count": 1,
+          "sampleKeys": [
+            "id",
+            "userId",
+            "name",
+            "status",
+            "version",
+            "from",
+            "to",
+            "days",
+            "reason",
+            "note",
+            "decidedBy"
+          ]
+        }
+      }
+    }
+  ]
+}

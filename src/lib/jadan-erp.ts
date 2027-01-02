@@ -25,6 +25,41 @@ export interface ErpMetrics {
   pendingVerificationsCount: number;
   unreadNotificationsCount: number;
   missingReportsCount?: number;
+  documentsCount?: number;
+  issueCompletionCount?: number;
+}
+
+export interface ErpProjectPhase {
+  name: string;
+  status: string;
+  progress?: number;
+  startDate?: string;
+  targetDate?: string;
+  completedDate?: string;
+}
+
+export interface ErpDigestDocument {
+  id: string;
+  project: string;
+  name: string;
+  category: string;
+  kind: string;
+  status: string;
+  version: string;
+  note: string;
+  uploadedAt: string;
+  createdByName: string;
+}
+
+export interface ErpIssueCompletionRecord {
+  id: string;
+  reference: string;
+  kind: string;
+  project: string;
+  status: string;
+  date: string;
+  summary: string;
+  reportedBy: string;
 }
 
 export interface ErpDigestProject {
@@ -36,6 +71,14 @@ export interface ErpDigestProject {
   manager: string;
   status: string;
   targetDate: string;
+  client?: string;
+  description?: string;
+  projectType?: string;
+  constructionMonths?: number;
+  signedDate?: string;
+  startDate?: string;
+  includedObligations?: string[];
+  phases?: ErpProjectPhase[];
 }
 
 export interface ErpDigestReport {
@@ -340,7 +383,7 @@ export interface ErpEngineerDispatch {
   whatsappSchedule: string;
 }
 
-export const ERP_PARSER_VERSION = 3;
+export const ERP_PARSER_VERSION = 4;
 
 export interface ErpReportDiagnostics {
   parserVersion?: number;
@@ -471,6 +514,8 @@ export interface ErpCompactDigest {
   pendingVerifications: ErpDigestVerification[];
   pendingLeaves: ErpDigestLeave[];
   attendanceToday: ErpDigestAttendanceSummary;
+  documents?: ErpDigestDocument[];
+  issueCompletionRecords?: ErpIssueCompletionRecord[];
   warnings: string[];
 }
 
@@ -1394,6 +1439,159 @@ function normalizeProjectKey(val: string): string {
   return val.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+function stripUrlsAndSecrets(raw: string): string {
+  return raw
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseIncludedObligations(raw: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: unknown) => {
+    const clean = stripUrlsAndSecrets(asStr(value, 100));
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+
+  if (typeof raw === 'string') {
+    for (const part of raw.split(/[\n;,]+/)) {
+      push(part);
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
+  for (const item of asArray(raw)) {
+    if (typeof item === 'string') {
+      push(item);
+    } else {
+      const rec = asRecord(item);
+      push(rec.name ?? rec.title ?? rec.label ?? rec.obligation);
+    }
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function normalizePhaseStatus(raw: unknown, obj: Record<string, unknown>): string {
+  const str = asStr(raw, 40).trim();
+  if (str) return str;
+  if (obj.completed === true || obj.done === true || obj.isDone === true) return 'Completed';
+  if (obj.inProgress === true || obj.active === true) return 'In Progress';
+  const progressVal = asNum(obj.progress ?? obj.percent ?? obj.percentage, NaN);
+  if (Number.isFinite(progressVal)) {
+    if (progressVal >= 100) return 'Completed';
+    if (progressVal > 0) return 'In Progress';
+  }
+  return 'Pending';
+}
+
+function parseProjectPhases(raw: unknown): ErpProjectPhase[] {
+  const out: ErpProjectPhase[] = [];
+  const seen = new Set<string>();
+
+  const list = Array.isArray(raw) ? raw : extractArrayFromMaybeMap(raw);
+  for (const item of list) {
+    if (out.length >= 30) break;
+    if (typeof item === 'string') {
+      const name = stripUrlsAndSecrets(item).slice(0, 100);
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      out.push({ name, status: 'Active' });
+      continue;
+    }
+    const obj = asRecord(item);
+    const name = stripUrlsAndSecrets(
+      asStr(obj.name ?? obj.title ?? obj.label ?? obj.phase ?? obj.stage, 100)
+    );
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+
+    const status = normalizePhaseStatus(obj.status ?? obj.state, obj);
+    const rawProgress = asNum(obj.progress ?? obj.percent ?? obj.percentage, NaN);
+    const progress =
+      Number.isFinite(rawProgress) && rawProgress >= 0
+        ? Math.min(100, Math.round(rawProgress))
+        : undefined;
+    const startDate = extractDateISO(obj.startDate ?? obj.start_date);
+    const targetDate = extractDateISO(obj.targetDate ?? obj.target_date ?? obj.dueDate ?? obj.due_date);
+    const completedDate = extractDateISO(obj.completedDate ?? obj.completed_date ?? obj.endDate ?? obj.end_date);
+
+    out.push({
+      name,
+      status,
+      ...(progress !== undefined ? { progress } : {}),
+      ...(startDate ? { startDate } : {}),
+      ...(targetDate ? { targetDate } : {}),
+      ...(completedDate ? { completedDate } : {}),
+    });
+  }
+  return out;
+}
+
+function parseWorkspaceDocuments(
+  rawDocs: unknown,
+  resolveProjectName: (projectId: unknown, fallbackName?: unknown) => string
+): ErpDigestDocument[] {
+  const list = Array.isArray(rawDocs) ? rawDocs : extractArrayFromMaybeMap(rawDocs);
+  const out: ErpDigestDocument[] = [];
+  for (const doc of list) {
+    const obj = asRecord(doc);
+    if (obj.deleted === true) continue;
+    const name = stripUrlsAndSecrets(asStr(obj.name ?? obj.title, 120));
+    if (!name) continue;
+    const uploadedAt =
+      extractDateISO(obj.uploadedAt ?? obj.uploaded_at ?? obj.createdAt ?? obj.created_at) ||
+      asStr(obj.uploadedAt ?? obj.createdAt, 32);
+    const versionRaw = obj.version;
+    const version =
+      typeof versionRaw === 'number' && Number.isFinite(versionRaw)
+        ? `v${versionRaw}`
+        : stripUrlsAndSecrets(asStr(versionRaw, 20));
+    out.push({
+      id: asStr(obj.id, 64),
+      project: resolveProjectName(obj.projectId ?? obj.project_id, obj.project ?? obj.projectName),
+      name,
+      category: stripUrlsAndSecrets(asStr(obj.category, 50)),
+      kind: stripUrlsAndSecrets(asStr(obj.kind, 40)),
+      status: stripUrlsAndSecrets(asStr(obj.status, 40)),
+      version,
+      note: stripUrlsAndSecrets(asStr(obj.note, 160)),
+      uploadedAt,
+      createdByName: stripUrlsAndSecrets(asStr(obj.createdByName ?? obj.created_by_name, 80)),
+    });
+  }
+  out.sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
+  return out.slice(0, 150);
+}
+
+function isIssueOrCompletionRecord(obj: Record<string, unknown>): boolean {
+  const descriptor = [
+    asStr(obj.kind, 40),
+    asStr(obj.type, 40),
+    asStr(obj.recordType ?? obj.record_type, 40),
+    asStr(obj.category, 40),
+  ]
+    .join(' ')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  if (!descriptor) return false;
+  // Explicitly skip material requests/transfers/POs so they don't get misclassified
+  if (/\b(requisition|material|transfer|purchase|stock|indent|receipt|consumption|po|invoice|bill)\b/.test(descriptor)) {
+    return false;
+  }
+  return /\b(issue|defect|snag|completion|handover|punch|ncr|inspection|complaint|rectification)\b/.test(
+    descriptor
+  );
+}
+
 /**
  * Filters raw Jadan ERP JSON payloads into a compact, high-signal digest
  * suitable for Gemini analysis and `erp_daily_snapshots.raw_digest`.
@@ -1434,6 +1632,24 @@ export function buildCompactErpDigest(
     const engineer = asStr(obj.engineer || obj.engineerName || obj.engineer_name, 60);
     if (engineer) projectEngineerByName.set(normalizeProjectKey(resolvedName), engineer);
 
+    const constructionMonthsRaw = asNum(
+      obj.constructionMonths ?? obj.construction_months,
+      NaN
+    );
+    const constructionMonths =
+      Number.isFinite(constructionMonthsRaw) && constructionMonthsRaw > 0
+        ? Math.min(240, Math.round(constructionMonthsRaw))
+        : undefined;
+    const includedObligations = parseIncludedObligations(
+      obj.includedObligations ?? obj.included_obligations
+    );
+    const phases = parseProjectPhases(obj.phases);
+    const clientVal = asStr(obj.client ?? obj.clientName ?? obj.client_name, 100);
+    const descriptionVal = asStr(obj.description, 220);
+    const projectTypeVal = asStr(obj.projectType ?? obj.project_type, 60);
+    const signedDateVal = extractDateISO(obj.signedDate ?? obj.signed_date);
+    const startDateVal = extractDateISO(obj.startDate ?? obj.start_date);
+
     const proj: ErpDigestProject = {
       id,
       code,
@@ -1443,6 +1659,14 @@ export function buildCompactErpDigest(
       manager: asStr(obj.manager || obj.managerName || obj.manager_name, 60),
       status,
       targetDate: extractDateISO(obj.targetDate ?? obj.target_date),
+      ...(clientVal ? { client: clientVal } : {}),
+      ...(descriptionVal ? { description: descriptionVal } : {}),
+      ...(projectTypeVal ? { projectType: projectTypeVal } : {}),
+      ...(constructionMonths !== undefined ? { constructionMonths } : {}),
+      ...(signedDateVal ? { signedDate: signedDateVal } : {}),
+      ...(startDateVal ? { startDate: startDateVal } : {}),
+      ...(includedObligations.length > 0 ? { includedObligations } : {}),
+      ...(phases.length > 0 ? { phases } : {}),
     };
     activeProjects.push(proj);
 
@@ -1998,6 +2222,50 @@ export function buildCompactErpDigest(
   const awaitingPmCount = matchingRecords.length;
   const awaitingPmRecords = matchingRecords.slice(0, 30).map((entry) => entry.record);
 
+  // 3b. Conservative read-only Issues & Completion subset from state.records
+  const issueCompletionCandidates: ErpIssueCompletionRecord[] = [];
+  for (const rec of rawRecords) {
+    const obj = asRecord(rec);
+    if (obj.deleted === true) continue;
+    if (!isIssueOrCompletionRecord(obj)) continue;
+    const rawDate =
+      extractDateISO(obj.date) ||
+      extractDateISO(obj.submittedAt) ||
+      extractDateISO(obj.createdAt);
+    const kindLabel =
+      asStr(obj.kind ?? obj.type ?? obj.recordType ?? obj.record_type ?? obj.category, 50) ||
+      'Issue / Completion';
+    const summaryText = stripUrlsAndSecrets(
+      asStr(
+        obj.title ??
+          obj.summary ??
+          obj.approvalReason ??
+          obj.description ??
+          obj.note ??
+          obj.reference,
+        180
+      )
+    );
+    issueCompletionCandidates.push({
+      id: asStr(obj.id, 64),
+      reference: asStr(obj.reference, 60),
+      kind: kindLabel,
+      project: resolveProjectName(obj.projectId, obj.project || obj.projectName),
+      status: asStr(obj.status, 50) || 'Open',
+      date: rawDate,
+      summary: summaryText,
+      reportedBy: asStr(obj.requestedBy ?? obj.createdByName ?? obj.createdBy, 80),
+    });
+  }
+  issueCompletionCandidates.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const issueCompletionRecords = issueCompletionCandidates.slice(0, 40);
+
+  // 3c. Workspace documents (strictly metadata only; no URLs/blobs)
+  const documents = parseWorkspaceDocuments(
+    workspace.documents ?? state.documents,
+    resolveProjectName
+  );
+
   // 4. Stock-all (low stock where total <= minimum + transfersWaiting)
   const stockAll = raw.stockAll ? asRecord(raw.stockAll) : null;
   const stockAsOf = stockAll ? asStr(stockAll.asOf, 40) : '';
@@ -2167,6 +2435,8 @@ export function buildCompactErpDigest(
       pendingVerificationsCount: pendingVerifications.length,
       unreadNotificationsCount,
       missingReportsCount: missingTodayReports.length,
+      documentsCount: documents.length,
+      issueCompletionCount: issueCompletionCandidates.length,
     },
     activeProjects: activeProjects.slice(0, 40),
     reports,
@@ -2197,6 +2467,8 @@ export function buildCompactErpDigest(
       pendingCount,
       unconfirmedNames,
     },
+    ...(documents.length > 0 ? { documents } : {}),
+    ...(issueCompletionRecords.length > 0 ? { issueCompletionRecords } : {}),
     warnings,
   };
 }

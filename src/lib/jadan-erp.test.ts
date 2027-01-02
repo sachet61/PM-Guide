@@ -1477,3 +1477,147 @@ test('Nilopul 2083-09-16 BS screenshot regression: resolves BS date to submitted
   assert.ok(h2 && h2[0].workPlanTomorrow.some((s) => /dhalan for staircase/i.test(s)));
 });
 
+test('ERP v4 extracts project phases, metadata, includedObligations, workspace documents (sanitized), and conservative issueCompletionRecords', async () => {
+  const { ERP_PARSER_VERSION } = await import('./jadan-erp.ts');
+  assert.equal(ERP_PARSER_VERSION, 4);
+
+  const now = new Date('2027-01-02T08:00:00.000Z');
+  const digest = buildCompactErpDigest(
+    {
+      state: {
+        workspace: {
+          projects: [
+            {
+              id: 'p-v4',
+              code: 'JCG-40',
+              name: 'Sallaghari Villa',
+              location: 'Bhaktapur',
+              engineer: 'Rojal',
+              manager: 'PM',
+              status: 'Active',
+              client: 'Mr. Shrestha',
+              description: '3.5 storey residential RCC frame building',
+              projectType: 'Residential RCC',
+              constructionMonths: 14,
+              signedDate: '2026-09-01',
+              startDate: '2026-09-15',
+              targetDate: '2027-11-15',
+              includedObligations: ['Structure & Masonry', 'MEP rough-in', { title: 'Waterproofing' }],
+              phases: [
+                { name: 'DPC / Plinth Beam', status: 'Completed', progress: 100, completedDate: '2026-10-20' },
+                { name: 'First Floor Slab', progress: 65, startDate: '2026-12-01', targetDate: '2027-01-10' },
+                'Electrical Wiring',
+              ],
+            },
+          ],
+          documents: [
+            {
+              id: 'doc-1',
+              projectId: 'p-v4',
+              name: 'Ground Floor Structural Drawing R3',
+              category: 'Drawing',
+              kind: 'PDF',
+              status: 'Approved',
+              version: 'R3',
+              note: 'Latest IFC sheet https://secret.example.com/signed?token=abcd1234 api_key=AIzaSy1234567890abcdef',
+              url: 'https://private-storage.example.com/file.pdf',
+              uploadedAt: '2026-12-20T05:00:00Z',
+              createdByName: 'Architect',
+            },
+            {
+              id: 'doc-del',
+              projectId: 'p-v4',
+              name: 'Obsolete Draft',
+              deleted: true,
+            },
+          ],
+        },
+        reports: [],
+        records: [
+          {
+            id: 'rec-po',
+            reference: 'REQ-100',
+            kind: 'material_requisition',
+            title: 'Order 50 bags OPC cement',
+            status: 'Pending',
+            projectId: 'p-v4',
+            date: '2027-01-01',
+          },
+          {
+            id: 'rec-transfer',
+            reference: 'TRF-200',
+            kind: 'transfer',
+            summary: 'Shift steel bars',
+            status: 'Pending',
+            projectId: 'p-v4',
+            date: '2027-01-01',
+          },
+          {
+            id: 'rec-snag',
+            reference: 'SNG-01',
+            kind: 'snag_issue',
+            summary: 'Bathroom wall dampness observed',
+            status: 'Open',
+            projectId: 'p-v4',
+            date: '2027-01-02',
+            reportedBy: 'Rojal',
+          },
+          {
+            id: 'rec-complete',
+            reference: 'CMP-02',
+            kind: 'completion',
+            summary: 'Plinth beam waterproofing verified',
+            status: 'Completed',
+            projectId: 'p-v4',
+            date: '2026-12-29',
+            reportedBy: 'PM',
+          },
+        ],
+      },
+      stockAll: null,
+      notifications: [],
+      weeklyReports: [],
+      verification: [],
+      leave: { rows: [] },
+      managerAttendance: { today: '2027-01-02', rows: [] },
+    },
+    { now, timeZone: 'Asia/Kathmandu' }
+  );
+
+  assert.equal(digest.activeProjects.length, 1);
+  const p = digest.activeProjects[0];
+  assert.equal(p.client, 'Mr. Shrestha');
+  assert.equal(p.projectType, 'Residential RCC');
+  assert.equal(p.constructionMonths, 14);
+  assert.equal(p.signedDate, '2026-09-01');
+  assert.equal(p.startDate, '2026-09-15');
+  assert.deepEqual(p.includedObligations, ['Structure & Masonry', 'MEP rough-in', 'Waterproofing']);
+  assert.equal(p.phases?.length, 3);
+  assert.equal(p.phases?.[0].status, 'Completed');
+  assert.equal(p.phases?.[0].completedDate, '2026-10-20');
+  assert.equal(p.phases?.[1].status, 'In Progress'); // inferred from progress 65
+  assert.equal(p.phases?.[2].name, 'Electrical Wiring');
+  assert.equal(p.phases?.[2].status, 'Active');
+
+  // Documents metadata only, deleted excluded, URLs/keys stripped from note
+  assert.equal(digest.metrics.documentsCount, 1);
+  assert.equal(digest.documents?.length, 1);
+  const doc = digest.documents?.[0];
+  assert.ok(doc);
+  assert.equal(doc.project, 'Sallaghari Villa');
+  assert.equal(doc.name, 'Ground Floor Structural Drawing R3');
+  assert.equal(doc.version, 'R3');
+  assert.ok(!('url' in doc), 'Document URL must never be stored in digest');
+  assert.ok(!doc.note.includes('https://'), 'URLs must be stripped from document note');
+  assert.ok(!doc.note.includes('AIzaSy'), 'Keys must be stripped from document note');
+
+  // Conservative issue/completion records filter out material requisition & transfer
+  assert.equal(digest.metrics.issueCompletionCount, 2);
+  assert.equal(digest.issueCompletionRecords?.length, 2);
+  assert.deepEqual(
+    digest.issueCompletionRecords?.map((r) => r.reference).sort(),
+    ['CMP-02', 'SNG-01']
+  );
+});
+
+

@@ -301,7 +301,8 @@ export function formatWhatsAppReport(params: {
       if (!site) continue;
       const checksDone = countSiteChecks(log);
       const focusPart = log.focus_tag !== 'Normal' ? ` [${log.focus_tag}]` : '';
-      lines.push(`• *${site.name}* (${site.engineer_name})${focusPart} — ${checksDone}/6 checks`);
+      const checkPart = checksDone > 0 ? ` — ${checksDone}/6 checks` : '';
+      lines.push(`• *${site.name}* (${site.engineer_name})${focusPart}${checkPart}`);
       if (log.pm_log_note.trim()) {
         lines.push(`  Log: ${log.pm_log_note.trim()}`);
       }
@@ -309,9 +310,6 @@ export function formatWhatsAppReport(params: {
         lines.push(`  Audit/Transfer: ${log.audit_or_transfer_note.trim()}`);
       }
     }
-  } else {
-    lines.push('*Site Updates*');
-    lines.push('No site logs recorded yet for this date.');
   }
 
   return lines.join('\n').trim();
